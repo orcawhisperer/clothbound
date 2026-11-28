@@ -3,10 +3,20 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  cleanBuildOutputDir,
+  getWorkerBundleDir,
+  writeAssets,
+  writeRootConfig,
+  writeWorkerConfig,
+} from "@cloudflare/build-output-utils";
+import { loadAndParseConfig } from "@cloudflare/config";
 
 const siteDir = path.dirname(fileURLToPath(import.meta.url));
 const repoDir = path.resolve(siteDir, "..");
 const distDir = path.join(siteDir, "dist");
+const workerSrcPath = path.join(siteDir, "src", "worker.mjs");
+const configPath = path.join(siteDir, "cloudflare.config.ts");
 
 fs.rmSync(distDir, { recursive: true, force: true });
 fs.mkdirSync(distDir, { recursive: true });
@@ -58,8 +68,28 @@ const protoSeoTags = `<meta name="description" content="Explore Clothbound's int
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
 <title>`;
+const protoVisitBeacon = `<script>
+(function () {
+  "use strict";
+  if (location.protocol !== "https:" && location.protocol !== "http:") return;
+  if (document.visibilityState === "prerender") return;
+  var dayKey = "cb_visited_prototype_" + new Date().toISOString().slice(0, 10);
+  try { if (sessionStorage.getItem(dayKey)) return; } catch (e) {}
+  fetch("/api/visits", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path: "/prototype" }),
+    keepalive: true
+  }).then(function (r) {
+    if (r.ok) { try { sessionStorage.setItem(dayKey, "1"); } catch (e) {} }
+  }).catch(function () {});
+})();
+</script>
+</body>`;
 const protoSrc = fs.readFileSync(protoPath, "utf8");
-const protoOut = protoSrc.replace("<title>", protoSeoTags);
+const protoOut = protoSrc
+  .replace("<title>", protoSeoTags)
+  .replace("</body>", protoVisitBeacon);
 fs.writeFileSync(path.join(distDir, "prototype.html"), protoOut);
 
 // 2a. One-line installer, served at /install and /install.sh
@@ -68,7 +98,7 @@ fs.writeFileSync(path.join(distDir, "install"), installSrc);
 fs.writeFileSync(path.join(distDir, "install.sh"), installSrc);
 
 // 2b. robots.txt, sitemap.xml, and llms.txt for search engines and AI discovery
-const lastmod = "2026-11-26";
+const lastmod = "2026-11-29";
 fs.writeFileSync(
   path.join(distDir, "robots.txt"),
   "User-agent: *\nAllow: /\nSitemap: https://clothbound.app/sitemap.xml\n"
@@ -145,7 +175,12 @@ const headers = `/*
 `;
 fs.writeFileSync(path.join(distDir, "_headers"), headers);
 
-// 4. Validate built HTML assets (zero stale brand refs, zero external CDNs, valid JS & JSON-LD)
+// 4. Validate built HTML assets and Worker script (zero stale brand refs, zero external CDNs, valid JS & JSON-LD)
+if (!fs.existsSync(workerSrcPath)) {
+  throw new Error(`Missing Worker entrypoint: ${workerSrcPath}`);
+}
+execFileSync(process.execPath, ["--check", workerSrcPath], { stdio: "inherit" });
+
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "clothbound-site-check-"));
 try {
   for (const name of ["index.html", "prototype.html"]) {
@@ -153,8 +188,10 @@ try {
     if (/\bdog[-]?ear\b/i.test(html)) {
       throw new Error(`Stale brand string detected in ${name}`);
     }
-    if (/<(?:script|img)[^>]+src=["']https?:\/\//i.test(html) ||
-        /<link(?![^>]*rel=["']canonical["'])[^>]+href=["']https?:\/\//i.test(html)) {
+    if (
+      /<(?:script|img)[^>]+src=["']https?:\/\//i.test(html) ||
+      /<link(?![^>]*rel=["']canonical["'])[^>]+href=["']https?:\/\//i.test(html)
+    ) {
       throw new Error(`External CDN resource detected in ${name}`);
     }
     const scripts = [
@@ -178,4 +215,49 @@ try {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }
 
-console.log(`Built clothbound.app static bundle into ${distDir}`);
+// 5. Emit Cloudflare Build Output Specification (.cloudflare/output/v1) for `cf deploy --prebuilt`
+const buildContext = {
+  isPreview: process.env.CLOUDFLARE_PREVIEW_BUILD === "true",
+  mode: undefined,
+};
+const { result: parsed } = await loadAndParseConfig(configPath, buildContext);
+if (!parsed.success || !parsed.data.worker) {
+  const details = !parsed.success
+    ? JSON.stringify(parsed.error, null, 2)
+    : "Missing worker config in cloudflare.config.ts";
+  throw new Error(`Failed to load cloudflare.config.ts: ${details}`);
+}
+
+const { worker: workerConfig, settings } = parsed.data;
+
+await cleanBuildOutputDir(siteDir);
+await writeRootConfig({
+  root: siteDir,
+  settings,
+  buildContext,
+  producer: { name: "clothbound-site-build", version: "1.0.0" },
+});
+await writeAssets({
+  root: siteDir,
+  sourceDirectory: distDir,
+});
+
+const bundleDir = getWorkerBundleDir(siteDir);
+fs.mkdirSync(bundleDir, { recursive: true });
+fs.copyFileSync(workerSrcPath, path.join(bundleDir, "worker.mjs"));
+
+await writeWorkerConfig({
+  root: siteDir,
+  config: workerConfig,
+  manifest: {
+    type: "complete",
+    mainModule: "worker.mjs",
+    modules: {
+      "worker.mjs": { type: "esm" },
+    },
+  },
+});
+
+console.log(
+  `Built clothbound.app static assets (${distDir}) and Cloudflare Worker output (.cloudflare/output/v1)`
+);

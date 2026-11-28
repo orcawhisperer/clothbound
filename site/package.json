@@ -4,8 +4,12 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
-    "deploy:dry-run": "npm run build && npx cf deploy dist --dry-run",
-    "deploy": "npm run build && npx cf deploy dist"
+    "dev": "npm run build && node dev.mjs",
+    "db:migrate:local": "npx cf d1 migrations apply d5f6fdf5-be0b-4b3d-b7c2-faf8a59ad205 --local",
+    "db:migrate:remote": "npx cf d1 migrations apply d5f6fdf5-be0b-4b3d-b7c2-faf8a59ad205",
+    "db:stats": "npx cf d1 query d5f6fdf5-be0b-4b3d-b7c2-faf8a59ad205 --sql \"SELECT * FROM site_totals; SELECT * FROM daily_site_stats ORDER BY day DESC LIMIT 14; SELECT * FROM daily_page_stats ORDER BY day DESC, path LIMIT 28;\"",
+    "deploy:dry-run": "npm run build && npx cf deploy --prebuilt --dry-run",
+    "deploy": "npm run build && npx cf deploy --prebuilt"
   },
   "devDependencies": {
     "cf": "^1.0.0-rc.4"
