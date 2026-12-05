@@ -18,6 +18,7 @@
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QString>
+#include <QStringList>
 #include <QTimer>
 #include <QWindow>
 #include <functional>
@@ -88,9 +89,9 @@ public:
                QStringLiteral(".lock");
     }
 
-    // Hands `book` (a file, or "") to the Clothbound already running for this
-    // library, with the launcher's activation token if it gave one; true when
-    // there was one to take it.
+    // Hands `book` (a file, deep-link URI, or "") to the Clothbound already
+    // running for this library, with the launcher's activation token if it gave
+    // one; true when there was one to take it.
     static bool passToRunning(const QString &book) {
         QDBusConnection bus = QDBusConnection::sessionBus();
         if (!bus.isConnected())
@@ -99,6 +100,33 @@ public:
                                                            QStringLiteral("Activate"));
         call << book << qEnvironmentVariable("XDG_ACTIVATION_TOKEN");
         return bus.call(call, QDBus::Block, 5000).type() == QDBusMessage::ReplyMessage;
+    }
+
+    // Hands a batch of books or deep-link URIs to the running instance in one
+    // atomic call so multi-book handoff matches cold start, falling back to
+    // per-item Activate if talking to an older running instance.
+    static bool passBatchToRunning(const QStringList &books) {
+        QDBusConnection bus = QDBusConnection::sessionBus();
+        if (!bus.isConnected())
+            return false;
+        QDBusMessage call = QDBusMessage::createMethodCall(serviceName(), path(), QStringLiteral("app.clothbound.Reader"),
+                                                           QStringLiteral("ActivateBatch"));
+        call << books << qEnvironmentVariable("XDG_ACTIVATION_TOKEN");
+        const QDBusMessage reply = bus.call(call, QDBus::Block, 5000);
+        if (reply.type() == QDBusMessage::ReplyMessage)
+            return true;
+        if (reply.errorName() == QLatin1String("org.freedesktop.DBus.Error.UnknownMethod")) {
+            if (books.isEmpty())
+                return passToRunning({});
+            bool handed = false;
+            for (const QString &book : books) {
+                if (!passToRunning(book))
+                    return handed;
+                handed = true;
+            }
+            return handed;
+        }
+        return false;
     }
 
     // Makes this the Clothbound to bring back; false when another GUI instance
@@ -160,6 +188,8 @@ public:
 signals:
     // Opened again, with a book to open ("" for none).
     void activated(const QString &book);
+    // Opened again with a batch of books or deep-link URIs in one handoff.
+    void activatedBatch(const QStringList &books);
 
 public slots:
     // Answers at once, so the Clothbound opened again can leave; the work follows.
@@ -169,6 +199,15 @@ public slots:
             [this, book, token] {
                 bringBack(token);
                 emit activated(book);
+            },
+            Qt::QueuedConnection);
+    }
+    Q_SCRIPTABLE void ActivateBatch(const QStringList &books, const QString &token) {
+        QMetaObject::invokeMethod(
+            this,
+            [this, books, token] {
+                bringBack(token);
+                emit activatedBatch(books);
             },
             Qt::QueuedConnection);
     }

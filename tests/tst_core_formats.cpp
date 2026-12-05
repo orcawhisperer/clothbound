@@ -1,9 +1,12 @@
 #include "clothbound_tests.h"
 
+#include "app/appcontext.h"
+#include "app/cli.h"
 #include "app/instance.h"
 #include "app/migration.h"
 #include "app/notifier.h"
 #include "app/pointerdriver.h"
+#include "app/portalfilepicker.h"
 #include "app/systemcheck.h"
 #include "app/theme.h"
 #include "app/translator.h"
@@ -28,6 +31,7 @@
 
 #include <QBuffer>
 #include <QCryptographicHash>
+#include <QDBusMessage>
 #include <QDir>
 #include <QDirIterator>
 #include <QElapsedTimer>
@@ -114,9 +118,31 @@ void ClothboundTests::themeAppearanceCanOverrideTheDesktop() {
     QVERIFY(!theme.light());
     QCOMPARE(theme.ground(), QString("#1a1b26"));
     QSignalSpy changed(&theme, &Theme::changed);
+    QSignalSpy paletteSpy(&theme, &Theme::paletteChanged);
+    QSignalSpy appearanceSpy(&theme, &Theme::appearanceChanged);
+    QSignalSpy cornersSpy(&theme, &Theme::cornersChanged);
+    QSignalSpy motionSpy(&theme, &Theme::motionChanged);
     theme.setAppearance("light");
-    QVERIFY(changed.count() >= 1);
+    // No double-emit in setAppearance(): exactly one aggregate changed() and one appearance/palette signal.
+    QCOMPARE(changed.count(), 1);
+    QCOMPARE(appearanceSpy.count(), 1);
+    QCOMPARE(paletteSpy.count(), 1);
+    QCOMPARE(cornersSpy.count(), 0);
+    QCOMPARE(motionSpy.count(), 0);
     QVERIFY(theme.light());
+    // Setting the same appearance again emits nothing.
+    theme.setAppearance("light");
+    QCOMPARE(changed.count(), 1);
+    QCOMPARE(appearanceSpy.count(), 1);
+    // Granular motion and corners signals never spuriously trigger paletteChanged.
+    theme.setReducedMotion(true);
+    QCOMPARE(motionSpy.count(), 1);
+    QCOMPARE(changed.count(), 2);
+    QCOMPARE(paletteSpy.count(), 1);
+    theme.setCorners(QStringLiteral("sharp"));
+    QCOMPARE(cornersSpy.count(), 1);
+    QCOMPARE(changed.count(), 3);
+    QCOMPARE(paletteSpy.count(), 1);
     // Forced light sets the dark theme's palette aside but keeps its accent,
     // darkened where it is used as ink on the light ground.
     QVERIFY(!theme.omarchy());
@@ -127,6 +153,9 @@ void ClothboundTests::themeAppearanceCanOverrideTheDesktop() {
     theme.setAppearance("bogus");
     QCOMPARE(theme.appearance(), QString("match"));
     QCOMPARE(theme.ground(), QString("#1a1b26"));
+    QCOMPARE(changed.count(), 4);
+    QCOMPARE(appearanceSpy.count(), 2);
+    QCOMPARE(paletteSpy.count(), 2);
 }
 
 void ClothboundTests::themeFollowsSystemColorSchemeWithoutOmarchy() {
@@ -179,6 +208,41 @@ void ClothboundTests::themeFollowsSystemColorSchemeWithoutOmarchy() {
     QVERIFY(!omarchy.hyprlandAvailable());
     QVERIFY(!omarchy.light());
     QCOMPARE(omarchy.ground(), QStringLiteral("#1a1b26"));
+
+    // Non-Omarchy watch restraint: never watch $HOME, ~/.local, ~/.config, /, or /tmp.
+    const QString homeClean = QDir::cleanPath(QDir::homePath());
+    const QString dotLocalClean = QDir::cleanPath(homeClean + QStringLiteral("/.local"));
+    const QString dotConfigClean = QDir::cleanPath(homeClean + QStringLiteral("/.config"));
+    const QString tempClean = QDir::cleanPath(QDir::tempPath());
+    auto assertNoBroadWatches = [&](const QStringList &paths) {
+        for (const QString &p : paths) {
+            const QString c = QDir::cleanPath(p);
+            QVERIFY2(c != QLatin1String("/") && c != homeClean && c != dotLocalClean && c != dotConfigClean &&
+                         c != tempClean,
+                     qPrintable(QStringLiteral("Forbidden broad watch path: %1").arg(c)));
+        }
+    };
+    {
+        Theme defaultTheme;
+        assertNoBroadWatches(defaultTheme.watchedPaths());
+    }
+    {
+        // When state/ exists but state/omarchy does not, watch ONLY state/ (not parents).
+        QTemporaryDir stateRoot;
+        const QString stateDir = stateRoot.filePath(QStringLiteral("state"));
+        QVERIFY(QDir().mkpath(stateDir));
+        Theme nonOmarchy(stateDir + QStringLiteral("/omarchy/current"));
+        const QStringList watched = nonOmarchy.watchedPaths();
+        assertNoBroadWatches(watched);
+        QCOMPARE(watched.size(), 1);
+        QCOMPARE(QDir::cleanPath(watched.first()), QDir::cleanPath(stateDir));
+    }
+    {
+        // When even state/ does not exist, watch nothing instead of walking up to ~/.local or $HOME.
+        QTemporaryDir absentRoot;
+        Theme fullyAbsent(absentRoot.filePath(QStringLiteral("missing/local/state/omarchy/current")));
+        QVERIFY(fullyAbsent.watchedPaths().isEmpty());
+    }
 }
 
 void ClothboundTests::flatpakMetadataAndDiagnosticsAreValid() {
@@ -195,6 +259,8 @@ void ClothboundTests::flatpakMetadataAndDiagnosticsAreValid() {
     qputenv("FLATPAK_ID", "app.clothbound.Reader");
     const QVariantMap sandboxInfo = check.machine();
     QCOMPARE(sandboxInfo.value(QStringLiteral("sandbox")).toString(), QStringLiteral("app.clothbound.Reader"));
+    QCOMPARE(Notifier::desktopEntryId(), QStringLiteral("app.clothbound.Reader"));
+    QCOMPARE(TrayIcon::iconId(), QStringLiteral("app.clothbound.Reader"));
     if (prevFlatpak.isEmpty())
         qunsetenv("FLATPAK_ID");
     else
@@ -364,6 +430,62 @@ void ClothboundTests::translatorFollowsTheLanguageFile() {
     // BCP-47 script tags are accepted too.
     write(dir.path() + "/language", "zh-Hans\n");
     QCOMPARE(Translator::readLanguage(dir.path() + "/language"), QString("zh-Hans"));
+
+    // Non-Omarchy system locale fallback + es/zh base mapping + watcher restraint + contextual lookup.
+    QCOMPARE(Translator::mapBaseLanguage(QStringLiteral("es")), QStringLiteral("es-MX"));
+    QCOMPARE(Translator::mapBaseLanguage(QStringLiteral("es-ES")), QStringLiteral("es-MX"));
+    QCOMPARE(Translator::mapBaseLanguage(QStringLiteral("zh")), QStringLiteral("zh-CN"));
+    QCOMPARE(Translator::mapBaseLanguage(QStringLiteral("zh-Hans")), QStringLiteral("zh-CN"));
+    QCOMPARE(Translator::mapBaseLanguage(QStringLiteral("zh-Hant")), QStringLiteral("zh-TW"));
+    QCOMPARE(Translator::mapBaseLanguage(QStringLiteral("zh-HK")), QStringLiteral("zh-TW"));
+    QCOMPARE(Translator::systemLanguage(QLocale(QStringLiteral("es_ES"))), QStringLiteral("es-MX"));
+    QCOMPARE(Translator::systemLanguage(QLocale(QStringLiteral("zh_CN"))), QStringLiteral("zh-CN"));
+    QCOMPARE(Translator::systemLanguage(QLocale(QStringLiteral("zh_TW"))), QStringLiteral("zh-TW"));
+    QCOMPARE(Translator::systemLanguage(QLocale(QStringLiteral("de_DE"))), QStringLiteral("de"));
+    QCOMPARE(Translator::systemLanguage(QLocale::c()), QStringLiteral("en"));
+
+    QTemporaryDir sysDir;
+    const QString catDir = sysDir.filePath(QStringLiteral("i18n"));
+    QVERIFY(QDir().mkpath(catDir));
+    write(catDir + QStringLiteral("/en.json"), R"({"%n books": {"one": "%n book", "other": "%n books"}})");
+    write(catDir + QStringLiteral("/es-MX.json"), R"({"Save": "Guardar"})");
+    write(catDir + QStringLiteral("/zh-CN.json"), R"({"Save": "保存"})");
+    write(catDir + QStringLiteral("/de.json"), R"({"Save": "Speichern"})");
+    write(catDir + QStringLiteral("/fr.json"),
+          "{\"Open\": \"Ouvrir\", \"Reader::Open\": \"Ouvrir le livre\", "
+          "\"Open\\u0004state\": \"Ouvert\", \"Reader::Open\\u0004state\": \"Livre ouvert\"}");
+
+    // Missing ~/.config/omarchy directory: Translator watches nothing (never watches ~/.config).
+    Translator nonOmarchyTr(sysDir.filePath(QStringLiteral("absent_omarchy/language")), catDir);
+    QVERIFY(nonOmarchyTr.watchedPaths().isEmpty());
+
+    // System locale fallback activates Spanish (es -> es-MX), Chinese (zh -> zh-CN), and German.
+    nonOmarchyTr.setSystemLocaleForTesting(QLocale(QStringLiteral("es_ES")));
+    QCOMPARE(nonOmarchyTr.language(), QStringLiteral("es-MX"));
+    QCOMPARE(nonOmarchyTr.translate("Main", "Save"), QStringLiteral("Guardar"));
+
+    nonOmarchyTr.setSystemLocaleForTesting(QLocale(QStringLiteral("zh_CN")));
+    QCOMPARE(nonOmarchyTr.language(), QStringLiteral("zh-CN"));
+    QCOMPARE(nonOmarchyTr.translate("Main", "Save"), QStringLiteral("保存"));
+
+    nonOmarchyTr.setSystemLocaleForTesting(QLocale(QStringLiteral("de_DE")));
+    QCOMPARE(nonOmarchyTr.language(), QStringLiteral("de"));
+    QCOMPARE(nonOmarchyTr.translate("Main", "Save"), QStringLiteral("Speichern"));
+
+    // Explicit base-language codes ("es", "zh") still resolve es-MX / zh-CN catalogs rather than English.
+    nonOmarchyTr.setLanguage(QStringLiteral("es"));
+    QCOMPARE(nonOmarchyTr.translate("Main", "Save"), QStringLiteral("Guardar"));
+    nonOmarchyTr.setLanguage(QStringLiteral("zh"));
+    QCOMPARE(nonOmarchyTr.translate("Main", "Save"), QStringLiteral("保存"));
+
+    // Optional context::sourceText and sourceText\x04disambiguation lookup with fallback to sourceText.
+    nonOmarchyTr.setLanguage(QStringLiteral("fr"));
+    QCOMPARE(nonOmarchyTr.translate("Reader", "Open", "state"), QStringLiteral("Livre ouvert"));
+    QCOMPARE(nonOmarchyTr.translate("Library", "Open", "state"), QStringLiteral("Ouvert"));
+    QCOMPARE(nonOmarchyTr.translate("Reader", "Open"), QStringLiteral("Ouvrir le livre"));
+    QCOMPARE(nonOmarchyTr.translate("Library", "Open"), QStringLiteral("Ouvrir"));
+
+    nonOmarchyTr.setLanguage(QStringLiteral("en"));
 }
 
 void ClothboundTests::translatorPicksPluralForms() {
@@ -1003,6 +1125,52 @@ void ClothboundTests::identityResolvesSwapsAndMislabels() {
 }
 
 void ClothboundTests::instanceHandsOver() {
+    // 1. Strict deep-link validation (clothbound://add?url=...) and arg normalization.
+    {
+        QString decoded;
+        QString err;
+        QVERIFY(parseDeepLinkAddUrl(
+            QStringLiteral("clothbound://add?url=https%3A%2F%2Fexample.com%2Fessay%3Fa%3D1%26b%3D2"), &decoded, &err));
+        QCOMPARE(decoded, QStringLiteral("https://example.com/essay?a=1&b=2"));
+        QVERIFY(err.isEmpty());
+
+        QVERIFY(parseDeepLinkAddUrl(QStringLiteral("clothbound://add?url=http%3A%2F%2Fexample.org%2Fpaper.pdf"),
+                                    &decoded, &err));
+        QCOMPARE(decoded, QStringLiteral("http://example.org/paper.pdf"));
+
+        QVERIFY(parseDeepLinkAddUrl(QStringLiteral("clothbound://add?url=arxiv%3A2305.14314v2"), &decoded, &err));
+        QCOMPARE(decoded, QStringLiteral("arxiv:2305.14314v2"));
+
+        QVERIFY(parseDeepLinkAddUrl(QStringLiteral("clothbound://add?url=arxiv%3Ahep-th%2F9901001"), &decoded, &err));
+        QCOMPARE(decoded, QStringLiteral("arxiv:hep-th/9901001"));
+
+        const QStringList rejected{
+            QStringLiteral("clothbound://add?url=file%3A%2F%2F%2Fetc%2Fpasswd"),
+            QStringLiteral("clothbound://add?url=javascript%3Aalert(1)"),
+            QStringLiteral("clothbound://add?url=data%3Atext%2Fhtml%2C%3Cscript%3E"),
+            QStringLiteral("clothbound://add?url=ftp%3A%2F%2Fexample.com%2Fa.epub"),
+            QStringLiteral("clothbound://open?url=https%3A%2F%2Fexample.com"),
+            QStringLiteral("clothbound://add/extra?url=https%3A%2F%2Fexample.com"),
+            QStringLiteral("clothbound://add?other=https%3A%2F%2Fexample.com"),
+            QStringLiteral("clothbound://add?url=arxiv%3A..%2Fetc%2Fpasswd"),
+            QStringLiteral("clothbound://add?url=https%3A%2F%2Fexample.com%2F%00evil"),
+            QStringLiteral("clothbound://add?url=https://example.com/") + QChar('\0') + QStringLiteral("evil"),
+            QStringLiteral("clothbound://add?url=https://example.com/\r\nevil"),
+            QStringLiteral("clothbound://add?url=https://example.com/") + QString(4100, QLatin1Char('a')),
+            QStringLiteral("https://example.com/not-a-deep-link"),
+        };
+        for (const QString &bad : rejected) {
+            QVERIFY2(!parseDeepLinkAddUrl(bad, &decoded, &err), qPrintable(bad));
+            QVERIFY2(decoded.isEmpty(), qPrintable(bad));
+            QVERIFY2(!err.isEmpty(), qPrintable(bad));
+        }
+
+        const QString link = QStringLiteral("clothbound://add?url=https%3A%2F%2Fexample.com%2Farticle");
+        QVERIFY(isDeepLinkArg(link));
+        QCOMPARE(normalizeBookArg(link), link);
+        QCOMPARE(normalizeBookArg(QStringLiteral("file:///tmp/sample.epub")), QStringLiteral("/tmp/sample.epub"));
+    }
+
     if (!QDBusConnection::sessionBus().isConnected())
         QSKIP("No session bus");
     Instance running;
@@ -1013,6 +1181,14 @@ void ClothboundTests::instanceHandsOver() {
     QVERIFY(Instance::passToRunning(QStringLiteral("/books/The Time Machine.epub")));
     QVERIFY(activated.wait(2000));
     QCOMPARE(activated.first().first().toString(), QStringLiteral("/books/The Time Machine.epub"));
+
+    QSignalSpy batchSpy(&running, &Instance::activatedBatch);
+    const QStringList batch{QStringLiteral("/books/One.epub"),
+                            QStringLiteral("clothbound://add?url=https%3A%2F%2Fexample.com%2Fpost")};
+    QVERIFY(Instance::passBatchToRunning(batch));
+    QVERIFY(batchSpy.wait(2000));
+    QCOMPARE(batchSpy.first().first().toStringList(), batch);
+
     // Without a window there's nothing to show, and nothing fails.
     running.bringBack();
 }
@@ -1077,12 +1253,48 @@ void ClothboundTests::instanceFocusesHyprlandOverSocketWithoutMutatingEnv() {
 void ClothboundTests::notifierTracksTokensPerIdAndCleansClosed() {
     Notifier notifier;
     QSignalSpy clicked(&notifier, &Notifier::clicked);
-    // Simulate clickable IDs via public slots (no live notification daemon required).
+    // Unknown notification IDs are ignored safely.
     notifier.onActivationToken(10, QStringLiteral("ignored-unknown"));
     notifier.onActionInvoked(10, QStringLiteral("default"));
     QCOMPARE(clicked.count(), 0);
     notifier.onNotificationClosed(10, 2);
     QCOMPARE(notifier.pendingCount(), 0);
+
+    // Registered clickable notifications match their per-ID activation token and emit clicked(token).
+    notifier.registerClickableIdForTesting(42);
+    notifier.registerClickableIdForTesting(99);
+    QCOMPARE(notifier.pendingCount(), 2);
+    notifier.onActivationToken(42, QStringLiteral("xdg-token-42"));
+    notifier.onActivationToken(99, QStringLiteral("xdg-token-99"));
+
+    // Non-default action consumes the ID without emitting clicked.
+    notifier.onActionInvoked(99, QStringLiteral("dismiss"));
+    QCOMPARE(clicked.count(), 0);
+    QCOMPARE(notifier.pendingCount(), 1);
+
+    // Default action emits clicked with the matching token and clears pending state.
+    notifier.onActionInvoked(42, QStringLiteral("default"));
+    QCOMPARE(clicked.count(), 1);
+    QCOMPARE(clicked.first().first().toString(), QStringLiteral("xdg-token-42"));
+    QCOMPARE(notifier.pendingCount(), 0);
+
+    // Duplicate invocation after handling does not re-emit.
+    notifier.onActionInvoked(42, QStringLiteral("default"));
+    QCOMPARE(clicked.count(), 1);
+
+    // Closing a pending notification cleans both ID and token.
+    notifier.registerClickableIdForTesting(77);
+    notifier.onActivationToken(77, QStringLiteral("xdg-token-77"));
+    QCOMPARE(notifier.pendingCount(), 1);
+    notifier.onNotificationClosed(77, 1);
+    QCOMPARE(notifier.pendingCount(), 0);
+    notifier.onActionInvoked(77, QStringLiteral("default"));
+    QCOMPARE(clicked.count(), 1);
+
+    // FLATPAK_ID is honored for desktop-entry and icon ID (tested without mutating environ after threads start).
+    QCOMPARE(Notifier::desktopEntryId(QString()), QStringLiteral("clothbound"));
+    QCOMPARE(Notifier::desktopEntryId(QStringLiteral("app.clothbound.Reader")),
+             QStringLiteral("app.clothbound.Reader"));
 }
 
 void ClothboundTests::pointerDriverSendsPublicEvents() {
@@ -2435,6 +2647,121 @@ Item {
     QVERIFY(erQml.contains(QStringLiteral("contents.open ? contents.close() : view.showContents()")));
     QVERIFY(erQml.contains(QStringLiteral("marksPanel.open ? marksPanel.close() : view.showMarks()")));
     QVERIFY(erQml.contains(QStringLiteral("voicePanel.open ? voicePanel.close() : view.showVoices()")));
+
+    // Wave 6 TrayIcon checks: FLATPAK_ID icon, RTL/LTR menuTextDirection, and live retranslate revision bump.
+    {
+        const Qt::LayoutDirection prevDir = QGuiApplication::layoutDirection();
+        auto restore = qScopeGuard([prevDir] { QGuiApplication::setLayoutDirection(prevDir); });
+        QCOMPARE(TrayIcon::iconId(QString()), QStringLiteral("clothbound"));
+        QCOMPARE(TrayIcon::iconId(QStringLiteral("app.clothbound.Reader")),
+                 QStringLiteral("app.clothbound.Reader"));
+
+        QGuiApplication::setLayoutDirection(Qt::LeftToRight);
+        QCOMPARE(TrayIcon::menuTextDirection(), QStringLiteral("ltr"));
+        QGuiApplication::setLayoutDirection(Qt::RightToLeft);
+        QCOMPARE(TrayIcon::menuTextDirection(), QStringLiteral("rtl"));
+
+        const uint revBefore = tray.menuRevision();
+        tray.retranslate();
+        QCOMPARE(tray.menuRevision(), revBefore + 1);
+    }
+
+    // Wave P2 PortalFilePicker: stale D-Bus path rejection, generation guard, and SaveFile/SingleFolder/CoverImage routing.
+    {
+        PortalFilePicker picker;
+        QSignalSpy chosenSpy(&picker, &FilePicker::chosen);
+        QSignalSpy saveSpy(&picker, &FilePicker::saveFileChosen);
+        QSignalSpy folderSpy(&picker, &FilePicker::folderChosen);
+        QSignalSpy coverSpy(&picker, &FilePicker::coverImageChosen);
+        QSignalSpy failSpy(&picker, &FilePicker::failed);
+
+        const QString activePath = QStringLiteral("/org/freedesktop/portal/desktop/request/1_42/active_1");
+        const QString stalePath = QStringLiteral("/org/freedesktop/portal/desktop/request/1_42/stale_0");
+        const QDBusMessage activeMsg = QDBusMessage::createSignal(
+            activePath, QStringLiteral("org.freedesktop.portal.Request"), QStringLiteral("Response"));
+        const QDBusMessage staleMsg = QDBusMessage::createSignal(
+            stalePath, QStringLiteral("org.freedesktop.portal.Request"), QStringLiteral("Response"));
+
+        picker.m_pendingPath = activePath;
+        picker.m_pendingAction = PortalFilePicker::Action::SaveFile;
+        picker.m_pendingTag = QStringLiteral("m4b");
+        const int genBefore = picker.m_pendingGeneration;
+
+        // Stale or empty-path Response must be ignored without clearing active request.
+        picker.handleResponse(0, {{QStringLiteral("uris"), QStringList{QStringLiteral("file:///tmp/wrong.m4b")}}},
+                              staleMsg);
+        picker.handleResponse(0, {{QStringLiteral("uris"), QStringList{QStringLiteral("file:///tmp/empty.m4b")}}},
+                              QDBusMessage());
+        QCOMPARE(saveSpy.count(), 0);
+        QCOMPARE(failSpy.count(), 0);
+        QCOMPARE(picker.m_pendingPath, activePath);
+        QCOMPARE(picker.m_pendingAction, PortalFilePicker::Action::SaveFile);
+
+        // Matching path delivers saveFileChosen, clears pending state, and bumps generation guard.
+        picker.handleResponse(0, {{QStringLiteral("uris"), QStringList{QStringLiteral("file:///tmp/book.m4b")}}},
+                              activeMsg);
+        QCOMPARE(saveSpy.count(), 1);
+        QCOMPARE(saveSpy.first().at(0).toUrl(), QUrl(QStringLiteral("file:///tmp/book.m4b")));
+        QCOMPARE(saveSpy.first().at(1).toString(), QStringLiteral("m4b"));
+        QCOMPARE(picker.m_pendingAction, PortalFilePicker::Action::None);
+        QVERIFY(picker.m_pendingGeneration > genBefore);
+
+        // Duplicate late response on the same path after completion is ignored.
+        picker.handleResponse(0, {{QStringLiteral("uris"), QStringList{QStringLiteral("file:///tmp/book.m4b")}}},
+                              activeMsg);
+        QCOMPARE(saveSpy.count(), 1);
+
+        // SingleFolder routing.
+        picker.m_pendingPath = activePath;
+        picker.m_pendingAction = PortalFilePicker::Action::SingleFolder;
+        picker.m_pendingTag = QStringLiteral("sync");
+        picker.handleResponse(0, {{QStringLiteral("uris"), QStringList{QStringLiteral("file:///tmp/syncdir")}}},
+                              activeMsg);
+        QCOMPARE(folderSpy.count(), 1);
+        QCOMPARE(folderSpy.first().at(0).toUrl(), QUrl(QStringLiteral("file:///tmp/syncdir")));
+        QCOMPARE(folderSpy.first().at(1).toString(), QStringLiteral("sync"));
+
+        // CoverImage routing.
+        picker.m_pendingPath = activePath;
+        picker.m_pendingAction = PortalFilePicker::Action::CoverImage;
+        picker.m_pendingTag = QStringLiteral("book-7");
+        picker.handleResponse(0, {{QStringLiteral("uris"), QStringList{QStringLiteral("file:///tmp/cover.png")}}},
+                              activeMsg);
+        QCOMPARE(coverSpy.count(), 1);
+        QCOMPARE(coverSpy.first().at(0).toUrl(), QUrl(QStringLiteral("file:///tmp/cover.png")));
+        QCOMPARE(coverSpy.first().at(1).toString(), QStringLiteral("book-7"));
+
+        // User cancel (response == 1) is silent; portal error (response == 2) emits failed().
+        picker.m_pendingPath = activePath;
+        picker.m_pendingAction = PortalFilePicker::Action::Open;
+        picker.handleResponse(1, {}, activeMsg);
+        QCOMPARE(chosenSpy.count(), 0);
+        QCOMPARE(failSpy.count(), 0);
+
+        picker.m_pendingPath = activePath;
+        picker.m_pendingAction = PortalFilePicker::Action::Open;
+        picker.handleResponse(2, {}, activeMsg);
+        QCOMPARE(failSpy.count(), 1);
+
+        picker.setParentWindow(nullptr);
+        QVERIFY(picker.parentWindowIdentifier().isEmpty());
+    }
+
+    // Wave 5 CLI: parser.parse() returns exit codes cleanly in-process without calling ::exit().
+    {
+        QVERIFY(isCliCommand(QStringLiteral("export-m4b")));
+        QVERIFY(isCliCommand(QStringLiteral("sync")));
+        QCOMPARE(runCli({QStringLiteral("clothbound"), QStringLiteral("list"), QStringLiteral("--unknown-option-xyz")}),
+                 1);
+        QCOMPARE(runCli({QStringLiteral("clothbound"), QStringLiteral("list"), QStringLiteral("--help")}), 0);
+        QCOMPARE(runCli({QStringLiteral("clothbound"), QStringLiteral("export-m4b"), QStringLiteral("--chapters"),
+                         QStringLiteral("not-a-range"), QStringLiteral("book.epub")}),
+                 1);
+        QCOMPARE(runCli({QStringLiteral("clothbound"), QStringLiteral("ai"), QStringLiteral("status"),
+                         QStringLiteral("--provider"), QStringLiteral("bogus")}),
+                 1);
+        QCOMPARE(runCli({QStringLiteral("clothbound"), QStringLiteral("sync"), QStringLiteral("bogus")}), 1);
+    }
 }
 
 void ClothboundTests::pdfPagesRawCacheAndDownscaleReuse() {
@@ -2985,13 +3312,30 @@ void ClothboundTests::opdsCoverProviderWiring() {
     QFile mainFile(srcRoot + QStringLiteral("/app/main.cpp"));
     QVERIFY(mainFile.open(QIODevice::ReadOnly));
     const QString mainCpp = QString::fromUtf8(mainFile.readAll());
-    const qsizetype opdsPos = mainCpp.indexOf(QStringLiteral("OpdsClient opds("));
+    const qsizetype ctxPos = mainCpp.indexOf(QStringLiteral("AppContext ctx;"));
     const qsizetype enginePos = mainCpp.indexOf(QStringLiteral("QQmlApplicationEngine engine;"));
-    const qsizetype providerPos = mainCpp.indexOf(
-        QStringLiteral("engine.addImageProvider(QStringLiteral(\"opdscover\"), new OpdsCoverProvider(&opds));"));
-    QVERIFY(opdsPos > 0);
-    QVERIFY(enginePos > opdsPos);
-    QVERIFY(providerPos > enginePos);
+    QVERIFY(ctxPos > 0);
+    QVERIFY(enginePos > ctxPos);
+    QVERIFY(!mainCpp.contains(QStringLiteral("Http1NetworkAccessManager")));
+    QVERIFY(!mainCpp.contains(QStringLiteral("QSGRendererInterface::Metal")));
+
+    QFile ctxHeader(srcRoot + QStringLiteral("/app/appcontext.h"));
+    QVERIFY(ctxHeader.open(QIODevice::ReadOnly));
+    const QString appContextH = QString::fromUtf8(ctxHeader.readAll());
+    const qsizetype libMemberPos = appContextH.indexOf(QStringLiteral("std::unique_ptr<Library> m_library;"));
+    const qsizetype keysMemberPos = appContextH.indexOf(QStringLiteral("std::unique_ptr<SecretKeyStore> m_keys;"));
+    const qsizetype opdsMemberPos = appContextH.indexOf(QStringLiteral("std::unique_ptr<OpdsClient> m_opds;"));
+    QVERIFY(libMemberPos > 0);
+    QVERIFY(keysMemberPos > libMemberPos);
+    QVERIFY(opdsMemberPos > keysMemberPos);
+
+    QFile ctxCppFile(srcRoot + QStringLiteral("/app/appcontext.cpp"));
+    QVERIFY(ctxCppFile.open(QIODevice::ReadOnly));
+    const QString appContextCpp = QString::fromUtf8(ctxCppFile.readAll());
+    QVERIFY(appContextCpp.contains(QStringLiteral("m_opds = std::make_unique<OpdsClient>(")));
+    QVERIFY(appContextCpp.contains(
+        QStringLiteral("engine.addImageProvider(QStringLiteral(\"opdscover\"), new OpdsCoverProvider(m_opds.get()));")));
+    QVERIFY(appContextCpp.contains(QStringLiteral("setContextProperty(QStringLiteral(\"syncBridge\"), m_syncBridge.get())")));
 
     QFile catalogsFile(srcRoot + QStringLiteral("/ui/library/CatalogsSheet.qml"));
     QVERIFY(catalogsFile.open(QIODevice::ReadOnly));

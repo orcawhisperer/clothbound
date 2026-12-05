@@ -14,28 +14,42 @@
 #include "audio/audiocache.h"
 #include "audio/narration.h"
 #include "formats/bookscheme.h"
+#include "formats/coverprovider.h"
 #include "library/library.h"
 #include "library/libraryindex.h"
 #include "library/librarymodel.h"
 #include "library/libraryschema.h"
 #include "library/marks.h"
+#include "library/syncbridge.h"
+#include "mcp/libraryqueryservice.h"
 #include "reader/reader.h"
 #include "testbooks.h"
 
+#include <QColor>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QPageSize>
+#include <QPainter>
+#include <QPdfWriter>
 #include <QQmlComponent>
 #include <QQmlContext>
 #include <QQmlEngine>
 #include <QQmlError>
+#include <QRegularExpression>
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
+#include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QThreadPool>
 #include <QUrl>
 #include <memory>
 
@@ -107,9 +121,16 @@ bool hasIndex(QSqlDatabase &db, const QString &indexName) {
 class W8StoragePaletteTests : public QObject {
     Q_OBJECT
 
+private:
+    QTemporaryDir m_xdgConfigDir;
+
 private slots:
     void initTestCase() {
+        QVERIFY(m_xdgConfigDir.isValid());
+        // Isolate process env once before any worker threads spawn (TSan-safe:
+        // never call qputenv/qunsetenv after background pools exist).
         qputenv("CLOTHBOUND_MUTE", "1");
+        qputenv("XDG_CONFIG_HOME", m_xdgConfigDir.path().toUtf8());
     }
 
     // 1. SQLite v4 -> v5 migration: orphan pruning, data preservation, index
@@ -209,11 +230,11 @@ private slots:
         }
         QSqlDatabase::removeDatabase(seedConn);
 
-        // Open via Library -> must atomically migrate v4 -> v6 (v5 FK cascade + v6 indexes).
+        // Open via Library -> must atomically migrate v4 -> v7 (v5 FK cascade + v6 indexes + v7 overrides/UUIDs).
         Library lib(dataDir, cacheDir);
         QVERIFY2(lib.open(), qPrintable(lib.errorString()));
-        QCOMPARE(LibrarySchema::kLatestVersion, 6);
-        QCOMPARE(lib.schemaVersion(), 6);
+        QCOMPARE(LibrarySchema::kLatestVersion, 7);
+        QCOMPARE(lib.schemaVersion(), 7);
         QCOMPARE(LibrarySavepoint::activeDepth(), 0);
 
         QSqlDatabase db = lib.database();
@@ -230,10 +251,11 @@ private slots:
         {
             QSqlQuery metaQ(db);
             QVERIFY(metaQ.exec(QStringLiteral("SELECT value FROM meta WHERE key = 'schema'")) && metaQ.next());
-            QCOMPARE(metaQ.value(0).toString(), QStringLiteral("6"));
+            QCOMPARE(metaQ.value(0).toString(), QStringLiteral("7"));
         }
 
-        // Verify CASCADE foreign keys exist on all 5 child tables and all v5/v6 indexes exist.
+        // Verify CASCADE foreign keys exist on all 6 child tables (including v7 book_overrides)
+        // and all v5/v6/v7 indexes exist.
         const QStringList childTables = {
             QStringLiteral("annotations"),
             QStringLiteral("chapter_lengths"),
@@ -243,12 +265,15 @@ private slots:
         };
         for (const QString &table : childTables)
             QVERIFY2(hasCascadeFkToBooks(db, table), qPrintable(table));
+        QVERIFY(hasCascadeFkToBooks(db, QStringLiteral("book_overrides")));
         QVERIFY(hasIndex(db, QStringLiteral("annotations_book")));
         QVERIFY(hasIndex(db, QStringLiteral("annotations_updated")));
         QVERIFY(hasIndex(db, QStringLiteral("idx_book_settings_key")));
         QVERIFY(hasIndex(db, QStringLiteral("idx_reading_days_day")));
+        QVERIFY(hasIndex(db, QStringLiteral("idx_annotations_uuid")));
 
-        // Verify all orphans (book_id = 9999) were pruned, while valid data for books 1 & 2 survived intact.
+        // Verify all orphans (book_id = 9999) were pruned, while valid data for books 1 & 2 survived intact
+        // and v7 backfilled deterministic non-empty RFC 4122 UUIDs on legacy annotations.
         for (const QString &table : childTables) {
             QCOMPARE(countRows(db, table, 9999), 0);
             QVERIFY2(countRows(db, table, 1) > 0, qPrintable(table));
@@ -256,13 +281,17 @@ private slots:
         }
         {
             QSqlQuery ann(db);
-            QVERIFY(ann.exec(QStringLiteral("SELECT id, text, note, prefix, suffix FROM annotations WHERE book_id = 2")));
+            QVERIFY(ann.exec(QStringLiteral("SELECT id, text, note, prefix, suffix, uuid FROM annotations WHERE book_id = 2")));
             QVERIFY(ann.next());
             QCOMPARE(ann.value(0).toInt(), 20);
             QCOMPARE(ann.value(1).toString(), QStringLiteral("quote 2"));
             QCOMPARE(ann.value(2).toString(), QStringLiteral("note 2"));
             QCOMPARE(ann.value(3).toString(), QStringLiteral("pre 2"));
             QCOMPARE(ann.value(4).toString(), QStringLiteral("suf 2"));
+            const QString uuid = ann.value(5).toString();
+            static const QRegularExpression uuidRe(
+                QStringLiteral("^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"));
+            QVERIFY2(uuidRe.match(uuid).hasMatch(), qPrintable(uuid));
         }
 
         // Direct SQL delete of book 1 must cascade across ALL 5 child tables without touching book 2.
@@ -286,8 +315,8 @@ private slots:
         }
     }
 
-    // 2. Fail-closed user_version > 6 (7 and 99) for both open() and openReadOnly(),
-    //    plus pre-v1 -> v6 full migration chain.
+    // 2. Fail-closed user_version > 7 (8 and 99) for both open() and openReadOnly(),
+    //    plus pre-v1 -> v7 full migration chain.
     void failClosedFutureVersionAndLegacyUpgrade() {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
@@ -298,11 +327,11 @@ private slots:
         {
             Library lib(dataDir, cacheDir);
             QVERIFY(lib.open());
-            QCOMPARE(lib.schemaVersion(), 6);
+            QCOMPARE(lib.schemaVersion(), 7);
         }
 
-        // Bump user_version to 7 (immediately above kLatestVersion = 6): must fail closed.
-        for (const int futureVer : {7, 99}) {
+        // Bump user_version to 8 (immediately above kLatestVersion = 7): must fail closed.
+        for (const int futureVer : {8, 99}) {
             const QString conn = QStringLiteral("w8-future-%1").arg(futureVer);
             {
                 QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
@@ -317,34 +346,34 @@ private slots:
             Library rw(dataDir, cacheDir);
             QVERIFY(!rw.open());
             QVERIFY2(rw.errorString().contains(QString::number(futureVer)), qPrintable(rw.errorString()));
-            QVERIFY2(rw.errorString().contains(QStringLiteral("6")), qPrintable(rw.errorString()));
+            QVERIFY2(rw.errorString().contains(QStringLiteral("7")), qPrintable(rw.errorString()));
 
             Library ro(dataDir, cacheDir);
             QVERIFY(!ro.openReadOnly(dbPath));
             QVERIFY2(ro.errorString().contains(QString::number(futureVer)), qPrintable(ro.errorString()));
-            QVERIFY2(ro.errorString().contains(QStringLiteral("6")), qPrintable(ro.errorString()));
+            QVERIFY2(ro.errorString().contains(QStringLiteral("7")), qPrintable(ro.errorString()));
         }
 
-        // Reset back to 6 and confirm openReadOnly succeeds.
+        // Reset back to 7 and confirm openReadOnly succeeds.
         {
-            const QString conn = QStringLiteral("w8-reset-v6");
+            const QString conn = QStringLiteral("w8-reset-v7");
             {
                 QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
                 db.setDatabaseName(dbPath);
                 QVERIFY(db.open());
                 QSqlQuery q(db);
-                QVERIFY(q.exec(QStringLiteral("PRAGMA user_version = 6")));
+                QVERIFY(q.exec(QStringLiteral("PRAGMA user_version = 7")));
                 db.close();
             }
             QSqlDatabase::removeDatabase(conn);
 
             Library ro(dataDir, cacheDir);
             QVERIFY2(ro.openReadOnly(dbPath), qPrintable(ro.errorString()));
-            QCOMPARE(ro.schemaVersion(), 6);
+            QCOMPARE(ro.schemaVersion(), 7);
         }
 
-        // Pre-v1 (user_version = 0) legacy DB migrates cleanly 0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6
-        // preserving legacy rows, enforcing ON DELETE CASCADE, and creating v6 indexes.
+        // Pre-v1 (user_version = 0) legacy DB migrates cleanly 0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7
+        // preserving legacy rows, enforcing ON DELETE CASCADE, creating v6/v7 indexes, and backfilling UUIDs.
         const QString legData = dir.filePath(QStringLiteral("legacy-data"));
         const QString legCache = dir.filePath(QStringLiteral("legacy-cache"));
         QVERIFY(QDir().mkpath(legData));
@@ -393,17 +422,24 @@ private slots:
 
             Library migrated(legData, legCache);
             QVERIFY2(migrated.open(), qPrintable(migrated.errorString()));
-            QCOMPARE(migrated.schemaVersion(), 6);
+            QCOMPARE(migrated.schemaVersion(), 7);
             QCOMPARE(migrated.record(1).title, QStringLiteral("Legacy V0"));
             QSqlDatabase db = migrated.database();
             QVERIFY(hasCascadeFkToBooks(db, QStringLiteral("annotations")));
             QVERIFY(hasCascadeFkToBooks(db, QStringLiteral("chapter_lengths")));
             QVERIFY(hasCascadeFkToBooks(db, QStringLiteral("reading_days")));
             QVERIFY(hasCascadeFkToBooks(db, QStringLiteral("book_settings")));
+            QVERIFY(hasCascadeFkToBooks(db, QStringLiteral("book_overrides")));
             QVERIFY(hasIndex(db, QStringLiteral("idx_book_settings_key")));
             QVERIFY(hasIndex(db, QStringLiteral("idx_reading_days_day")));
+            QVERIFY(hasIndex(db, QStringLiteral("idx_annotations_uuid")));
             QVERIFY(hasCascadeFkToBooks(db, QStringLiteral("book_collections")));
             QCOMPARE(countRows(db, QStringLiteral("annotations"), 1), 1);
+            {
+                QSqlQuery uq(db);
+                QVERIFY(uq.exec(QStringLiteral("SELECT uuid FROM annotations WHERE id = 5")) && uq.next());
+                QVERIFY(!uq.value(0).toString().isEmpty());
+            }
             QSqlQuery del(db);
             QVERIFY(del.exec(QStringLiteral("DELETE FROM books WHERE id = 1")));
             QCOMPARE(countRows(db, QStringLiteral("annotations"), 1), 0);
@@ -809,7 +845,7 @@ private slots:
 
         Library lib(dataDir, cacheDir);
         QVERIFY2(lib.open(), qPrintable(lib.errorString()));
-        QCOMPARE(lib.schemaVersion(), 6);
+        QCOMPARE(lib.schemaVersion(), 7);
 
         QSqlDatabase dbA = lib.database();
         QVERIFY(hasIndex(dbA, QStringLiteral("idx_book_settings_key")));
@@ -929,6 +965,609 @@ private slots:
             for (const QString &p : paths)
                 QVERIFY(lib.isInCollection(lib.idForPath(p), colId));
         }
+    }
+
+    // 7. Schema v7 non-destructive metadata overrides + custom cover storage
+    //    surviving rescans + read-only MCP visibility + clean reset.
+    void schemaV7MetadataOverridesCustomCoverAndRescanPersistence() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString dataDir = dir.filePath(QStringLiteral("data"));
+        const QString cacheDir = dir.filePath(QStringLiteral("cache"));
+        const QString booksDir = dir.filePath(QStringLiteral("books"));
+        QVERIFY(QDir().mkpath(booksDir));
+
+        const QString epubPath = booksDir + QStringLiteral("/original.epub");
+        QVERIFY(TestBooks::write(
+            epubPath, makeNamedEpub("Original Scan Title", "Original Author", "<p>Chapter one prose.</p>",
+                                    "Original Series", 1.0)));
+
+        const QString customImgPath = dir.filePath(QStringLiteral("custom_cover.png"));
+        {
+            QImage img(240, 360, QImage::Format_ARGB32);
+            img.fill(QColor(0x28, 0x48, 0x78));
+            QVERIFY(img.save(customImgPath, "PNG"));
+        }
+
+        int bookId = 0;
+        QString savedCoverPath;
+        {
+            Library lib(dataDir, cacheDir);
+            QVERIFY2(lib.open(), qPrintable(lib.errorString()));
+            lib.addFolder(booksDir);
+            QTRY_VERIFY_WITH_TIMEOUT(!lib.scanning() && lib.bookCount() == 1, 5000);
+            bookId = lib.idForPath(epubPath);
+            QVERIFY(bookId > 0);
+            QCOMPARE(lib.record(bookId).title, QStringLiteral("Original Scan Title"));
+            QVERIFY(!lib.hasMetadataOverride(bookId));
+
+            // Apply non-destructive metadata overrides.
+            QVERIFY(lib.setBookMetadataOverride(bookId, {
+                                                            {QStringLiteral("title"), QStringLiteral("The Overridden Title")},
+                                                            {QStringLiteral("author"), QStringLiteral("Ada Lovelace")},
+                                                            {QStringLiteral("series"), QStringLiteral("Analytical Engines")},
+                                                            {QStringLiteral("seriesIndex"), 3.5},
+                                                        }));
+            QVERIFY(lib.hasMetadataOverride(bookId));
+            const BookRecord overridden = lib.record(bookId);
+            QCOMPARE(overridden.title, QStringLiteral("The Overridden Title"));
+            QCOMPARE(overridden.author, QStringLiteral("Ada Lovelace"));
+            QCOMPARE(overridden.series, QStringLiteral("Analytical Engines"));
+            QCOMPARE(overridden.seriesIndex, 3.5);
+            QCOMPARE(overridden.sortTitle, QStringLiteral("overridden title"));
+            QCOMPARE(overridden.sortAuthor, QStringLiteral("Lovelace, Ada"));
+            QVERIFY(overridden.workKey.contains(QStringLiteral("lovelace")));
+            QCOMPARE(lib.works()->get(0).value(QStringLiteral("title")).toString(),
+                     QStringLiteral("The Overridden Title"));
+
+            // Reject remote URL for custom cover; accept local PNG and save JPEG under dataDir/custom_covers/.
+            QVERIFY(!lib.setBookCustomCover(bookId, QUrl(QStringLiteral("https://example.com/cover.jpg"))));
+            QVERIFY(lib.setBookCustomCover(bookId, QUrl::fromLocalFile(customImgPath)));
+            const QString cUrl = lib.coverUrl(bookId);
+            QVERIFY2(cUrl.contains(QStringLiteral("/custom_covers/")), qPrintable(cUrl));
+            QVERIFY2(!cUrl.contains(cacheDir), qPrintable(cUrl));
+            QVERIFY2(!cUrl.contains(QStringLiteral("&book=")), qPrintable(cUrl));
+            savedCoverPath = QUrl(cUrl.section(QLatin1Char('?'), 0, 0)).toLocalFile();
+            QVERIFY2(QFileInfo::exists(savedCoverPath), qPrintable(savedCoverPath));
+
+            // Add a highlight so we verify cross-book marks also reflect overridden title/author.
+            Marks marks(&lib);
+            marks.setBook(bookId);
+            QVERIFY(marks.addHighlight(0, 0, 12, QStringLiteral("Chapter one"), QStringLiteral("yellow"),
+                                       QStringLiteral("Ch 1")) > 0);
+
+            // Rewrite EPUB on disk (forcing mtime/size change) and rescan: overrides MUST survive!
+            QVERIFY(TestBooks::write(
+                epubPath, makeNamedEpub("Rescanned File Title", "Rescanned Author",
+                                        "<p>Chapter one prose with updated file contents for rescan.</p>",
+                                        "Rescanned Series", 9.0)));
+            lib.rescan();
+            QTRY_VERIFY_WITH_TIMEOUT(!lib.scanning(), 5000);
+
+            const BookRecord afterRescan = lib.record(bookId);
+            QCOMPARE(afterRescan.title, QStringLiteral("The Overridden Title"));
+            QCOMPARE(afterRescan.author, QStringLiteral("Ada Lovelace"));
+            QCOMPARE(afterRescan.series, QStringLiteral("Analytical Engines"));
+            QCOMPARE(afterRescan.seriesIndex, 3.5);
+            QVERIFY(afterRescan.cover.startsWith(QStringLiteral("custom_covers/")));
+        }
+
+        // Fresh reopen and read-only LibraryQueryService (MCP) both see overrides automatically.
+        {
+            Library reopened(dataDir, cacheDir);
+            QVERIFY2(reopened.open(), qPrintable(reopened.errorString()));
+            QVERIFY(reopened.hasMetadataOverride(bookId));
+            QCOMPARE(reopened.record(bookId).title, QStringLiteral("The Overridden Title"));
+            QCOMPARE(reopened.record(bookId).author, QStringLiteral("Ada Lovelace"));
+            QCOMPARE(reopened.record(bookId).series, QStringLiteral("Analytical Engines"));
+
+            LibraryQueryService svc(nullptr, nullptr, nullptr,
+                                    {cacheDir + QStringLiteral("/index.sqlite"),
+                                     dataDir + QStringLiteral("/library.sqlite")});
+            QString err;
+            QVERIFY2(svc.openReadOnlyLibrary(&err), qPrintable(err));
+            const QJsonObject booksObj = svc.listBooks({}, {}, {}, 20);
+            QCOMPARE(booksObj.value(QStringLiteral("count")).toInt(), 1);
+            const QJsonObject firstBook = booksObj.value(QStringLiteral("books")).toArray()[0].toObject();
+            QCOMPARE(firstBook.value(QStringLiteral("title")).toString(), QStringLiteral("The Overridden Title"));
+            QCOMPARE(firstBook.value(QStringLiteral("author")).toString(), QStringLiteral("Ada Lovelace"));
+            QCOMPARE(firstBook.value(QStringLiteral("series")).toString(), QStringLiteral("Analytical Engines"));
+
+            const QJsonObject marksObj = svc.listMarks(0, {}, 20, &err);
+            QVERIFY2(err.isEmpty(), qPrintable(err));
+            QCOMPARE(marksObj.value(QStringLiteral("count")).toInt(), 1);
+            QCOMPARE(marksObj.value(QStringLiteral("marks")).toArray()[0].toObject().value(QStringLiteral("book_title")).toString(),
+                     QStringLiteral("The Overridden Title"));
+
+            // Clearing override restores the latest scanned metadata and deletes the custom cover file.
+            QVERIFY(reopened.clearBookMetadataOverride(bookId));
+            QVERIFY(!reopened.hasMetadataOverride(bookId));
+            QCOMPARE(reopened.record(bookId).title, QStringLiteral("Rescanned File Title"));
+            QCOMPARE(reopened.record(bookId).author, QStringLiteral("Rescanned Author"));
+            QCOMPARE(reopened.record(bookId).series, QStringLiteral("Rescanned Series"));
+            QVERIFY(!QFileInfo::exists(savedCoverPath));
+        }
+    }
+
+    // 8. PaletteSearchService caches normalized marks across consecutive keystrokes
+    //    and invalidates immediately when annotations change.
+    void paletteNormalizedMarksCacheReuseAndInvalidation() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString dataDir = dir.filePath(QStringLiteral("data"));
+        const QString cacheDir = dir.filePath(QStringLiteral("cache"));
+        const QString epub = dir.filePath(QStringLiteral("cache_test.epub"));
+        QVERIFY(TestBooks::write(epub, makeNamedEpub("Cache Novel", "Ada", "<p>Alpha beta gamma delta.</p>")));
+
+        Library lib(dataDir, cacheDir);
+        QVERIFY(lib.open());
+        const int bookId = lib.addBookFile(epub);
+        QVERIFY(bookId > 0);
+
+        Marks marks(&lib);
+        marks.setBook(bookId);
+        const int m1 = marks.addHighlight(0, 0, 10, QStringLiteral("Alpha beta"), QStringLiteral("yellow"),
+                                          QStringLiteral("Ch 1"));
+        QVERIFY(m1 > 0);
+        marks.setNote(m1, QStringLiteral("keystroke caching test"));
+
+        QSignalSpy spy(&lib, &Library::paletteSearchReady);
+        for (const QString &q : {QStringLiteral("key"), QStringLiteral("keys"), QStringLiteral("keystroke"),
+                                 QStringLiteral("caching")}) {
+            const int req = lib.searchPaletteAsync(q, bookId, 4, 0, 8, 0, QStringLiteral("marks"));
+            QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 1, 5000);
+            const QList<QVariant> args = spy.takeFirst();
+            QCOMPARE(args.at(0).toInt(), req);
+            QCOMPARE(args.at(1).toMap().value(QStringLiteral("marks")).toList().size(), 1);
+        }
+        // Only ONE SQLite load across 4 consecutive queries!
+        QCOMPARE(lib.paletteMarksCacheLoads(), quint64(1));
+
+        // Mutating Marks invalidates the cache so the new mark appears immediately.
+        const int m2 = marks.addHighlight(0, 11, 22, QStringLiteral("gamma delta"), QStringLiteral("blue"),
+                                          QStringLiteral("Ch 1"));
+        QVERIFY(m2 > 0);
+        marks.setNote(m2, QStringLiteral("fresh invalidation token"));
+        const int reqAfter = lib.searchPaletteAsync(QStringLiteral("invalidation"), bookId, 4, 0, 8, 0,
+                                                    QStringLiteral("marks"));
+        QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 1, 5000);
+        const QVariantMap resAfter = spy.takeFirst().at(1).toMap();
+        QCOMPARE(resAfter.value(QStringLiteral("requestId")).toInt(), reqAfter);
+        QCOMPARE(resAfter.value(QStringLiteral("marks")).toList().size(), 1);
+        QCOMPARE(lib.paletteMarksCacheLoads(), quint64(2));
+    }
+
+    // 9. Dark-styled PDF covers: bright-paper academic cover recolors cleanly to
+    //    theme bg/fg BEFORE corner clipping & spine crease; dark illustrated cover
+    //    keeps its natural colors untouched; cache keys separate themes.
+    void darkPdfCoverRecolorVsDarkPhotoPreservation() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+
+        // Academic white-paper PDF cover (90% white, black title text, red accent figure).
+        const QString academicPath = dir.filePath(QStringLiteral("academic.png"));
+        {
+            QImage img(200, 300, QImage::Format_RGB32);
+            img.fill(Qt::white);
+            QPainter p(&img);
+            p.fillRect(30, 40, 140, 16, Qt::black);
+            p.fillRect(60, 120, 40, 40, QColor(220, 30, 30));
+            p.end();
+            QVERIFY(CoverProvider::isBrightPaperCover(img));
+            QVERIFY(img.save(academicPath, "PNG"));
+        }
+
+        // Dark illustrated/photo PDF cover (navy sky + gold motif + small white title).
+        const QString darkCoverPath = dir.filePath(QStringLiteral("dark_photo.png"));
+        {
+            QImage img(200, 300, QImage::Format_RGB32);
+            img.fill(QColor(22, 34, 68));
+            QPainter p(&img);
+            p.fillRect(50, 100, 100, 100, QColor(200, 150, 50));
+            p.fillRect(40, 30, 80, 12, Qt::white);
+            p.end();
+            QVERIFY(!CoverProvider::isBrightPaperCover(img));
+            QVERIFY(img.save(darkCoverPath, "PNG"));
+        }
+
+        const QColor darkBg(QStringLiteral("#1e1e2e"));
+        const QColor darkFg(QStringLiteral("#cdd6f4"));
+        const QColor sepiaBg(QStringLiteral("#f5efe0"));
+        const QColor sepiaFg(QStringLiteral("#2b241d"));
+
+        // Bright academic PDF cover recolors paper -> darkBg and black ink -> darkFg.
+        const QImage recolored =
+            CoverProvider::renderCoverImage(academicPath, QSize(200, 300), 6.0, 3.0, 140.0, true, darkBg, darkFg);
+        QVERIFY(!recolored.isNull());
+        const QColor paperPx = recolored.pixelColor(180, 260);
+        QVERIFY2(qAbs(paperPx.red() - darkBg.red()) <= 4 && qAbs(paperPx.green() - darkBg.green()) <= 4 &&
+                     qAbs(paperPx.blue() - darkBg.blue()) <= 4,
+                 qPrintable(paperPx.name()));
+        const QColor inkPx = recolored.pixelColor(100, 48);
+        QVERIFY2(qAbs(inkPx.red() - darkFg.red()) <= 8 && qAbs(inkPx.green() - darkFg.green()) <= 8 &&
+                     qAbs(inkPx.blue() - darkFg.blue()) <= 8,
+                 qPrintable(inkPx.name()));
+        // Rounded top-right corner must remain transparent after clipping.
+        QCOMPARE(recolored.pixelColor(recolored.width() - 1, 0).alpha(), 0);
+
+        // Dark illustrated PDF cover preserves its natural navy and gold pixels untouched.
+        const QImage preserved =
+            CoverProvider::renderCoverImage(darkCoverPath, QSize(200, 300), 6.0, 3.0, 140.0, true, darkBg, darkFg);
+        QVERIFY(!preserved.isNull());
+        const QColor navyPx = preserved.pixelColor(180, 260);
+        QVERIFY2(qAbs(navyPx.red() - 22) <= 3 && qAbs(navyPx.green() - 34) <= 3 && qAbs(navyPx.blue() - 68) <= 3,
+                 qPrintable(navyPx.name()));
+        const QColor goldPx = preserved.pixelColor(100, 150);
+        QVERIFY2(qAbs(goldPx.red() - 200) <= 3 && qAbs(goldPx.green() - 150) <= 3 && qAbs(goldPx.blue() - 50) <= 3,
+                 qPrintable(goldPx.name()));
+
+        // Async CoverProvider::requestImageResponse separates cache entries by bg/fg params.
+        CoverProvider provider;
+        auto fetchCover = [&](const QString &query) -> QImage {
+            const QString id = QString::fromLatin1(QUrl::toPercentEncoding(academicPath)) + query;
+            std::unique_ptr<QQuickImageResponse> resp(provider.requestImageResponse(id, QSize(200, 300)));
+            QSignalSpy doneSpy(resp.get(), &QQuickImageResponse::finished);
+            if (doneSpy.isEmpty() && !doneSpy.wait(5000))
+                return {};
+            if (!resp)
+                return {};
+            std::unique_ptr<QQuickTextureFactory> tf(resp->textureFactory());
+            return tf ? tf->image() : QImage();
+        };
+
+        const QImage asyncDark = fetchCover(QStringLiteral("?r=5&sr=3&bw=140&pdf=1&bg=%231e1e2e&fg=%23cdd6f4"));
+        const QImage asyncSepia = fetchCover(QStringLiteral("?r=5&sr=3&bw=140&pdf=1&bg=f5efe0&fg=2b241d"));
+        QVERIFY(!asyncDark.isNull() && !asyncSepia.isNull());
+        QVERIFY(asyncDark.pixelColor(180, 260).red() < 60);
+        QVERIFY(asyncSepia.pixelColor(180, 260).red() > 220);
+        QThreadPool::globalInstance()->waitForDone(5000);
+    }
+
+    // 10. SyncBridge multi-device round-trip: LWW reading progress, per-device
+    //     reading time G-Counter (no double counting), collections set-union,
+    //     metadata override sync, UUID marks + deletion tombstones, Markdown mirror,
+    //     and untouched watched folder when koreaderEnabled == false.
+    void syncBridgeRoundTripLwwTombstonesAndPerDeviceTime() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QFile::remove(QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) +
+                      QStringLiteral("/settings.ini"));
+
+        const QString bookDirA = dir.filePath(QStringLiteral("booksA"));
+        const QString bookDirB = dir.filePath(QStringLiteral("booksB"));
+        const QString syncDir = dir.filePath(QStringLiteral("sync"));
+        QVERIFY(QDir().mkpath(bookDirA) && QDir().mkpath(bookDirB));
+
+        const QByteArray sharedEpub = makeNamedEpub(
+            "Shared Monograph", "Ada Lovelace",
+            "<p>The analytical engine weaves algebraic patterns just as the Jacquard loom weaves flowers.</p>");
+        const QString bookPathA = bookDirA + QStringLiteral("/monograph.epub");
+        const QString bookPathB = bookDirB + QStringLiteral("/monograph_renamed.epub");
+        QVERIFY(TestBooks::write(bookPathA, sharedEpub));
+        QVERIFY(TestBooks::write(bookPathB, sharedEpub));
+
+        Library libA(dir.filePath(QStringLiteral("dataA")), dir.filePath(QStringLiteral("cacheA")));
+        Library libB(dir.filePath(QStringLiteral("dataB")), dir.filePath(QStringLiteral("cacheB")));
+        QVERIFY(libA.open() && libB.open());
+        const int idA = libA.addBookFile(bookPathA);
+        const int idB = libB.addBookFile(bookPathB);
+        QVERIFY(idA > 0 && idB > 0);
+        const QString fp = libA.fingerprintFor(idA);
+        QVERIFY(!fp.isEmpty());
+        QCOMPARE(libB.fingerprintFor(idB), fp);
+
+        // Device A state: 300s read, progress 0.35, collection "Philosophy", override series, 2 highlights.
+        libA.markOpened(idA);
+        libA.savePosition(idA, QStringLiteral(R"({"chapter":0,"offset":15})"), 0.35);
+        libA.addReadingTime(idA, 300, 4000);
+        const int colA = libA.createCollection(QStringLiteral("Philosophy"));
+        QVERIFY(libA.addToCollection(idA, colA));
+        QVERIFY(libA.setBookMetadataOverride(idA, {{QStringLiteral("series"), QStringLiteral("Computing Classics")}}));
+
+        Marks marksA(&libA);
+        marksA.setBook(idA);
+        const int h1A = marksA.addHighlight(0, 0, 21, QStringLiteral("The analytical engine"),
+                                            QStringLiteral("yellow"), QStringLiteral("Ch 1"));
+        const int h2A = marksA.addHighlight(0, 22, 46, QStringLiteral("weaves algebraic patterns"),
+                                            QStringLiteral("blue"), QStringLiteral("Ch 1"));
+        QVERIFY(h1A > 0 && h2A > 0);
+        const QString h1Uuid = marksA.mark(h1A).value(QStringLiteral("uuid")).toString();
+        const QString h2Uuid = marksA.mark(h2A).value(QStringLiteral("uuid")).toString();
+        QVERIFY(!h1Uuid.isEmpty() && !h2Uuid.isEmpty());
+
+        SyncBridge bridgeA(&libA);
+        bridgeA.setDeviceId(QStringLiteral("device-alpha"));
+        QVERIFY(!bridgeA.koreaderEnabled());
+        QVERIFY(bridgeA.mirrorMarkdown());
+
+        const QVariantMap expA = bridgeA.exportAll(syncDir);
+        QVERIFY2(expA.value(QStringLiteral("ok")).toBool(), qPrintable(expA.value(QStringLiteral("error")).toString()));
+        QCOMPARE(expA.value(QStringLiteral("exported")).toInt(), 1);
+        QCOMPARE(expA.value(QStringLiteral("markdownWritten")).toInt(), 1);
+        QVERIFY(QFileInfo::exists(syncDir + QStringLiteral("/books/") + fp + QStringLiteral(".json")));
+        QVERIFY(QFileInfo::exists(syncDir + QStringLiteral("/notes/Shared Monograph.md")));
+        // Default koreaderEnabled == false MUST NOT touch watched book folder.
+        QVERIFY(!QFileInfo::exists(SyncBridge::koreaderMetadataPathFor(bookPathA)));
+
+        // Device B independent offline state: 200s read, collection "To Re-read", highlight H3.
+        libB.addReadingTime(idB, 200, 2500);
+        const int colB = libB.createCollection(QStringLiteral("To Re-read"));
+        QVERIFY(libB.addToCollection(idB, colB));
+        Marks marksB(&libB);
+        marksB.setBook(idB);
+        const int h3B = marksB.addHighlight(0, 50, 72, QStringLiteral("Jacquard loom weaves"),
+                                            QStringLiteral("green"), QStringLiteral("Ch 1"));
+        QVERIFY(h3B > 0);
+
+        SyncBridge bridgeB(&libB);
+        bridgeB.setDeviceId(QStringLiteral("device-beta"));
+        const QVariantMap impB = bridgeB.importAll(syncDir);
+        QVERIFY(impB.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(impB.value(QStringLiteral("imported")).toInt(), 1);
+        QCOMPARE(impB.value(QStringLiteral("marksAdded")).toInt(), 2);
+
+        // Verify merged state on Device B: 300 + 200 = 500s, progress 0.35, union collections, override, 3 marks.
+        QCOMPARE(libB.record(idB).secondsRead, qint64(500));
+        QCOMPARE(libB.record(idB).progress, 0.35);
+        QCOMPARE(libB.record(idB).series, QStringLiteral("Computing Classics"));
+        QCOMPARE(libB.collectionsForBook(idB).size(), 2);
+
+        // Repeated import + export MUST NOT double-count reading seconds.
+        QVERIFY(bridgeB.importAll(syncDir).value(QStringLiteral("ok")).toBool());
+        QCOMPARE(libB.record(idB).secondsRead, qint64(500));
+        QVERIFY(bridgeB.exportAll(syncDir).value(QStringLiteral("ok")).toBool());
+        QVERIFY(bridgeB.importAll(syncDir).value(QStringLiteral("ok")).toBool());
+        QCOMPARE(libB.record(idB).secondsRead, qint64(500));
+
+        // Device B deletes H1, updates H2's note, reads 50 more seconds, advances progress to 0.72, exports.
+        marksB.setBook(0);
+        marksB.setBook(idB);
+        QCOMPARE(marksB.count(), 3);
+        int h1IdOnB = 0, h2IdOnB = 0;
+        for (int row = 0; row < marksB.count(); ++row) {
+            const int mid = marksB.data(marksB.index(row), Marks::IdRole).toInt();
+            const QString u = marksB.mark(mid).value(QStringLiteral("uuid")).toString();
+            if (u == h1Uuid)
+                h1IdOnB = mid;
+            else if (u == h2Uuid)
+                h2IdOnB = mid;
+        }
+        QVERIFY(h1IdOnB > 0 && h2IdOnB > 0);
+        marksB.remove(h1IdOnB);
+        marksB.setNote(h2IdOnB, QStringLiteral("Edited on Device B"));
+        libB.addReadingTime(idB, 50, 600);
+        QCOMPARE(libB.record(idB).secondsRead, qint64(550));
+        libB.savePosition(idB, QStringLiteral(R"({"chapter":0,"offset":64})"), 0.72);
+        QVERIFY(bridgeB.exportAll(syncDir).value(QStringLiteral("ok")).toBool());
+
+        // Device A imports: H1 deleted via tombstone, H2 updated, H3 added, 550s total, progress 0.72.
+        const QVariantMap impA = bridgeA.importAll(syncDir);
+        QVERIFY(impA.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(impA.value(QStringLiteral("marksDeleted")).toInt(), 1);
+        QCOMPARE(impA.value(QStringLiteral("marksUpdated")).toInt(), 1);
+        QCOMPARE(impA.value(QStringLiteral("marksAdded")).toInt(), 1);
+        QCOMPARE(libA.record(idA).secondsRead, qint64(550));
+        QCOMPARE(libA.record(idA).progress, 0.72);
+        QCOMPARE(libA.collectionsForBook(idA).size(), 2);
+
+        marksA.setBook(0);
+        marksA.setBook(idA);
+        QCOMPARE(marksA.count(), 2);
+        bool sawH1 = false, sawEditedH2 = false;
+        for (int row = 0; row < marksA.count(); ++row) {
+            const int mid = marksA.data(marksA.index(row), Marks::IdRole).toInt();
+            const QVariantMap m = marksA.mark(mid);
+            if (m.value(QStringLiteral("uuid")).toString() == h1Uuid)
+                sawH1 = true;
+            if (m.value(QStringLiteral("uuid")).toString() == h2Uuid &&
+                m.value(QStringLiteral("note")).toString() == QStringLiteral("Edited on Device B"))
+                sawEditedH2 = true;
+        }
+        QVERIFY(!sawH1);
+        QVERIFY(sawEditedH2);
+
+        // Re-exporting from A + re-importing on B keeps H1 tombstoned (never resurrects).
+        QVERIFY(bridgeA.exportAll(syncDir).value(QStringLiteral("ok")).toBool());
+        QVERIFY(bridgeB.importAll(syncDir).value(QStringLiteral("ok")).toBool());
+        marksB.setBook(0);
+        marksB.setBook(idB);
+        QCOMPARE(marksB.count(), 2);
+        QCOMPARE(libB.record(idB).secondsRead, qint64(550));
+    }
+
+    // 11. Pure-C++ zero-eval KOReader Lua table literal parser/writer + opt-in
+    //     `.sdr` progress/last_page/status/highlight bridge anchored via Marks::locateQuote().
+    void syncBridgeKoreaderLuaParserAndSidecarImportExport() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QFile::remove(QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) +
+                      QStringLiteral("/settings.ini"));
+
+        // 11a. Lua parser accepts rich valid KOReader tables & round-trips cleanly.
+        const QString sampleLua = QStringLiteral(R"(
+-- KOReader sidecar comment
+--[[ multi-line
+     block comment ]]
+return {
+    ["percent_finished"] = 0.625,
+    ["last_page"] = 12,
+    ["hex_flag"] = 0x1A,
+    ["negative"] = -42,
+    status = "complete",
+    ["escaped"] = "Line 1\n\"Quoted\" \u{2014} \x41",
+    ["long_str"] = [[
+Raw block line]],
+    ["annotations"] = {
+        [1] = {
+            ["text"] = "highlighted quote",
+            ["color"] = "blue",
+            ["pageno"] = 2,
+        };
+    },
+}
+)");
+        QVariantMap parsed;
+        QString luaErr;
+        QVERIFY2(SyncBridge::parseLuaTableLiteral(sampleLua, &parsed, &luaErr), qPrintable(luaErr));
+        QCOMPARE(parsed.value(QStringLiteral("percent_finished")).toDouble(), 0.625);
+        QCOMPARE(parsed.value(QStringLiteral("last_page")).toInt(), 12);
+        QCOMPARE(parsed.value(QStringLiteral("hex_flag")).toLongLong(), qint64(26));
+        QCOMPARE(parsed.value(QStringLiteral("negative")).toLongLong(), qint64(-42));
+        QCOMPARE(parsed.value(QStringLiteral("status")).toString(), QStringLiteral("complete"));
+        QCOMPARE(parsed.value(QStringLiteral("escaped")).toString(),
+                 QStringLiteral("Line 1\n\"Quoted\" \u2014 A"));
+        QCOMPARE(parsed.value(QStringLiteral("long_str")).toString(), QStringLiteral("Raw block line"));
+
+        const QString serialized = SyncBridge::serializeLuaTableLiteral(parsed);
+        QVariantMap reparsed;
+        QVERIFY2(SyncBridge::parseLuaTableLiteral(serialized, &reparsed, &luaErr), qPrintable(luaErr));
+        QCOMPARE(reparsed.value(QStringLiteral("escaped")).toString(), parsed.value(QStringLiteral("escaped")).toString());
+        QCOMPARE(reparsed.value(QStringLiteral("percent_finished")).toDouble(), 0.625);
+
+        // 11b. Zero-eval security: reject arbitrary code, function literals, trailing statements, deep nesting.
+        for (const QString &hostile : {
+                 QStringLiteral("os.execute('id')"),
+                 QStringLiteral("return { f = function() return 1 end }"),
+                 QStringLiteral("return { a = 1 }; os.exit(1)"),
+                 QStringLiteral("return { a = require('io') }"),
+                 QStringLiteral("return { a = \"unterminated }"),
+                 QString(40, QLatin1Char('{')) + QString(40, QLatin1Char('}')),
+             }) {
+            QVariantMap bad;
+            QString err;
+            QVERIFY2(!SyncBridge::parseLuaTableLiteral(hostile, &bad, &err), qPrintable(hostile));
+            QVERIFY(!err.isEmpty());
+        }
+
+        // 11c. End-to-end EPUB + PDF KOReader `.sdr` import & export (strictly opt-in).
+        const QString booksDir = dir.filePath(QStringLiteral("watched"));
+        QVERIFY(QDir().mkpath(booksDir));
+
+        const QString epubPath = booksDir + QStringLiteral("/beacon.epub");
+        QVERIFY(TestBooks::write(
+            epubPath,
+            makeNamedEpub("The Sea Beacon", "Eleanor Vance",
+                          "<p>Before dusk, the basalt seawall echoed with distant harbor bells across cold fog.</p>")));
+
+        const QString pdfPath = booksDir + QStringLiteral("/orbital.pdf");
+        {
+            QPdfWriter writer(pdfPath);
+            writer.setPageSize(QPageSize(QPageSize::A4));
+            writer.setResolution(72);
+            writer.setTitle(QStringLiteral("Orbital Notes"));
+            QPainter p(&writer);
+            p.drawText(QRect(20, 60, 520, 120), QStringLiteral("Page one introduces Keplerian motion."));
+            writer.newPage();
+            p.drawText(QRect(20, 60, 520, 120), QStringLiteral("Lagrange equilibrium governs trojan asteroids."));
+            p.end();
+        }
+
+        // Seed KOReader .sdr files beside both books.
+        const QString epubSdr = SyncBridge::koreaderMetadataPathFor(epubPath);
+        const QString pdfSdr = SyncBridge::koreaderMetadataPathFor(pdfPath);
+        QVERIFY(QDir().mkpath(QFileInfo(epubSdr).absolutePath()));
+        QVERIFY(QDir().mkpath(QFileInfo(pdfSdr).absolutePath()));
+
+        {
+            QFile ef(epubSdr);
+            QVERIFY(ef.open(QIODevice::WriteOnly));
+            ef.write(
+                "return {\n"
+                "    [\"percent_finished\"] = 0.45,\n"
+                "    [\"annotations\"] = {\n"
+                "        [1] = {\n"
+                "            [\"chapter\"] = \"The Sea Beacon\",\n"
+                "            [\"color\"] = \"blue\",\n"
+                "            [\"datetime\"] = \"2026-06-10 12:30:00\",\n"
+                "            [\"note\"] = \"Coastal imagery\",\n"
+                "            [\"text\"] = \"basalt seawall echoed with distant harbor bells\",\n"
+                "        },\n"
+                "    },\n"
+                "}\n");
+        }
+        {
+            QFile pf(pdfSdr);
+            QVERIFY(pf.open(QIODevice::WriteOnly));
+            pf.write(
+                "return {\n"
+                "    [\"custom_koreader_font\"] = \"Literata\",\n"
+                "    [\"doc_pages\"] = 2,\n"
+                "    [\"last_page\"] = 2,\n"
+                "    [\"percent_finished\"] = 0.85,\n"
+                "    [\"summary\"] = { [\"status\"] = \"complete\" },\n"
+                "    [\"annotations\"] = {\n"
+                "        [1] = {\n"
+                "            [\"pageno\"] = 2,\n"
+                "            [\"color\"] = \"green\",\n"
+                "            [\"datetime\"] = \"2026-06-11 08:00:00\",\n"
+                "            [\"text\"] = \"Lagrange equilibrium governs trojan\",\n"
+                "        },\n"
+                "    },\n"
+                "}\n");
+        }
+
+        Library lib(dir.filePath(QStringLiteral("data")), dir.filePath(QStringLiteral("cache")));
+        QVERIFY(lib.open());
+        const int epubId = lib.addBookFile(epubPath);
+        const int pdfId = lib.addBookFile(pdfPath);
+        QVERIFY(epubId > 0 && pdfId > 0);
+
+        SyncBridge bridge(&lib);
+        const QString syncDir = dir.filePath(QStringLiteral("sync"));
+
+        // Default koreaderEnabled == false ignores .sdr files completely.
+        QVERIFY(!bridge.koreaderEnabled());
+        QVERIFY(bridge.importAll(syncDir).value(QStringLiteral("ok")).toBool());
+        QCOMPARE(lib.record(pdfId).progress, 0.0);
+        QCOMPARE(lib.record(pdfId).finishedAt, qint64(0));
+
+        // Enabling koreaderEnabled imports progress, PDF last_page, status="complete", and anchored highlights.
+        bridge.setKoreaderEnabled(true);
+        const QVariantMap krImp = bridge.importAll(syncDir);
+        QVERIFY(krImp.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(krImp.value(QStringLiteral("koreaderImported")).toInt(), 2);
+        QCOMPARE(lib.record(epubId).progress, 0.45);
+        QCOMPARE(lib.record(pdfId).progress, 0.85);
+        QVERIFY(lib.record(pdfId).finishedAt > 0);
+        const QJsonObject pdfPos = QJsonDocument::fromJson(lib.record(pdfId).position.toUtf8()).object();
+        QCOMPARE(pdfPos.value(QStringLiteral("chapter")).toInt(), 1);  // 0-based for last_page=2
+
+        Marks epubMarks(&lib);
+        epubMarks.setBook(epubId);
+        QCOMPARE(epubMarks.count(), 1);
+        const QVariantMap em = epubMarks.mark(epubMarks.data(epubMarks.index(0), Marks::IdRole).toInt());
+        QCOMPARE(em.value(QStringLiteral("color")).toString(), QStringLiteral("blue"));
+        QCOMPARE(em.value(QStringLiteral("note")).toString(), QStringLiteral("Coastal imagery"));
+        QVERIFY(em.value(QStringLiteral("start")).toLongLong() > 0);  // Anchored inside chapter text via locateQuote!
+        QVERIFY(em.value(QStringLiteral("end")).toLongLong() > em.value(QStringLiteral("start")).toLongLong());
+
+        Marks pdfMarks(&lib);
+        pdfMarks.setBook(pdfId);
+        QCOMPARE(pdfMarks.count(), 1);
+        const QVariantMap pm = pdfMarks.mark(pdfMarks.data(pdfMarks.index(0), Marks::IdRole).toInt());
+        QCOMPARE(pm.value(QStringLiteral("chapter")).toInt(), 1);
+        QCOMPARE(pm.value(QStringLiteral("color")).toString(), QStringLiteral("green"));
+
+        // Re-importing is idempotent (no duplicate highlights).
+        const QVariantMap krImp2 = bridge.importAll(syncDir);
+        QCOMPARE(krImp2.value(QStringLiteral("marksAdded")).toInt(), 0);
+
+        // Exporting writes updated progress back to .sdr while preserving KOReader's own keys.
+        lib.savePosition(pdfId, QStringLiteral(R"({"chapter":0,"offset":0})"), 0.5);
+        const QVariantMap krExp = bridge.exportAll(syncDir);
+        QVERIFY(krExp.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(krExp.value(QStringLiteral("koreaderWritten")).toInt(), 2);
+
+        QFile pfRead(pdfSdr);
+        QVERIFY(pfRead.open(QIODevice::ReadOnly));
+        QVariantMap exportedLua;
+        QVERIFY2(SyncBridge::parseLuaTableLiteral(QString::fromUtf8(pfRead.readAll()), &exportedLua, &luaErr),
+                 qPrintable(luaErr));
+        QCOMPARE(exportedLua.value(QStringLiteral("custom_koreader_font")).toString(), QStringLiteral("Literata"));
+        QCOMPARE(exportedLua.value(QStringLiteral("last_page")).toInt(), 1);
+        QCOMPARE(exportedLua.value(QStringLiteral("percent_finished")).toDouble(), 0.5);
+        QCOMPARE(exportedLua.value(QStringLiteral("summary")).toMap().value(QStringLiteral("status")).toString(),
+                 QStringLiteral("complete"));
     }
 };
 

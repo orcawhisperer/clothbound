@@ -2,22 +2,27 @@
 #include "app/cli.h"
 
 #include "ai/aiservices.h"
+#include "ai/anthropicprovider.h"
+#include "ai/gemini.h"
+#include "ai/keystore.h"
+#include "ai/localmodels.h"
+#include "ai/openaicompatprovider.h"
+#include "audio/audiobook.h"
+#include "audio/localspeech.h"
+#include "audio/speech.h"
+#include "audio/voicepacks.h"
 #include "formats/bookinfo.h"
 #include "formats/bookname.h"
 #include "formats/epubbook.h"
-#include "ai/gemini.h"
-#include "ai/keystore.h"
+#include "formats/pdfbook.h"
 #include "library/library.h"
 #include "library/libraryindex.h"
-#include "ai/localmodels.h"
-#include "audio/localspeech.h"
 #include "library/marks.h"
-#include "formats/pdfbook.h"
-#include "audio/speech.h"
-#include "audio/voicepacks.h"
+#include "library/syncbridge.h"
 #include "online/webimporter.h"
 
 #include <QCommandLineParser>
+#include <QCoreApplication>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QEventLoop>
@@ -28,17 +33,22 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QPair>
+#include <QProcess>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QSettings>
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QStandardPaths>
+#include <QTemporaryDir>
 #include <QTextStream>
 #include <QUrl>
 #include <QUuid>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <memory>
+#include <optional>
 
 namespace {
 McpRunner g_mcpRunner = nullptr;
@@ -55,9 +65,10 @@ int fail(const QString &message) {
 
 struct Command {
     QCommandLineParser parser;
-    Command(const QString &name, const QString &description, const QString &positional = {}) {
+    QCommandLineOption helpOption;
+    Command(const QString &name, const QString &description, const QString &positional = {})
+        : helpOption(parser.addHelpOption()) {
         parser.setApplicationDescription(description);
-        parser.addHelpOption();
         parser.addPositionalArgument(name, description, name);
         if (!positional.isEmpty()) {
             QString label = positional;
@@ -73,6 +84,19 @@ struct Command {
     void json() { parser.addOption({"json", "Print the result as JSON"}); }
     bool asJson() const { return parser.isSet("json"); }
     QString argument(int index) const { return parser.positionalArguments().value(index); }
+    // Parses arguments without calling ::exit(), enabling direct in-process testing.
+    std::optional<int> parse(const QStringList &arguments) {
+        if (!parser.parse(arguments)) {
+            print(stderr, parser.errorText());
+            fputs(parser.helpText().toUtf8().constData(), stderr);
+            return 1;
+        }
+        if (parser.isSet(helpOption)) {
+            fputs(parser.helpText().toUtf8().constData(), stdout);
+            return 0;
+        }
+        return std::nullopt;
+    }
 };
 
 QJsonObject identityJson(const BookInfo &info) {
@@ -106,7 +130,8 @@ QJsonObject identityJson(const BookInfo &info) {
 int info(const QStringList &arguments) {
     Command command("info", "Show what Clothbound knows about a book: its metadata and table of contents.", "<book>");
     command.json();
-    command.parser.process(arguments);
+    if (const auto rc = command.parse(arguments))
+        return *rc;
     const QString path = command.argument(1);
     if (path.isEmpty())
         return fail("Name an EPUB or PDF book.");
@@ -116,47 +141,21 @@ int info(const QStringList &arguments) {
     if (!BookFiles::isBook(path))
         return fail(path + ": Clothbound reads EPUB and PDF books.");
 
-    // Open and parse the book once for both metadata and table of contents.
-    BookInfo book;
-    book.path = file.absoluteFilePath();
-    book.format = BookFiles::formatOf(path);
-    book.size = file.size();
-    book.modified = file.lastModified();
+    const BookInfo book = BookFiles::read(path, 0);
     QJsonArray contents;
-    if (book.format == "epub") {
-        EpubBook epub(path);
-        if (!epub.open()) {
-            book.problem = epub.errorString();
-            book.identity = BookName::identify(path, {}, {}, {}, {}, {});
-        } else {
-            const EpubMetadata &meta = epub.metadata();
-            book.identity = BookName::identify(path, meta.title, meta.authors, meta.editors, meta.publisher, meta.date);
-            book.language = meta.language;
-            book.description = meta.description;
-            book.isbn = meta.isbn;
-            book.series = meta.series;
-            book.seriesIndex = meta.seriesIndex;
-            book.subjects = meta.subjects;
-            book.chapters = int(epub.spine().size());
-            book.pages = int(epub.pageList().size());
-            if (epub.isDrmProtected())
-                book.problem = QStringLiteral("This book is protected by DRM.");
-            for (const auto &entry : epub.toc())
-                contents.append(QJsonObject{{"title", entry.title}, {"depth", entry.depth}, {"chapter", entry.spine}});
-        }
-    } else if (book.format == "pdf") {
-        PdfBook pdf(path);
-        if (!pdf.open()) {
-            book.problem = pdf.errorString();
-            book.identity = BookName::identify(path, {}, {}, {}, {}, {});
-        } else {
-            book.identity = BookName::identify(path, pdf.title(), pdf.authors(), pdf.editors(), {}, {});
-            book.description = pdf.subject();
-            book.pages = pdf.pageCount();
-            const auto outline = pdf.outline();
-            book.chapters = int(outline.size());
-            for (const auto &entry : outline)
-                contents.append(QJsonObject{{"title", entry.title}, {"depth", entry.depth}, {"page", entry.page + 1}});
+    if (book.ok()) {
+        if (book.format == QLatin1String("epub")) {
+            EpubBook epub(path);
+            if (epub.open()) {
+                for (const auto &entry : epub.toc())
+                    contents.append(QJsonObject{{"title", entry.title}, {"depth", entry.depth}, {"chapter", entry.spine}});
+            }
+        } else if (book.format == QLatin1String("pdf")) {
+            PdfBook pdf(path);
+            if (pdf.open()) {
+                for (const auto &entry : pdf.outline())
+                    contents.append(QJsonObject{{"title", entry.title}, {"depth", entry.depth}, {"page", entry.page + 1}});
+            }
         }
     }
     QJsonObject object = identityJson(book);
@@ -224,7 +223,8 @@ int add(const QStringList &arguments) {
                     "Add folders, book files, or web/arXiv URLs to the library. Local files are never changed.",
                     "<folder|book|url>...");
     command.json();
-    command.parser.process(arguments);
+    if (const auto rc = command.parse(arguments))
+        return *rc;
     const QStringList paths = command.parser.positionalArguments().mid(1);
     if (paths.isEmpty())
         return fail("Name a folder of books, a book file, or a URL.");
@@ -332,7 +332,8 @@ int add(const QStringList &arguments) {
 int list(const QStringList &arguments) {
     Command command("list", "List the books in the library, by author and title.");
     command.json();
-    command.parser.process(arguments);
+    if (const auto rc = command.parse(arguments))
+        return *rc;
     Library library;
     if (!openLibrary(library))
         return 1;
@@ -371,7 +372,8 @@ int list(const QStringList &arguments) {
 int notes(const QStringList &arguments) {
     Command command("notes", "Print a book's highlights, notes, and bookmarks as Markdown.", "<book>");
     command.json();
-    command.parser.process(arguments);
+    if (const auto rc = command.parse(arguments))
+        return *rc;
     const QString wanted = command.argument(1);
     if (wanted.isEmpty())
         return fail("Name a book: its file, or a few words of its title.");
@@ -382,9 +384,14 @@ int notes(const QStringList &arguments) {
     const QFileInfo file(wanted);
     const bool byFile = file.isFile() && BookFiles::isBook(wanted);
     const QString wantedCanonical = byFile ? file.canonicalFilePath() : QString();
-    for (const BookRecord &book : library.records()) {
-        if (byFile ? (!wantedCanonical.isEmpty() && QFileInfo(book.path).canonicalFilePath() == wantedCanonical)
-                   : (book.title + ' ' + book.author).contains(wanted, Qt::CaseInsensitive))
+    for (const BookRecord &book : library.visibleRecords()) {
+        const bool matched = byFile
+                                 ? (!wantedCanonical.isEmpty() &&
+                                    (book.path == wantedCanonical ||
+                                     QFileInfo(book.path).canonicalFilePath() == wantedCanonical))
+                                 : (book.title + QLatin1Char(' ') + book.author)
+                                       .contains(wanted, Qt::CaseInsensitive);
+        if (matched)
             found.append(book);
     }
     if (found.isEmpty())
@@ -428,7 +435,8 @@ int voices(const QStringList &arguments) {
     command.parser.addPositionalArgument("voice", "A voice id (such as builtin:kokoro:af_heart) or pack id", "[voice]");
     command.parser.addOption({"language", "Only voices that speak this language (en, en-GB, de…)", "language"});
     command.json();
-    command.parser.process(arguments);
+    if (const auto rc = command.parse(arguments))
+        return *rc;
     const QString action = command.argument(1).isEmpty() ? QStringLiteral("list") : command.argument(1);
     const QString target = command.argument(2);
     VoicePacks packs(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/voices"));
@@ -546,14 +554,25 @@ int voices(const QStringList &arguments) {
     return fail("Unknown action " + action + ". See: clothbound help voices");
 }
 
-// clothbound ai: the reader's Gemini key, costs, and local model servers. The key
-// is read from standard input, so it never appears in the shell's history.
+// clothbound ai: cloud AI provider keys, costs, and local model servers. Keys
+// are read from standard input, so they never appear in shell history.
 int ai(const QStringList &arguments) {
     Command command("ai", "Intelligence for Clothbound: status, key, forget, or local.");
     command.parser.addPositionalArgument("action", "status (default), key (read from standard input), forget, or local (find model servers on this computer)", "[action]");
+    command.parser.addOption({"provider", "Cloud AI provider (gemini, openai, anthropic, or openrouter)", "provider"});
     command.json();
-    command.parser.process(arguments);
+    if (const auto rc = command.parse(arguments))
+        return *rc;
     const QString action = command.argument(1).isEmpty() ? QStringLiteral("status") : command.argument(1);
+
+    QString providerArg;
+    if (command.parser.isSet(QStringLiteral("provider"))) {
+        const QString normalized = command.parser.value(QStringLiteral("provider")).trimmed().toLower();
+        if (normalized != QLatin1String("gemini") && normalized != QLatin1String("openai") &&
+            normalized != QLatin1String("anthropic") && normalized != QLatin1String("openrouter"))
+            return fail("Unknown --provider. Choose gemini, openai, anthropic, or openrouter.");
+        providerArg = normalized;
+    }
 
     // Probing local model servers needs neither the library database nor the
     // desktop keyring.
@@ -580,7 +599,7 @@ int ai(const QStringList &arguments) {
             return 0;
         }
         if (found.isEmpty())
-            print(stdout, "No model servers found on this computer (Ollama, llama.cpp, LM Studio, MLX, vLLM).");
+            print(stdout, "No model servers found on this computer (Ollama, llama.cpp, LM Studio, vLLM).");
         for (const QJsonValue &value : found) {
             const QJsonObject server = value.toObject();
             print(stdout, server["name"].toString() + " at " + server["url"].toString() +
@@ -603,39 +622,66 @@ int ai(const QStringList &arguments) {
     if (!openLibrary(library))
         return 1;
     GeminiProvider gemini;
+    OpenAiCompatProvider openai(OpenAiCompatProvider::Preset::OpenAi);
+    OpenAiCompatProvider openrouter(OpenAiCompatProvider::Preset::OpenRouter);
+    AnthropicProvider anthropic;
+    LocalModels local;
     SecretKeyStore keys;
     AiServices services(&gemini, &keys, library.database().connectionName());
-    LocalModels local;
+    services.registerCloudProvider(QStringLiteral("openai"), &openai);
+    services.registerCloudProvider(QStringLiteral("anthropic"), &anthropic);
+    services.registerCloudProvider(QStringLiteral("openrouter"), &openrouter);
     services.setLocalModels(&local);
 
+    auto envVarForProvider = [](const QString &id) -> const char * {
+        if (id == QLatin1String("openai"))
+            return "OPENAI_API_KEY";
+        if (id == QLatin1String("anthropic"))
+            return "ANTHROPIC_API_KEY";
+        if (id == QLatin1String("openrouter"))
+            return "OPENROUTER_API_KEY";
+        return "GEMINI_API_KEY";
+    };
+
     if (action == "forget") {
-        services.forgetKey();
-        const bool fromEnv = !qgetenv("GEMINI_API_KEY").trimmed().isEmpty();
+        const QString targetProvider = providerArg.isEmpty() ? services.cloudProvider() : providerArg;
+        services.forgetKeyFor(targetProvider);
+        const char *envName = envVarForProvider(targetProvider);
+        const bool fromEnv = !qgetenv(envName).trimmed().isEmpty();
         if (command.asJson()) {
-            print(QJsonObject{{"removed", true}, {"environmentKeySet", fromEnv}});
+            print(QJsonObject{{"provider", targetProvider}, {"removed", true}, {"environmentKeySet", fromEnv}});
             return 0;
         }
-        print(stdout, fromEnv ? QStringLiteral("The Gemini key is gone from your keyring (GEMINI_API_KEY is still set in your environment).")
-                              : QStringLiteral("The Gemini key is gone from your keyring."));
+        print(stdout, fromEnv
+                          ? QStringLiteral("The %1 key is gone from your keyring (%2 is still set in your environment).")
+                                .arg(targetProvider, QLatin1String(envName))
+                          : QStringLiteral("The %1 key is gone from your keyring.").arg(targetProvider));
         return 0;
     }
     if (action == "key") {
+        const QString targetProvider = providerArg.isEmpty() ? services.cloudProvider() : providerArg;
         QTextStream in(stdin);
         const QString key = in.readLine().trimmed();
         if (key.isEmpty())
-            return fail("Pipe the key in: clothbound ai key < keyfile");
+            return fail(QStringLiteral("Pipe the key in: clothbound ai key%1 < keyfile")
+                            .arg(providerArg.isEmpty() ? QString() : QStringLiteral(" --provider ") + providerArg));
         QEventLoop loop;
+        bool done = false;
         bool ok = false;
         QString message;
-        QObject::connect(&services, &AiServices::keyChecked, [&](bool success, const QString &text) {
+        QObject::connect(&services, &AiServices::keyChecked, &loop, [&](bool success, const QString &text) {
+            done = true;
             ok = success;
             message = text;
             loop.quit();
         });
-        services.setKey(key);
-        loop.exec();
+        services.setKeyFor(targetProvider, key);
+        if (!done)
+            loop.exec();
+        if (ok && !providerArg.isEmpty() && services.cloudProvider() != targetProvider)
+            services.setCloudProvider(targetProvider);
         if (command.asJson()) {
-            print(QJsonObject{{"ok", ok}, {"message", message}});
+            print(QJsonObject{{"ok", ok}, {"provider", targetProvider}, {"message", message}});
             return ok ? 0 : 1;
         }
         print(ok ? stdout : stderr, message);
@@ -655,7 +701,10 @@ int ai(const QStringList &arguments) {
     QJsonArray usage;
     for (const QVariant &row : services.usageThisMonth())
         usage.append(QJsonObject::fromVariantMap(row.toMap()));
+    const QString activeCloudId = services.cloudProvider();
     const QJsonObject status{{"provider", services.providerName()},
+                             {"cloudProvider", activeCloudId},
+                             {"maskedKey", services.maskedKeyFor(activeCloudId)},
                              {"key", services.hasKey()},
                              {"keyLocation", services.keyLocation()},
                              {"connected", services.connected()},
@@ -672,9 +721,13 @@ int ai(const QStringList &arguments) {
     if (command.asJson()) {
         print(status);
     } else {
-        print(stdout, services.providerName() + ": " + services.status());
-        if (services.hasKey())
-            print(stdout, "Key in " + services.keyLocation() + "; models " + services.textModel() + ", " + services.speechModel());
+        print(stdout, QStringLiteral("%1 (%2): %3").arg(services.providerName(), activeCloudId, services.status()));
+        if (services.hasKey()) {
+            const QString models = services.speechModel().isEmpty()
+                                       ? services.textModel()
+                                       : services.textModel() + QStringLiteral(", ") + services.speechModel();
+            print(stdout, QStringLiteral("Key in %1; models %2").arg(services.keyLocation(), models));
+        }
         print(stdout, QString("This month: about $%1 of a $%2 budget").arg(services.spentThisMonth(), 0, 'f', 2)
                           .arg(services.budget(), 0, 'f', 2));
         if (services.hasLocal())
@@ -691,7 +744,8 @@ int skill(const QStringList &arguments) {
     Command command("skill", "Print the agent skill, or install it for your coding agents with: skill install.");
     command.parser.addPositionalArgument("install", "Copy to ~/.agents/skills/clothbound and link into ~/.claude/skills",
                                          "[install]");
-    command.parser.process(arguments);
+    if (const auto rc = command.parse(arguments))
+        return *rc;
     QFile bundled(":/skill.md");
     if (!bundled.open(QIODevice::ReadOnly))
         return 1;
@@ -769,16 +823,28 @@ void ensureIndexedForCliSearch(const Library &library, const QString &indexPath,
         return;
     }
 
+    QList<BookRecord> pending;
+    for (const BookRecord &rec : library.visibleRecords()) {
+        if (needsIndex(rec))
+            pending.append(rec);
+    }
     QElapsedTimer budget;
     budget.start();
     int done = 0;
-    for (const BookRecord &rec : library.visibleRecords()) {
-        if (!needsIndex(rec))
-            continue;
-        LibraryIndex::indexBook(indexPath, {rec.id, rec.path, rec.format, rec.mtime});
-        ++done;
+    for (const BookRecord &rec : std::as_const(pending)) {
         if (done >= 25 || budget.elapsed() >= 3000)
             break;
+        LibraryIndex::indexBook(indexPath, {rec.id, rec.path, rec.format, rec.mtime});
+        ++done;
+    }
+    const int remaining = int(pending.size()) - done;
+    if (remaining > 0) {
+        print(stderr,
+              QStringLiteral("Note: indexed %1 of %2 unindexed books (CLI sync limit reached; %3 remaining — "
+                             "re-run search or open Clothbound to finish indexing).")
+                  .arg(done)
+                  .arg(pending.size())
+                  .arg(remaining));
     }
 }
 
@@ -787,7 +853,8 @@ int search(const QStringList &arguments) {
     command.parser.addOption({"book", "Scope search to a single book id", "id"});
     command.parser.addOption({"limit", "Maximum number of matches (default 15, max 100)", "n", "15"});
     command.json();
-    command.parser.process(arguments);
+    if (const auto rc = command.parse(arguments))
+        return *rc;
 
     const QString query = command.parser.positionalArguments().mid(1).join(QLatin1Char(' ')).trimmed();
     if (query.isEmpty())
@@ -882,7 +949,8 @@ int passage(const QStringList &arguments) {
     command.parser.addOption({"page-end", "Optional inclusive 1-based end page (PDFs)", "n"});
     command.parser.addOption({"max-chars", "Maximum characters to return (default 8000, max 24000)", "n", "8000"});
     command.json();
-    command.parser.process(arguments);
+    if (const auto rc = command.parse(arguments))
+        return *rc;
 
     const QString idArg = command.argument(1);
     bool okId = false;
@@ -959,11 +1027,13 @@ int passage(const QStringList &arguments) {
         resolvedChapter = startPage - 1;
         resolvedPage = startPage;
         resolvedPageEnd = endPage;
+        int bestOutlinePage = -1;
         for (const PdfOutlineEntry &entry : pdf.outline()) {
-            if (entry.page <= startPage - 1 && !entry.title.isEmpty())
+            if (entry.page >= 0 && entry.page <= startPage - 1 && !entry.title.isEmpty() &&
+                entry.page >= bestOutlinePage) {
+                bestOutlinePage = entry.page;
                 sectionTitle = entry.title;
-            else if (entry.page > startPage - 1)
-                break;
+            }
         }
         QStringList pieces;
         qsizetype accumulated = 0;
@@ -1076,9 +1146,481 @@ int passage(const QStringList &arguments) {
     return 0;
 }
 
+bool copyFileDirect(const QString &sourcePath, const QString &targetPath) {
+    QFile src(sourcePath);
+    if (!src.open(QIODevice::ReadOnly))
+        return false;
+    QFile dst(targetPath);
+    if (!dst.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        return false;
+    QByteArray buf(65536, Qt::Uninitialized);
+    while (!src.atEnd()) {
+        const qint64 n = src.read(buf.data(), buf.size());
+        if (n < 0)
+            return false;
+        if (n == 0)
+            break;
+        qint64 off = 0;
+        while (off < n) {
+            const qint64 w = dst.write(buf.constData() + off, n - off);
+            if (w <= 0)
+                return false;
+            off += w;
+        }
+    }
+    if (src.error() != QFileDevice::NoError || !dst.flush() || dst.error() != QFileDevice::NoError)
+        return false;
+    dst.close();
+    src.close();
+    QFile::remove(sourcePath);
+    return true;
+}
+
+QList<SpeechBlock> blocksFromPlainChapter(const QString &text) {
+    QList<SpeechBlock> blocks;
+    qint64 offset = 0;
+    const QStringList lines = text.split(QLatin1Char('\n'));
+    for (const QString &line : lines) {
+        const qint64 len = line.size();
+        const QString trimmed = line.trimmed();
+        if (!trimmed.isEmpty()) {
+            SpeechBlock block;
+            block.start = offset;
+            block.end = offset + len;
+            block.text = line;
+            block.kind = QStringLiteral("text");
+            blocks.append(block);
+        }
+        offset += len + 1;
+    }
+    return blocks;
+}
+
+int exportM4b(const QStringList &arguments) {
+    Command command("export-m4b",
+                    "Export a book (or chapter range) to an M4B audiobook using a built-in offline voice.",
+                    "<book>");
+    command.parser.addOption({"voice", "Built-in voice id (e.g. builtin:kokoro:af_heart); defaults to best installed voice", "id"});
+    command.parser.addOption({"chapters", "Optional 1-based chapter/page range (e.g. 1-5 or 3)", "start-end"});
+    command.parser.addOption({"output", "Output .m4b file path (defaults to ~/Music/Clothbound/<Title>.m4b)", "file"});
+    command.json();
+    if (const auto rc = command.parse(arguments))
+        return *rc;
+
+    const QString wanted = command.argument(1).trimmed();
+    if (wanted.isEmpty())
+        return fail("Name a book: a file path, numeric library book id, or title.");
+
+    int rangeStart = 0;
+    int rangeEnd = 0;
+    const bool hasRange = command.parser.isSet(QStringLiteral("chapters"));
+    if (hasRange) {
+        const QString spec = command.parser.value(QStringLiteral("chapters")).trimmed();
+        static const QRegularExpression rangeRe(QStringLiteral("^(\\d+)(?:\\s*(?:-|\\.\\.)\\s*(\\d+))?$"));
+        const auto m = rangeRe.match(spec);
+        if (!m.hasMatch())
+            return fail("Invalid --chapters range. Expected <n> or <start>-<end> (1-based, e.g. 1-5).");
+        bool ok1 = false;
+        bool ok2 = true;
+        rangeStart = m.captured(1).toInt(&ok1);
+        rangeEnd = m.captured(2).isEmpty() ? rangeStart : m.captured(2).toInt(&ok2);
+        if (!ok1 || !ok2 || rangeStart < 1 || rangeEnd < rangeStart)
+            return fail("Invalid --chapters range: start must be >= 1 and end >= start.");
+    }
+
+    const QString outputOpt = command.parser.value(QStringLiteral("output")).trimmed();
+    if (!outputOpt.isEmpty() && QFileInfo(outputOpt).isDir())
+        return fail(QStringLiteral("Output path %1 is a directory; pass a .m4b filename.").arg(outputOpt));
+
+    // Resolve book from direct file path, library book id, or unique title/author match.
+    QString bookPath;
+    QString bookTitle;
+    QString bookAuthor;
+    QString bookFormat;
+    QString bookLanguage;
+    QString coverPath;
+
+    const QFileInfo directFile(wanted);
+    if (directFile.isFile() && BookFiles::isBook(wanted)) {
+        const BookInfo info = BookFiles::read(wanted, 0);
+        if (!info.ok())
+            return fail(info.problem);
+        bookPath = info.path;
+        bookTitle = info.identity.title;
+        bookAuthor = info.identity.author;
+        bookFormat = info.format;
+        bookLanguage = info.language;
+    } else {
+        Library library;
+        if (!openLibrary(library))
+            return 1;
+        BookRecord rec;
+        bool okId = false;
+        const int id = wanted.toInt(&okId);
+        if (okId && id > 0) {
+            rec = library.record(id);
+            if (!rec.visible())
+                return fail(QStringLiteral("Book %1 not found in the library.").arg(id));
+        } else {
+            QList<BookRecord> found;
+            for (const BookRecord &b : library.visibleRecords()) {
+                if ((b.title + QLatin1Char(' ') + b.author).contains(wanted, Qt::CaseInsensitive))
+                    found.append(b);
+            }
+            if (found.isEmpty())
+                return fail(QStringLiteral("No book in the library matches “%1”.").arg(wanted));
+            if (found.size() > 1) {
+                QStringList names;
+                for (const BookRecord &b : std::as_const(found))
+                    names.append(QStringLiteral("  [#%1] %2  %3").arg(b.id).arg(b.title, b.path));
+                return fail(QStringLiteral("“%1” matches %2 books; pass its id or file:\n").arg(wanted).arg(found.size()) +
+                            names.join(QLatin1Char('\n')));
+            }
+            rec = found.first();
+        }
+        if (!QFileInfo::exists(rec.path))
+            return fail(QStringLiteral("Book file is missing on disk: %1").arg(rec.path));
+        bookPath = rec.path;
+        bookTitle = rec.title;
+        bookAuthor = rec.author;
+        bookFormat = rec.format;
+        bookLanguage = rec.language;
+        if (!rec.cover.isEmpty()) {
+            const QString candidate = QDir(library.coverDirectory()).filePath(rec.cover);
+            if (QFileInfo::exists(candidate))
+                coverPath = candidate;
+        }
+    }
+
+    const QString ffmpegPath = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+    if (ffmpegPath.isEmpty())
+        return fail("Exporting an M4B audiobook requires ffmpeg. Install ffmpeg via your package manager.");
+
+    VoicePacks packs(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/voices"));
+    LocalSpeech localSpeech(&packs);
+    QString voiceId = command.parser.value(QStringLiteral("voice")).trimmed();
+    if (voiceId.isEmpty()) {
+        QVariantMap best = localSpeech.bestInstalledVoice(bookLanguage);
+        if (best.isEmpty() && !bookLanguage.isEmpty())
+            best = localSpeech.bestInstalledVoice(QString());
+        voiceId = best.value(QStringLiteral("id")).toString();
+    }
+    if (voiceId.isEmpty())
+        return fail("No built-in voice is installed. Install one first with: clothbound voices install builtin:kokoro:af_heart");
+    if (!localSpeech.canSpeak(voiceId))
+        return fail(QStringLiteral("Built-in voice %1 is not installed. Install it with: clothbound voices install %1").arg(voiceId));
+
+    struct PlannedChapter {
+        QString title;
+        QList<SpeechClip> clips;
+    };
+    QList<PlannedChapter> planned;
+    int totalChapters = 0;
+    QTemporaryDir work;
+    if (!work.isValid())
+        return fail("Could not create temporary working directory for audiobook export.");
+
+    if (bookFormat.compare(QLatin1String("pdf"), Qt::CaseInsensitive) == 0) {
+        PdfBook pdf(bookPath);
+        if (!pdf.open())
+            return fail(pdf.errorString());
+        totalChapters = pdf.pageCount();
+        if (totalChapters <= 0)
+            return fail("This PDF has no pages.");
+        const int first = hasRange ? rangeStart : 1;
+        const int last = hasRange ? rangeEnd : totalChapters;
+        if (first > totalChapters || last > totalChapters)
+            return fail(QStringLiteral("--chapters %1-%2 is out of range (book has %3 pages).")
+                            .arg(first)
+                            .arg(last)
+                            .arg(totalChapters));
+        const QList<PdfOutlineEntry> outline = pdf.outline();
+        for (int p = first; p <= last; ++p) {
+            const int pageIdx = p - 1;
+            QString title = QStringLiteral("Page %1").arg(p);
+            int bestPage = -1;
+            for (const PdfOutlineEntry &entry : outline) {
+                if (entry.page >= 0 && entry.page <= pageIdx && !entry.title.isEmpty() && entry.page >= bestPage) {
+                    bestPage = entry.page;
+                    title = entry.title;
+                }
+            }
+            const QList<SpeechBlock> blocks = Speech::parseBlocks(PdfBook::speakable(pdf.pageText(pageIdx), bookTitle));
+            const QList<SpeechClip> clips = Speech::clips(pageIdx, blocks);
+            if (!clips.isEmpty())
+                planned.append({title, clips});
+        }
+    } else {
+        EpubBook epub(bookPath);
+        if (!epub.open())
+            return fail(epub.errorString());
+        if (epub.isDrmProtected())
+            return fail("This book is protected by DRM.");
+        const auto &spine = epub.spine();
+        QList<int> chapterIndices;
+        for (int i = 0; i < spine.size(); ++i)
+            if (spine[i].linear)
+                chapterIndices.append(i);
+        if (chapterIndices.isEmpty()) {
+            for (int i = 0; i < spine.size(); ++i)
+                chapterIndices.append(i);
+        }
+        totalChapters = int(chapterIndices.size());
+        if (totalChapters <= 0)
+            return fail("This EPUB has no readable chapters.");
+        const int first = hasRange ? rangeStart : 1;
+        const int last = hasRange ? rangeEnd : totalChapters;
+        if (first > totalChapters || last > totalChapters)
+            return fail(QStringLiteral("--chapters %1-%2 is out of range (book has %3 chapters).")
+                            .arg(first)
+                            .arg(last)
+                            .arg(totalChapters));
+        if (coverPath.isEmpty()) {
+            QString mime;
+            const QByteArray coverBytes = epub.coverImage(&mime);
+            if (!coverBytes.isEmpty()) {
+                const QString ext = mime.contains(QLatin1String("png")) ? QStringLiteral("png") : QStringLiteral("jpg");
+                const QString extracted = work.filePath(QStringLiteral("cover.") + ext);
+                QFile cf(extracted);
+                if (cf.open(QIODevice::WriteOnly) && cf.write(coverBytes) == coverBytes.size())
+                    coverPath = extracted;
+            }
+        }
+        QHash<int, QString> tocTitles;
+        for (const EpubTocEntry &entry : epub.toc()) {
+            if (entry.spine >= 0 && !entry.title.isEmpty() && !tocTitles.contains(entry.spine))
+                tocTitles.insert(entry.spine, entry.title);
+        }
+        for (int idx = first; idx <= last; ++idx) {
+            const int spineIdx = chapterIndices[idx - 1];
+            const QString title = tocTitles.value(spineIdx, QStringLiteral("Chapter %1").arg(idx));
+            const QList<SpeechBlock> blocks = blocksFromPlainChapter(epub.chapterText(spineIdx));
+            const QList<SpeechClip> clips = Speech::clips(spineIdx, blocks);
+            if (!clips.isEmpty())
+                planned.append({title, clips});
+        }
+    }
+
+    if (planned.isEmpty())
+        return fail("No speakable text found in the selected chapters.");
+
+    QStringList wavFiles;
+    QList<Audiobook::Chapter> m4bChapters;
+    double atSec = 0.0;
+    int clipSeq = 0;
+    int sampleRate = 24000;
+
+    for (int chIdx = 0; chIdx < planned.size(); ++chIdx) {
+        const PlannedChapter &chapter = planned[chIdx];
+        if (!command.asJson())
+            fprintf(stderr, "\rSynthesizing chapter %d of %d…", chIdx + 1, int(planned.size()));
+        Audiobook::Chapter mark;
+        mark.title = chapter.title;
+        mark.startMs = qint64(std::llround(atSec * 1000.0));
+
+        for (const SpeechClip &clip : chapter.clips) {
+            if (clip.pauseMs > 0) {
+                const qint64 samples = qint64(clip.pauseMs) * sampleRate / 1000;
+                const QByteArray wavData = Speech::wav(QByteArray(int(samples * 2), '\0'), sampleRate);
+                const QString p = work.filePath(QStringLiteral("clip-%1.wav").arg(++clipSeq));
+                QFile f(p);
+                if (!f.open(QIODevice::WriteOnly) || f.write(wavData) != wavData.size())
+                    return fail("Could not write temporary silence clip.");
+                wavFiles.append(p);
+                atSec += clip.pauseMs / 1000.0;
+                continue;
+            }
+            Ai::SpeechRequest req;
+            req.feature = QStringLiteral("export-m4b");
+            req.voice = voiceId;
+            req.stream = false;
+            req.text = Speech::speakable(clip.text);
+            for (const SpeechSentence &s : clip.sentences)
+                req.sentences.append(Speech::speakable(s.text));
+
+            Ai::Reply *reply = localSpeech.synthesize(req);
+            QEventLoop loop;
+            QObject::connect(reply, &Ai::Reply::finished, &loop, &QEventLoop::quit);
+            if (!reply->isFinished())
+                loop.exec();
+            const Ai::Error err = reply->error();
+            const QByteArray pcm = reply->audio();
+            const int rate = reply->sampleRate() > 0 ? reply->sampleRate() : 24000;
+            reply->deleteLater();
+            if (err)
+                return fail(err.message.isEmpty() ? QStringLiteral("Offline speech synthesis failed.") : err.message);
+            if (pcm.isEmpty())
+                continue;
+            sampleRate = rate;
+            const QByteArray wavData = Speech::wav(pcm, rate);
+            const QString p = work.filePath(QStringLiteral("clip-%1.wav").arg(++clipSeq));
+            QFile f(p);
+            if (!f.open(QIODevice::WriteOnly) || f.write(wavData) != wavData.size())
+                return fail("Could not write temporary audio clip.");
+            wavFiles.append(p);
+            atSec += double(pcm.size() / 2) / double(rate);
+        }
+
+        mark.endMs = qint64(std::llround(atSec * 1000.0));
+        if (!m4bChapters.isEmpty() && m4bChapters.last().title == mark.title)
+            m4bChapters.last().endMs = mark.endMs;
+        else if (mark.endMs > mark.startMs)
+            m4bChapters.append(mark);
+    }
+    if (!command.asJson())
+        fprintf(stderr, "\n");
+    if (wavFiles.isEmpty())
+        return fail("No audio was produced for the selected chapters.");
+
+    QString target;
+    if (!outputOpt.isEmpty()) {
+        const QFileInfo fi(outputOpt);
+        const QString parentDir = fi.absolutePath();
+        if (!parentDir.isEmpty() && !QDir(parentDir).exists() && !QDir().mkpath(parentDir))
+            return fail(QStringLiteral("Could not create output folder %1.").arg(parentDir));
+        target = fi.absoluteFilePath();
+    } else {
+        QString music = QStandardPaths::writableLocation(QStandardPaths::MusicLocation);
+        if (music.isEmpty())
+            music = QDir::homePath() + QStringLiteral("/Music");
+        const QString folder = music + QStringLiteral("/Clothbound");
+        if (!QDir().mkpath(folder))
+            return fail(QStringLiteral("Could not create output folder %1.").arg(folder));
+        static const QRegularExpression badChars(QStringLiteral("[/\\\\:*?\"<>|\\x00-\\x1f\\x7f]"));
+        QString stem = bookTitle.left(80);
+        stem.replace(badChars, QStringLiteral(" "));
+        stem = stem.simplified();
+        while (stem.startsWith(QLatin1Char('.')))
+            stem.remove(0, 1);
+        stem = stem.simplified();
+        if (stem.isEmpty())
+            stem = QStringLiteral("Audiobook");
+        if (hasRange && (rangeStart > 1 || rangeEnd < totalChapters)) {
+            stem += (rangeStart == rangeEnd) ? QStringLiteral(" (Ch %1)").arg(rangeStart)
+                                             : QStringLiteral(" (Ch %1\u2013%2)").arg(rangeStart).arg(rangeEnd);
+        }
+        target = QDir(folder).filePath(stem + QStringLiteral(".m4b"));
+    }
+
+    const QString listPath = work.filePath(QStringLiteral("clips.txt"));
+    const QString metaPath = work.filePath(QStringLiteral("metadata.txt"));
+    {
+        QFile listFile(listPath);
+        QFile metaFile(metaPath);
+        const QByteArray listData = Audiobook::concatList(wavFiles).toUtf8();
+        const QByteArray metaData = Audiobook::metadata(bookTitle, bookAuthor, m4bChapters).toUtf8();
+        if (!listFile.open(QIODevice::WriteOnly) || listFile.write(listData) != listData.size() ||
+            !metaFile.open(QIODevice::WriteOnly) || metaFile.write(metaData) != metaData.size())
+            return fail("Could not prepare ffmpeg concat and metadata files.");
+    }
+
+    const QString staged = work.filePath(QStringLiteral("audiobook-%1.m4b").arg(QCoreApplication::applicationPid()));
+    QStringList ffArgs{QStringLiteral("-hide_banner"), QStringLiteral("-loglevel"), QStringLiteral("error"),
+                       QStringLiteral("-f"),           QStringLiteral("concat"),    QStringLiteral("-safe"),
+                       QStringLiteral("0"),            QStringLiteral("-i"),        listPath,
+                       QStringLiteral("-i"),           metaPath};
+    const bool hasCover = !coverPath.isEmpty() && QFileInfo::exists(coverPath);
+    if (hasCover)
+        ffArgs << QStringLiteral("-i") << coverPath;
+    ffArgs << QStringLiteral("-map") << QStringLiteral("0:a") << QStringLiteral("-map_metadata") << QStringLiteral("1")
+           << QStringLiteral("-map_chapters") << QStringLiteral("1");
+    if (hasCover)
+        ffArgs << QStringLiteral("-map") << QStringLiteral("2:v") << QStringLiteral("-c:v") << QStringLiteral("mjpeg")
+               << QStringLiteral("-pix_fmt") << QStringLiteral("yuvj420p") << QStringLiteral("-disposition:v")
+               << QStringLiteral("attached_pic");
+    ffArgs << QStringLiteral("-c:a") << QStringLiteral("aac") << QStringLiteral("-b:a") << QStringLiteral("64k")
+           << QStringLiteral("-ac") << QStringLiteral("1") << QStringLiteral("-movflags") << QStringLiteral("+faststart")
+           << QStringLiteral("-y") << staged;
+
+    QProcess ffmpeg;
+    ffmpeg.start(ffmpegPath, ffArgs);
+    if (!ffmpeg.waitForStarted(10000))
+        return fail("ffmpeg could not be started.");
+    ffmpeg.waitForFinished(-1);
+    if (ffmpeg.exitStatus() != QProcess::NormalExit || ffmpeg.exitCode() != 0)
+        return fail(QStringLiteral("ffmpeg failed: %1")
+                        .arg(QString::fromUtf8(ffmpeg.readAllStandardError()).trimmed().left(300)));
+
+    if (!Speech::atomicReplace(staged, target) && !copyFileDirect(staged, target))
+        return fail(QStringLiteral("Could not move exported audiobook to %1.").arg(target));
+
+    if (command.asJson()) {
+        print(QJsonObject{{QStringLiteral("output"), target},
+                          {QStringLiteral("title"), bookTitle},
+                          {QStringLiteral("author"), bookAuthor},
+                          {QStringLiteral("voice"), voiceId},
+                          {QStringLiteral("chapters"), int(m4bChapters.size())},
+                          {QStringLiteral("durationSeconds"), atSec}});
+        return 0;
+    }
+    print(stdout, QStringLiteral("Saved %1 (%2 chapters, %3 min)")
+                      .arg(target)
+                      .arg(m4bChapters.size())
+                      .arg(atSec / 60.0, 0, 'f', 1));
+    return 0;
+}
+
+int syncCmd(const QStringList &arguments) {
+    Command command("sync", "Sync reading state, highlights, and notes with a portable folder: status, export, or import.");
+    command.parser.addPositionalArgument("action", "status (default), export, or import", "[action]");
+    command.parser.addOption({"folder", "Sync folder path (overrides saved sync folder)", "dir"});
+    command.json();
+    if (const auto rc = command.parse(arguments))
+        return *rc;
+
+    const QString action = command.argument(1).isEmpty() ? QStringLiteral("status") : command.argument(1).toLower();
+    if (action != QLatin1String("status") && action != QLatin1String("export") && action != QLatin1String("import"))
+        return fail("Use clothbound sync status, clothbound sync export, or clothbound sync import.");
+
+    Library library;
+    if (!openLibrary(library))
+        return 1;
+    SyncBridge bridge(&library);
+    const QString folderOverride = command.parser.value(QStringLiteral("folder")).trimmed();
+
+    if (action == QLatin1String("status")) {
+        QVariantMap info = bridge.status();
+        if (!folderOverride.isEmpty())
+            info.insert(QStringLiteral("folderOverride"), folderOverride);
+        if (command.asJson()) {
+            print(QJsonObject::fromVariantMap(info));
+            return 0;
+        }
+        const QString folder =
+            folderOverride.isEmpty() ? info.value(QStringLiteral("folder")).toString() : folderOverride;
+        print(stdout, folder.isEmpty()
+                          ? QStringLiteral("Sync folder: (not configured; pass --folder <dir> or set in Settings)")
+                          : QStringLiteral("Sync folder: %1").arg(folder));
+        if (!bridge.lastSummary().isEmpty())
+            print(stdout, bridge.lastSummary());
+        if (!bridge.lastError().isEmpty())
+            print(stderr, bridge.lastError());
+        return 0;
+    }
+
+    const QVariantMap result =
+        (action == QLatin1String("export")) ? bridge.exportAll(folderOverride) : bridge.importAll(folderOverride);
+    const bool ok = result.value(QStringLiteral("ok"), bridge.lastError().isEmpty()).toBool();
+    const QString err = result.value(QStringLiteral("error")).toString().isEmpty()
+                            ? bridge.lastError()
+                            : result.value(QStringLiteral("error")).toString();
+    const QString summary = result.value(QStringLiteral("summary")).toString().isEmpty()
+                                ? bridge.lastSummary()
+                                : result.value(QStringLiteral("summary")).toString();
+    if (command.asJson()) {
+        print(QJsonObject::fromVariantMap(result));
+        return ok ? 0 : 1;
+    }
+    if (!ok)
+        return fail(err.isEmpty() ? QStringLiteral("Sync %1 failed.").arg(action) : err);
+    print(stdout, summary.isEmpty() ? QStringLiteral("Sync %1 completed.").arg(action) : summary);
+    return 0;
+}
+
 int mcp(const QStringList &arguments) {
     Command command("mcp", "Run the local stdio Model Context Protocol (MCP) server for coding and research agents.");
-    command.parser.process(arguments);
+    if (const auto rc = command.parse(arguments))
+        return *rc;
     if (!g_mcpRunner)
         return fail("MCP server is not available in this build.");
     return g_mcpRunner(arguments);
@@ -1091,7 +1633,7 @@ int help(const QStringList &arguments) {
         return 0;
     }
     if (isCliCommand(topic) && topic != "help")
-        return runCli({arguments[0], topic, "--help"});
+        return runCli({arguments.value(0, QStringLiteral("clothbound")), topic, QStringLiteral("--help")});
     print(stdout, "Usage: clothbound [open] [book...]\n       clothbound <command> [options]\n\n" + cliSummary());
     return 0;
 }
@@ -1109,28 +1651,33 @@ QString cliSummary() {
            "  search <query>                         Full-text search across the library (or one book)\n"
            "  passage <book_id>                      Read verbatim text from a chapter or page with citation\n"
            "  notes <book>                           A book's highlights, notes and bookmarks, as Markdown\n"
+           "  export-m4b <book>                      Export a book or chapters to M4B using an offline voice\n"
+           "  sync [status|export|import]            Sync reading state and notes with a portable folder\n"
            "  mcp                                    Local stdio MCP server for coding & research agents\n"
            "  voices [list|install|remove|bench]     Built-in voices, made on this computer, and their speed\n"
-           "  ai [status|key|forget|local]           Intelligence: the Gemini key and costs, and models on this computer\n"
+           "  ai [status|key|forget|local]           Intelligence: cloud providers, costs, and models on this computer\n"
            "  skill [install]                        Print the skill for coding agents, or install it";
 }
 
 bool isCliCommand(const QString &word) {
-    return QStringList{"add", "list", "info", "search", "passage", "notes", "mcp", "voices", "ai", "skill", "help"}
+    return QStringList{"add", "list", "info", "search", "passage", "notes", "export-m4b", "sync", "mcp", "voices",
+                       "ai", "skill", "help"}
         .contains(word);
 }
 
 int runCli(const QStringList &arguments) {
     const QString command = arguments.value(1);
-    return command == "add"       ? add(arguments)
-           : command == "list"    ? list(arguments)
-           : command == "info"    ? info(arguments)
-           : command == "search"  ? search(arguments)
-           : command == "passage" ? passage(arguments)
-           : command == "notes"   ? notes(arguments)
-           : command == "mcp"     ? mcp(arguments)
-           : command == "voices"  ? voices(arguments)
-           : command == "ai"      ? ai(arguments)
-           : command == "skill"   ? skill(arguments)
-                                  : help(arguments);
+    return command == "add"          ? add(arguments)
+           : command == "list"       ? list(arguments)
+           : command == "info"       ? info(arguments)
+           : command == "search"     ? search(arguments)
+           : command == "passage"    ? passage(arguments)
+           : command == "notes"      ? notes(arguments)
+           : command == "export-m4b" ? exportM4b(arguments)
+           : command == "sync"       ? syncCmd(arguments)
+           : command == "mcp"        ? mcp(arguments)
+           : command == "voices"     ? voices(arguments)
+           : command == "ai"         ? ai(arguments)
+           : command == "skill"      ? skill(arguments)
+                                     : help(arguments);
 }

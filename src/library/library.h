@@ -9,16 +9,13 @@
 #include <QObject>
 #include <QSet>
 #include <QSqlDatabase>
-#include <QThreadPool>
 #include <QTimer>
 #include <QUrl>
 #include <QVariantList>
 #include <QVariantMap>
-#include <atomic>
 #include <memory>
-#include <mutex>
-#include <vector>
 
+class PaletteSearchService;
 class Scanner;
 struct ScannedBook;
 
@@ -52,7 +49,10 @@ public:
     bool isReadOnly() const { return m_readOnly; }
     int schemaVersion() const;
     QString errorString() const { return m_error; }
+    QString dataDirectory() const { return m_dataDirectory; }
     QString coverDirectory() const { return m_coverDirectory; }
+    QString fingerprintFor(int id) const { return m_fingerprints.value(id); }
+    QList<int> bookIdsForFingerprint(const QString &fingerprint) const;
 
     WorksModel *works() const { return m_works; }
     QVariantList continueReading() const;
@@ -97,6 +97,15 @@ public:
     // Minutes to read what's left of a book at the reader's own pace.
     Q_INVOKABLE int minutesLeft(int id) const;
 
+    // Non-destructive per-book metadata & custom cover overrides (schema v7
+    // `book_overrides`; rescans never overwrite user overrides).
+    Q_INVOKABLE bool setBookMetadataOverride(int bookId, const QVariantMap &fields);
+    Q_INVOKABLE bool setBookCustomCover(int bookId, const QUrl &imageUrl);
+    Q_INVOKABLE bool clearBookMetadataOverride(int bookId);
+    Q_INVOKABLE bool hasMetadataOverride(int bookId) const;
+    BookOverride bookOverride(int bookId) const { return m_overrides.value(bookId); }
+    bool applySyncedMetadataOverride(int bookId, const BookOverride &ov);
+
     // User collections / shelves.
     Q_INVOKABLE QVariantList collections() const;
     Q_INVOKABLE int createCollection(const QString &name);
@@ -120,6 +129,8 @@ public:
                                        const QString &mode = QStringLiteral("all"),
                                        const QString &indexPath = {});
     Q_INVOKABLE void cancelPaletteSearch();
+    void invalidatePaletteMarks();
+    quint64 paletteMarksCacheLoads() const;
 
     // Canonical zero-copy BookRecord store accessors (shared with WorksModel).
     const QHash<int, BookRecord> &bookRecords() const { return m_books; }
@@ -150,7 +161,16 @@ public:
     QString bookSetting(int id, const QString &key) const;
     void setBookSetting(int id, const QString &key, const QString &value);
     void adjustHighlightCount(int bookId, int delta);
+    void refreshHighlightCounts();
     void setChapterLengths(int id, const QList<int> &lengths);
+
+    // SyncBridge state accessors & atomic multi-field state application.
+    qint64 positionUpdatedAt(int id) const;
+    qint64 finishedUpdatedAt(int id) const;
+    qint64 wantUpdatedAt(int id) const;
+    bool applySyncedState(int bookId, double progress, const QString &position, qint64 openedAt, qint64 finishedAt,
+                          qint64 wantAt, qint64 secondsRead, qint64 posUpdatedAt = 0, qint64 finUpdatedAt = 0,
+                          qint64 wntUpdatedAt = 0);
 
     QSqlDatabase database() const { return QSqlDatabase::database(m_connection); }
 
@@ -219,37 +239,6 @@ private:
         }
     };
 
-    struct PaletteBookEntry {
-        int id = 0;
-        QString title;
-        QString sortTitle;
-        QString author;
-        QString series;
-        double seriesIndex = 0.0;
-        QString format;
-        QString cover;
-        QString editionLine;
-        double progress = 0.0;
-        bool finished = false;
-        qint64 openedAt = 0;
-        qint64 addedAt = 0;
-    };
-    struct PaletteNormalizedEntry {
-        QString normTitle;
-        QString normMeta;
-        QString normFull;
-    };
-    struct PaletteSnapshot {
-        QList<PaletteBookEntry> books;
-        QHash<int, int> indexById;
-        mutable std::once_flag normOnce;
-        mutable QList<PaletteNormalizedEntry> normalized;
-    };
-    struct PendingPaletteDelivery {
-        int requestId = 0;
-        QVariantMap payload;
-    };
-
     bool openDatabase(const QString &dbPath, bool readOnly);
     bool rejectIfReadOnly();
     void refreshArticles();
@@ -264,9 +253,9 @@ private:
     void flushPending();
     void markListed(const QStringList &paths, const QStringList &folders);
     void changed(bool statsDirty = true, bool collectionsDirty = true);
-    std::shared_ptr<const PaletteSnapshot> paletteSnapshot();
     void invalidatePaletteSnapshot();
-    void drainPaletteDeliveries();
+    bool commitBookOverride(int bookId, const BookOverride &ov, const QString &oldCustomCover);
+    void removeCustomCoverFileIfOwned(const QString &relOrAbsCover) const;
 
     QString m_dataDirectory;
     QString m_canonicalDataDirectory;
@@ -280,6 +269,10 @@ private:
     QHash<QString, int> m_pathToId;
     QHash<int, QString> m_fingerprints;
     QMultiHash<QString, int> m_fingerprintToIds;
+    QHash<int, BookOverride> m_overrides;
+    QHash<int, qint64> m_positionUpdatedAt;
+    QHash<int, qint64> m_finishedUpdatedAt;
+    QHash<int, qint64> m_wantUpdatedAt;
     QHash<int, LibraryCollectionRow> m_collections;
     QHash<int, QSet<int>> m_collectionBooks;
     QHash<int, QSet<int>> m_bookCollections;
@@ -311,10 +304,5 @@ private:
     int m_added = 0;
     int m_updated = 0;
     double m_charsPerMinute = 1300;
-    std::shared_ptr<const PaletteSnapshot> m_paletteSnapshot;
-    QThreadPool m_palettePool;
-    std::atomic<int> m_paletteGeneration{0};
-    std::atomic_bool m_paletteShuttingDown{false};
-    std::mutex m_paletteDeliveryMutex;
-    std::vector<PendingPaletteDelivery> m_paletteDeliveries;
+    std::unique_ptr<PaletteSearchService> m_palette;
 };

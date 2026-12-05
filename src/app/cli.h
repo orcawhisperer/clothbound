@@ -3,8 +3,9 @@
 #include <QStringList>
 
 // Headless commands for scripts and agents: clothbound info, list, add, notes,
-// search, passage, mcp, voices, ai, and skill. They need no display, print
-// JSON with --json, and exit 0 or 1 with the reason on stderr.
+// search, passage, export-m4b, sync, mcp, voices, ai, and skill. They need no
+// display, print JSON with --json, and return exit code 0 or 1 cleanly without
+// calling ::exit().
 using McpRunner = int (*)(const QStringList &arguments);
 void registerMcpRunner(McpRunner runner);
 bool isCliCommand(const QString &word);

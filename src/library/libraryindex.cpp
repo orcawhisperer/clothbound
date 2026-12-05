@@ -3,6 +3,7 @@
 #include "formats/epubbook.h"
 #include "formats/pdfbook.h"
 #include "formats/tsanhandoff.h"
+#include "library/libraryreadstore.h"
 
 #include <QDir>
 #include <QFile>
@@ -660,40 +661,16 @@ void LibraryIndex::rebuild() {
 QVariantList LibraryIndex::search(const QString &query, int limit, int bookId) const {
     Q_ASSERT(QThread::currentThread() == thread());
     QVariantList results;
-    const QString match = matchExpression(query);
-    if (!ensureDatabase() || match.isEmpty())
+    if (!ensureDatabase())
         return results;
-    QSqlQuery q(QSqlDatabase::database(m_connection));
-    if (bookId > 0) {
-        q.prepare(QStringLiteral("SELECT book, chapter, snippet(chapter_text, 0, '‹', '›', '…', 14), body "
-                                 "FROM chapter_text WHERE chapter_text MATCH ? AND book = ? ORDER BY rank LIMIT ?"));
-        q.addBindValue(match);
-        q.addBindValue(bookId);
-        q.addBindValue(qMax(1, limit));
-    } else {
-        q.prepare(QStringLiteral("SELECT book, chapter, snippet(chapter_text, 0, '‹', '›', '…', 14), body "
-                                 "FROM chapter_text WHERE chapter_text MATCH ? ORDER BY rank LIMIT ?"));
-        q.addBindValue(match);
-        q.addBindValue(qMax(1, limit));
-    }
-    if (!q.exec())
-        return results;
-    // The first word searched for, to find where in the chapter to open.
-    static const QRegularExpression firstWord(QStringLiteral("[\\p{L}\\p{N}]+"));
-    const QString first = firstWord.match(query).captured(0);
-    while (q.next()) {
-        const QString body = q.value(3).toString();
-        qint64 offset = first.isEmpty() ? 0 : body.indexOf(first, 0, Qt::CaseInsensitive);
-        if (offset < 0) {
-            // Accents differ ("cafe" found "café"): look for the marked words instead.
-            const QString snippet = q.value(2).toString();
-            const qsizetype a = snippet.indexOf(QStringLiteral("‹")), b = snippet.indexOf(QStringLiteral("›"));
-            offset = a >= 0 && b > a ? qMax<qint64>(0, body.indexOf(snippet.mid(a + 1, b - a - 1), 0, Qt::CaseInsensitive)) : 0;
-        }
-        results.append(QVariantMap{{"bookId", q.value(0).toInt()},
-                                   {"chapter", q.value(1).toInt()},
-                                   {"offset", double(offset)},
-                                   {"snippet", q.value(2).toString().simplified()}});
+    const QList<LibraryReadStore::FtsHit> hits =
+        LibraryReadStore::searchFts(QSqlDatabase::database(m_connection), query, qMax(1, limit), bookId);
+    results.reserve(hits.size());
+    for (const LibraryReadStore::FtsHit &hit : hits) {
+        results.append(QVariantMap{{"bookId", hit.bookId},
+                                   {"chapter", hit.chapter},
+                                   {"offset", double(hit.offset)},
+                                   {"snippet", hit.snippet}});
     }
     return results;
 }
@@ -702,29 +679,5 @@ QString LibraryIndex::passage(int bookId, int chapter, qint64 start, qint64 end)
     Q_ASSERT(QThread::currentThread() == thread());
     if (!ensureDatabase() || end <= start)
         return {};
-    QSqlDatabase db = QSqlDatabase::database(m_connection);
-    // Indexed O(log N) lookup via chapter_rows -> FTS5 rowid B-tree lookup.
-    {
-        QSqlQuery rowQ(db);
-        rowQ.prepare(QStringLiteral("SELECT fts_rowid FROM chapter_rows WHERE book = ? AND chapter = ?"));
-        rowQ.addBindValue(bookId);
-        rowQ.addBindValue(chapter);
-        if (rowQ.exec() && rowQ.next()) {
-            const qint64 rowId = rowQ.value(0).toLongLong();
-            QSqlQuery textQ(db);
-            textQ.prepare(QStringLiteral("SELECT substr(body, ?, ?) FROM chapter_text WHERE rowid = ?"));
-            textQ.addBindValue(start + 1);
-            textQ.addBindValue(end - start);
-            textQ.addBindValue(rowId);
-            return textQ.exec() && textQ.next() ? textQ.value(0).toString().simplified() : QString();
-        }
-    }
-    // Fallback for rows inserted directly into chapter_text without chapter_rows.
-    QSqlQuery q(db);
-    q.prepare(QStringLiteral("SELECT substr(body, ?, ?) FROM chapter_text WHERE book = ? AND chapter = ?"));
-    q.addBindValue(start + 1);
-    q.addBindValue(end - start);
-    q.addBindValue(bookId);
-    q.addBindValue(chapter);
-    return q.exec() && q.next() ? q.value(0).toString().simplified() : QString();
+    return LibraryReadStore::readPassageFromIndex(QSqlDatabase::database(m_connection), bookId, chapter, start, end);
 }

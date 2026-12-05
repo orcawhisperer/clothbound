@@ -1,5 +1,7 @@
 #pragma once
 
+#include "library/libraryreadstore.h"
+
 #include <QAbstractListModel>
 #include <QDateTime>
 #include <QHash>
@@ -18,6 +20,7 @@ class QUndoStack;
 // healing drifted offsets.
 struct Mark {
     int id = 0;
+    QString uuid;
     QString kind;  // "bookmark" or "highlight"
     int chapter = 0;
     qint64 start = 0;
@@ -129,18 +132,6 @@ signals:
     void undoChanged();
 
 private:
-    struct SearchCacheEntry {
-        qint64 updatedAt = 0;
-        QString rawNote;
-        QString rawQuote;
-        QString rawLabel;
-        QString rawBookTitle;
-        QString rawBookAuthor;
-        QString hayNote;
-        QString hayText;
-        QString hayMeta;
-    };
-
     void load();
     int rowOf(int id) const;
 
@@ -150,5 +141,5 @@ private:
     int m_minNextId = 1;
     QList<Mark> m_marks;
     QHash<int, std::shared_ptr<int>> m_idTokens;
-    mutable QHash<int, SearchCacheEntry> m_searchCache;
+    mutable QHash<int, LibraryReadStore::NormalizedMarkCacheEntry> m_searchCache;
 };

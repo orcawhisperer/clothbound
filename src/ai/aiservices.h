@@ -8,6 +8,7 @@
 #include <QHash>
 #include <QObject>
 #include <QPointer>
+#include <QStringList>
 #include <QUrl>
 #include <QVariantList>
 #include <memory>
@@ -19,7 +20,7 @@ class ServerFinder;
 // Clothbound's intelligence, as the window and the features see it: which
 // provider serves each capability, its key, whether it works, and what it
 // has cost. Features ask here for a text model or a voice; they never
-// create providers. main.cpp decides which providers exist.
+// create providers. main.cpp / AppContext decides which providers exist.
 class AiServices : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool hasKey READ hasKey NOTIFY changed)
@@ -28,8 +29,11 @@ class AiServices : public QObject {
     Q_PROPERTY(bool checkFailed READ checkFailed NOTIFY changed)
     Q_PROPERTY(QString status READ status NOTIFY changed)
     Q_PROPERTY(QString maskedKey READ maskedKey NOTIFY changed)
-    Q_PROPERTY(QString providerName READ providerName CONSTANT)
-    Q_PROPERTY(QString privacyNote READ privacyNote CONSTANT)
+    Q_PROPERTY(QString cloudProvider READ cloudProvider WRITE setCloudProvider NOTIFY changed)
+    Q_PROPERTY(QString providerName READ providerName NOTIFY changed)
+    Q_PROPERTY(QString privacyNote READ privacyNote NOTIFY changed)
+    Q_PROPERTY(QVariantList cloudProviders READ cloudProviders NOTIFY changed)
+    Q_PROPERTY(QString cloudModel READ cloudModel WRITE setCloudModel NOTIFY changed)
     Q_PROPERTY(QString keyLocation READ keyLocation NOTIFY changed)
     Q_PROPERTY(bool keyFromEnvironment READ keyFromEnvironment NOTIFY changed)
     Q_PROPERTY(QString textModel READ textModel NOTIFY changed)
@@ -61,16 +65,22 @@ class AiServices : public QObject {
 
 public:
     // The key is read from `keys` before this returns, as commands need it.
-    AiServices(Ai::Provider *provider, KeyStore *keys, const QString &databaseConnection, QObject *parent = nullptr);
+    AiServices(Ai::Provider *provider, KeyStore *keys = nullptr, const QString &databaseConnection = {},
+               QObject *parent = nullptr);
     ~AiServices() override;
 
-    // The window's way: the key arrives from `keys` when they answer, which
+    // Registers an additional cloud provider ("openai", "anthropic", "openrouter", ...).
+    // Loads its persisted model override and any matching environment/keyring key.
+    void registerCloudProvider(const QString &id, Ai::Provider *provider);
+    Ai::Provider *cloudProviderById(const QString &id) const;
+
+    // The window's way: keys arrive from `keys` when they answer, which
     // a keyring starting up (or waiting to be unlocked) can take a while to.
     void lookUpKeyIn(KeyStore *keys);
 
     Ai::Provider *provider() const { return m_provider; }
-    Ai::TextModel *text() const { return m_provider->hasKey() ? m_provider->text() : nullptr; }
-    Ai::SpeechSynthesizer *speech() const { return m_provider->hasKey() ? m_provider->speech() : nullptr; }
+    Ai::TextModel *text() const { return (m_provider && m_provider->hasKey()) ? m_provider->text() : nullptr; }
+    Ai::SpeechSynthesizer *speech() const { return (m_provider && m_provider->hasKey()) ? m_provider->speech() : nullptr; }
 
     // Built-in voices (made on this computer) beside the cloud provider.
     void setLocalSpeech(Ai::Provider *local) { m_local = local; }
@@ -87,15 +97,19 @@ public:
         const Ai::SpeechSynthesizer *speaker = speechFor(voice);
         return speaker && speaker->canSpeak(voice);
     }
-    Ai::VoiceDesigner *voiceDesigner() const { return m_provider->hasKey() ? m_provider->voiceDesigner() : nullptr; }
+    Ai::VoiceDesigner *voiceDesigner() const {
+        return (m_provider && m_provider->hasKey()) ? m_provider->voiceDesigner() : nullptr;
+    }
     // Pictures: Gemini's (making them on a computer needs a large graphics
     // card, and nothing local is wired up for it).
-    Ai::ImageGenerator *images() const { return m_provider->hasKey() ? m_provider->images() : nullptr; }
+    Ai::ImageGenerator *images() const {
+        return (m_provider && m_provider->hasKey()) ? m_provider->images() : nullptr;
+    }
 
     // --- Routing: which model does a feature's text work --------------------
     // Features: "director", "casting", "define", "translate", "whoswho",
     // "cast" (quick, structured work, fine on small local models) and
-    // "explain", "recap", "ask" (careful work, Gemini's unless local).
+    // "explain", "recap", "ask" (careful work, cloud unless local).
     void setLocalModels(LocalModels *local);
     LocalModels *localModels() const { return m_localModels; }
     Ai::TextModel *textFor(const QString &feature) const;
@@ -141,16 +155,22 @@ public:
                               const QString &embeddingModel, const QString &speechModel = {});
     Q_INVOKABLE void forgetLocal();
 
-    bool hasKey() const { return m_provider->hasKey(); }
-    bool checking() const { return m_checking; }
-    bool connected() const { return m_connected; }
-    bool checkFailed() const { return m_checkFailed; }
-    QString status() const { return m_status; }
+    QString cloudProvider() const { return m_cloudProviderId; }
+    void setCloudProvider(const QString &id);
+    QVariantList cloudProviders() const;
+    QString cloudModel() const;
+    void setCloudModel(const QString &model);
+
+    bool hasKey() const { return m_provider && m_provider->hasKey(); }
+    bool checking() const;
+    bool connected() const;
+    bool checkFailed() const;
+    QString status() const;
     QString maskedKey() const;
-    QString providerName() const { return m_provider->name(); }
-    QString privacyNote() const { return m_provider->privacyNote(); }
+    QString providerName() const;
+    QString privacyNote() const { return m_provider ? m_provider->privacyNote() : QString(); }
     QString keyLocation() const;
-    bool keyFromEnvironment() const { return m_fromEnvironment; }
+    bool keyFromEnvironment() const;
     QString textModel() const;
     QString speechModel() const;
     bool canSpeak() const { return speech() != nullptr; }
@@ -163,10 +183,18 @@ public:
     QVariantList usageThisMonth() const;
     Q_INVOKABLE void resetUsageThisMonth();
 
-    // Checks a key with the provider, and keeps it in the keyring if it works.
+    // Checks a key with the active (or specified) provider, and keeps it in the keyring if it works.
     Q_INVOKABLE void setKey(const QString &key);
     Q_INVOKABLE void forgetKey();
+    Q_INVOKABLE void setKeyFor(const QString &providerId, const QString &key);
+    Q_INVOKABLE void forgetKeyFor(const QString &providerId);
+    Q_INVOKABLE QString maskedKeyFor(const QString &providerId) const;
     Q_INVOKABLE void check();
+
+    static QString envVarForProvider(const QString &providerId);
+    static QString consoleUrlForProvider(const QString &providerId);
+    static QString displayNameForProvider(const QString &providerId, const Ai::Provider *provider = nullptr);
+
     // A sentence for the reader about what went wrong.
     Q_INVOKABLE QString describe(int errorKind, const QString &detail = {}) const;
     QString describeFor(const Ai::Provider *provider, int errorKind, const QString &detail = {}) const;
@@ -187,7 +215,39 @@ signals:
     void localServersChanged();
 
 private:
-    Ai::Provider *m_provider;
+    struct CloudEntry {
+        QString id;
+        Ai::Provider *provider = nullptr;
+        // The key as the keyring has it, to go back to when a new one fails.
+        QString savedKey;
+        // The currently verified active key (kept in sync even when keyring storage fails).
+        QString activeKey;
+        bool fromEnvironment = false;
+        bool connected = false;
+        bool checking = false;
+        bool checkFailed = false;
+        // A key typed or forgotten here outranks a lookup still under way.
+        bool keyChangedHere = false;
+        bool lookupStarted = false;
+        int keyGeneration = 0;
+        QPointer<Ai::Reply> keyCheckReply;
+        QString status;
+        QString modelOverride;
+    };
+
+    CloudEntry *activeEntry();
+    const CloudEntry *activeEntry() const;
+    void applyModelOverride(const CloudEntry &entry);
+    void startKeyLookup(CloudEntry &entry);
+    bool localAllowedInStrictLocalMode() const;
+
+    Ai::Provider *m_provider = nullptr;
+    QString m_cloudProviderId;
+    QString m_savedCloudProvider;
+    bool m_explicitCloudProvider = false;
+    bool m_asyncKeyLookup = false;
+    QHash<QString, CloudEntry> m_cloudEntries;
+    QStringList m_cloudOrder;
     Ai::Provider *m_local = nullptr;
     LocalModels *m_localModels = nullptr;
     ServerFinder *m_finder = nullptr;
@@ -200,21 +260,8 @@ private:
     int m_localTestGen = 0;
     QPointer<Ai::Reply> m_localTestReply;
     QElapsedTimer m_localTestClock;
-    KeyStore *m_keys;
+    KeyStore *m_keys = nullptr;
     AiUsageLedger m_ledger;
-    bool m_checking = false;
-    bool m_connected = false;
-    bool m_checkFailed = false;
-    bool m_fromEnvironment = false;
-    // The key as the keyring has it, to go back to when a new one fails.
-    QString m_savedKey;
-    // The currently verified active key (kept in sync even when keyring storage fails).
-    QString m_activeKey;
-    // A key typed or forgotten here outranks a lookup still under way.
-    bool m_keyChangedHere = false;
-    int m_keyGeneration = 0;
-    QPointer<Ai::Reply> m_keyCheckReply;
-    QString m_status;
     double m_budget = 10;
     bool m_unlimitedBudget = false;
     double m_reservedUsd = 0.0;
@@ -227,5 +274,4 @@ private:
     QString m_preset;
     bool m_localAllowLan = false;
     QHash<QString, QString> m_overrides;
-    bool localAllowedInStrictLocalMode() const;
 };

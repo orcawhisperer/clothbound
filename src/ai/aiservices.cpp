@@ -1,7 +1,9 @@
 #include "ai/aiservices.h"
 
+#include "ai/anthropicprovider.h"
 #include "ai/keystore.h"
 #include "ai/localmodels.h"
+#include "ai/openaicompatprovider.h"
 
 #include <QFutureWatcher>
 #include <QJsonArray>
@@ -11,21 +13,94 @@
 #include <cmath>
 
 namespace {
+
 QSettings settings() {
     return QSettings(QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) + QStringLiteral("/settings.ini"),
                      QSettings::IniFormat);
 }
+
+QString defaultModelFor(Ai::Provider *provider) {
+    if (!provider)
+        return {};
+    if (auto *oa = qobject_cast<OpenAiCompatProvider *>(provider))
+        return oa->defaultTextModel();
+    if (auto *an = qobject_cast<AnthropicProvider *>(provider))
+        return an->defaultTextModel();
+    if (Ai::TextModel *tm = provider->text())
+        return tm->textModelName(false);
+    return {};
+}
+
+QString currentModelFor(Ai::Provider *provider) {
+    if (!provider)
+        return {};
+    if (Ai::TextModel *tm = provider->text())
+        return tm->textModelName(false);
+    return {};
+}
+
+QString maskKeyString(const QString &key) {
+    const QString trimmed = key.trimmed();
+    if (trimmed.isEmpty())
+        return {};
+    if (trimmed.size() < 12)
+        return QStringLiteral("••••••••");
+    return trimmed.left(4) + QStringLiteral("••••") + trimmed.right(4);
+}
+
+}  // namespace
+
+QString AiServices::envVarForProvider(const QString &providerId) {
+    const QString id = providerId.trimmed().toLower();
+    if (id == QLatin1String("gemini"))
+        return QStringLiteral("GEMINI_API_KEY");
+    if (id == QLatin1String("openai"))
+        return QStringLiteral("OPENAI_API_KEY");
+    if (id == QLatin1String("anthropic"))
+        return QStringLiteral("ANTHROPIC_API_KEY");
+    if (id == QLatin1String("openrouter"))
+        return QStringLiteral("OPENROUTER_API_KEY");
+    return {};
+}
+
+QString AiServices::consoleUrlForProvider(const QString &providerId) {
+    const QString id = providerId.trimmed().toLower();
+    if (id == QLatin1String("gemini"))
+        return QStringLiteral("https://aistudio.google.com/apikey");
+    if (id == QLatin1String("openai"))
+        return QStringLiteral("https://platform.openai.com/api-keys");
+    if (id == QLatin1String("anthropic"))
+        return QStringLiteral("https://console.anthropic.com/settings/keys");
+    if (id == QLatin1String("openrouter"))
+        return QStringLiteral("https://openrouter.ai/keys");
+    return {};
+}
+
+QString AiServices::displayNameForProvider(const QString &providerId, const Ai::Provider *provider) {
+    const QString id = providerId.trimmed().toLower();
+    if (id == QLatin1String("gemini"))
+        return QStringLiteral("Gemini");
+    if (id == QLatin1String("openai"))
+        return QStringLiteral("OpenAI");
+    if (id == QLatin1String("anthropic"))
+        return QStringLiteral("Anthropic");
+    if (id == QLatin1String("openrouter"))
+        return QStringLiteral("OpenRouter");
+    return provider ? provider->name() : providerId;
 }
 
 AiServices::AiServices(Ai::Provider *provider, KeyStore *keys, const QString &databaseConnection, QObject *parent)
     : QObject(parent), m_provider(provider), m_keys(keys), m_ledger(databaseConnection) {
-    m_ledger.migrate();
+    if (!databaseConnection.isEmpty())
+        m_ledger.migrate();
     QSettings s = settings();
     m_budget = qMax(0.0, s.value(QStringLiteral("ai/budget"), 10.0).toDouble());
     Q_ASSERT(m_budget >= 0.0 && std::isfinite(m_budget));
     m_unlimitedBudget = s.value(QStringLiteral("ai/unlimitedBudget"), false).toBool();
     m_preset = s.value(QStringLiteral("ai/preset")).toString();
     m_localAllowLan = s.value(QStringLiteral("local/allowLan"), false).toBool();
+    m_savedCloudProvider = s.value(QStringLiteral("ai/cloudProvider")).toString().trimmed().toLower();
+    m_explicitCloudProvider = !m_savedCloudProvider.isEmpty();
     s.beginGroup(QStringLiteral("ai/route"));
     for (const QString &feature : s.childKeys()) {
         const QString route = s.value(feature).toString();
@@ -33,29 +108,25 @@ AiServices::AiServices(Ai::Provider *provider, KeyStore *keys, const QString &da
             m_overrides.insert(feature, route);
     }
     s.endGroup();
-    // A key in the environment wins, so scripts and agents can bring their own.
-    const QByteArray environment = qgetenv("GEMINI_API_KEY");
-    if (provider->id() == QStringLiteral("gemini") && !environment.trimmed().isEmpty()) {
-        m_activeKey = QString::fromUtf8(environment).trimmed();
-        provider->setKey(m_activeKey);
-        m_fromEnvironment = true;
-    } else if (keys) {
-        m_savedKey = keys->load(provider->id()).trimmed();
-        m_activeKey = m_savedKey;
-        provider->setKey(m_savedKey);
+
+    if (provider) {
+        const QString primaryId = provider->id().trimmed().toLower();
+        m_cloudProviderId = primaryId;
+        registerCloudProvider(primaryId, provider);
     }
-    m_status = provider->hasKey() ? tr("Ready") : tr("No key yet");
 }
 
 AiServices::~AiServices() {
-    ++m_keyGeneration;
-    ++m_localTestGen;
-    if (m_keyCheckReply) {
-        m_keyCheckReply->disconnect(this);
-        m_keyCheckReply->abort();
-        m_keyCheckReply->deleteLater();
-        m_keyCheckReply.clear();
+    for (auto it = m_cloudEntries.begin(); it != m_cloudEntries.end(); ++it) {
+        ++it->keyGeneration;
+        if (it->keyCheckReply) {
+            it->keyCheckReply->disconnect(this);
+            it->keyCheckReply->abort();
+            it->keyCheckReply->deleteLater();
+            it->keyCheckReply.clear();
+        }
     }
+    ++m_localTestGen;
     if (m_localTestReply) {
         m_localTestReply->disconnect(this);
         m_localTestReply->abort();
@@ -66,49 +137,287 @@ AiServices::~AiServices() {
         m_finder->disconnect(this);
 }
 
+AiServices::CloudEntry *AiServices::activeEntry() {
+    auto it = m_cloudEntries.find(m_cloudProviderId);
+    return it != m_cloudEntries.end() ? &it.value() : nullptr;
+}
+
+const AiServices::CloudEntry *AiServices::activeEntry() const {
+    auto it = m_cloudEntries.constFind(m_cloudProviderId);
+    return it != m_cloudEntries.cend() ? &it.value() : nullptr;
+}
+
+void AiServices::applyModelOverride(const CloudEntry &entry) {
+    if (!entry.provider)
+        return;
+    if (auto *oa = qobject_cast<OpenAiCompatProvider *>(entry.provider))
+        oa->setTextModel(entry.modelOverride);
+    else if (auto *an = qobject_cast<AnthropicProvider *>(entry.provider))
+        an->setTextModel(entry.modelOverride);
+}
+
+void AiServices::registerCloudProvider(const QString &id, Ai::Provider *provider) {
+    Q_ASSERT(QThread::currentThread() == thread());
+    const QString normId = id.trimmed().toLower();
+    if (normId.isEmpty() || !provider)
+        return;
+    if (m_cloudEntries.contains(normId) && m_cloudEntries.value(normId).provider == provider)
+        return;
+
+    CloudEntry entry;
+    entry.id = normId;
+    entry.provider = provider;
+
+    QSettings s = settings();
+    QString savedModel = s.value(QStringLiteral("ai/cloudModel/") + normId).toString().trimmed();
+    savedModel.remove(QLatin1Char('\r'));
+    savedModel.remove(QLatin1Char('\n'));
+    entry.modelOverride = savedModel;
+    applyModelOverride(entry);
+
+    // A key in the environment wins for its provider, so scripts and coding
+    // agents can activate cleanly without editing files or clicking dialogs.
+    const QString envVar = envVarForProvider(normId);
+    const QByteArray envValue = envVar.isEmpty() ? QByteArray() : qgetenv(envVar.toLatin1().constData()).trimmed();
+    if (!envValue.isEmpty()) {
+        entry.activeKey = QString::fromUtf8(envValue).trimmed();
+        provider->setKey(entry.activeKey);
+        entry.fromEnvironment = true;
+    } else if (m_keys && !m_asyncKeyLookup) {
+        entry.savedKey = m_keys->load(normId).trimmed();
+        entry.activeKey = entry.savedKey;
+        provider->setKey(entry.savedKey);
+    }
+    entry.status = provider->hasKey() ? tr("Ready") : tr("No key yet");
+
+    if (!m_cloudOrder.contains(normId))
+        m_cloudOrder.append(normId);
+    m_cloudEntries.insert(normId, entry);
+
+    if (m_keys && m_asyncKeyLookup) {
+        auto it = m_cloudEntries.find(normId);
+        if (it != m_cloudEntries.end())
+            startKeyLookup(it.value());
+    }
+
+    bool switched = false;
+    if (!m_provider) {
+        m_provider = provider;
+        m_cloudProviderId = normId;
+        switched = true;
+    } else if (m_explicitCloudProvider && m_savedCloudProvider == normId && m_cloudProviderId != normId) {
+        // Restore the user's explicitly persisted cloud provider choice.
+        m_provider = provider;
+        m_cloudProviderId = normId;
+        switched = true;
+    } else if (!m_explicitCloudProvider && !m_provider->hasKey() && entry.fromEnvironment &&
+               m_cloudProviderId != normId) {
+        // Auto-surface a detected environment key when no saved provider is configured,
+        // without persisting over future explicit user choices.
+        m_provider = provider;
+        m_cloudProviderId = normId;
+        switched = true;
+    }
+
+    if (switched)
+        emit routingChanged();
+    emit changed();
+}
+
+Ai::Provider *AiServices::cloudProviderById(const QString &id) const {
+    const auto it = m_cloudEntries.constFind(id.trimmed().toLower());
+    return it != m_cloudEntries.cend() ? it->provider : nullptr;
+}
+
+void AiServices::startKeyLookup(CloudEntry &entry) {
+    if (!m_keys || !entry.provider || entry.fromEnvironment || entry.keyChangedHere || entry.lookupStarted)
+        return;
+    entry.lookupStarted = true;
+    if (!entry.provider->hasKey())
+        entry.status = tr("Looking in your keyring…");
+    const QString id = entry.id;
+    auto *watcher = new QFutureWatcher<QString>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, id] {
+        watcher->deleteLater();
+        auto it = m_cloudEntries.find(id);
+        if (it == m_cloudEntries.end())
+            return;
+        CloudEntry &target = it.value();
+        if (target.keyChangedHere || target.fromEnvironment || !target.provider)
+            return;
+        target.savedKey = watcher->result().trimmed();
+        target.activeKey = target.savedKey;
+        target.provider->setKey(target.savedKey);
+        target.status = target.provider->hasKey() ? tr("Ready") : tr("No key yet");
+        bool switched = false;
+        if (!m_explicitCloudProvider && (!m_provider || !m_provider->hasKey()) && target.provider->hasKey() &&
+            m_cloudProviderId != id) {
+            m_provider = target.provider;
+            m_cloudProviderId = id;
+            switched = true;
+        }
+        if (switched)
+            emit routingChanged();
+        emit changed();
+    });
+    watcher->setFuture(m_keys->loadLater(id));
+}
+
 void AiServices::lookUpKeyIn(KeyStore *keys) {
     Q_ASSERT(QThread::currentThread() == thread());
     m_keys = keys;
-    if (!keys || m_fromEnvironment)
+    m_asyncKeyLookup = (keys != nullptr);
+    if (!keys)
         return;
-    m_status = tr("Looking in your keyring…");
-    auto *watcher = new QFutureWatcher<QString>(this);
-    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher] {
-        watcher->deleteLater();
-        if (m_keyChangedHere)
-            return;
-        m_savedKey = watcher->result().trimmed();
-        m_activeKey = m_savedKey;
-        m_provider->setKey(m_savedKey);
-        m_status = m_provider->hasKey() ? tr("Ready") : tr("No key yet");
-        emit changed();
-    });
-    watcher->setFuture(keys->loadLater(m_provider->id()));
+    for (const QString &id : std::as_const(m_cloudOrder)) {
+        auto it = m_cloudEntries.find(id);
+        if (it != m_cloudEntries.end())
+            startKeyLookup(it.value());
+    }
+}
+
+void AiServices::setCloudProvider(const QString &id) {
+    Q_ASSERT(QThread::currentThread() == thread());
+    const QString target = id.trimmed().toLower();
+    auto it = m_cloudEntries.find(target);
+    if (it == m_cloudEntries.end() || !it->provider)
+        return;
+    if (target == m_cloudProviderId && m_explicitCloudProvider)
+        return;
+    m_cloudProviderId = target;
+    m_provider = it->provider;
+    m_savedCloudProvider = target;
+    m_explicitCloudProvider = true;
+    settings().setValue(QStringLiteral("ai/cloudProvider"), target);
+    emit routingChanged();
+    emit changed();
+}
+
+QVariantList AiServices::cloudProviders() const {
+    QVariantList list;
+    list.reserve(m_cloudOrder.size());
+    for (const QString &id : std::as_const(m_cloudOrder)) {
+        const auto it = m_cloudEntries.constFind(id);
+        if (it == m_cloudEntries.cend() || !it->provider)
+            continue;
+        const CloudEntry &entry = it.value();
+        const bool keyPresent = entry.provider->hasKey();
+        const bool isConnected = entry.connected || (keyPresent && !entry.checkFailed);
+        list.append(QVariantMap{
+            {QStringLiteral("id"), entry.id},
+            {QStringLiteral("name"), displayNameForProvider(entry.id, entry.provider)},
+            {QStringLiteral("connected"), isConnected},
+            {QStringLiteral("hasKey"), keyPresent},
+            {QStringLiteral("verified"), entry.connected},
+            {QStringLiteral("checking"), entry.checking},
+            {QStringLiteral("fromEnvironment"), entry.fromEnvironment},
+            {QStringLiteral("maskedKey"), maskedKeyFor(entry.id)},
+            {QStringLiteral("envVar"), envVarForProvider(entry.id)},
+            {QStringLiteral("consoleUrl"), consoleUrlForProvider(entry.id)},
+            {QStringLiteral("supportsSpeech"), entry.provider->speech() != nullptr},
+            {QStringLiteral("supportsEmbeddings"), entry.provider->embedder() != nullptr},
+            {QStringLiteral("supportsImages"), entry.provider->images() != nullptr},
+            {QStringLiteral("defaultModel"), defaultModelFor(entry.provider)},
+            {QStringLiteral("model"), currentModelFor(entry.provider)},
+        });
+    }
+    return list;
+}
+
+QString AiServices::cloudModel() const {
+    const CloudEntry *entry = activeEntry();
+    return entry ? entry->modelOverride : QString();
+}
+
+void AiServices::setCloudModel(const QString &model) {
+    Q_ASSERT(QThread::currentThread() == thread());
+    CloudEntry *entry = activeEntry();
+    if (!entry)
+        return;
+    QString clean = model.trimmed();
+    clean.remove(QLatin1Char('\r'));
+    clean.remove(QLatin1Char('\n'));
+    if (clean == entry->modelOverride)
+        return;
+    entry->modelOverride = clean;
+    applyModelOverride(*entry);
+    QSettings s = settings();
+    const QString key = QStringLiteral("ai/cloudModel/") + entry->id;
+    if (clean.isEmpty())
+        s.remove(key);
+    else
+        s.setValue(key, clean);
+    emit changed();
+}
+
+bool AiServices::checking() const {
+    const CloudEntry *entry = activeEntry();
+    return entry ? entry->checking : false;
+}
+
+bool AiServices::connected() const {
+    const CloudEntry *entry = activeEntry();
+    return entry ? entry->connected : false;
+}
+
+bool AiServices::checkFailed() const {
+    const CloudEntry *entry = activeEntry();
+    return entry ? entry->checkFailed : false;
+}
+
+QString AiServices::status() const {
+    const CloudEntry *entry = activeEntry();
+    return entry ? entry->status : QString();
+}
+
+bool AiServices::keyFromEnvironment() const {
+    const CloudEntry *entry = activeEntry();
+    return entry ? entry->fromEnvironment : false;
+}
+
+QString AiServices::providerName() const {
+    return displayNameForProvider(m_cloudProviderId, m_provider);
 }
 
 QString AiServices::keyLocation() const {
     if (!hasKey())
         return {};
-    return m_fromEnvironment ? tr("the GEMINI_API_KEY environment variable") : (m_keys ? m_keys->where() : QString());
+    const CloudEntry *entry = activeEntry();
+    if (entry && entry->fromEnvironment) {
+        const QString envVar = envVarForProvider(entry->id);
+        return tr("the %1 environment variable").arg(envVar.isEmpty() ? QStringLiteral("API") : envVar);
+    }
+    return m_keys ? m_keys->where() : QString();
 }
 
-QString AiServices::maskedKey() const {
-    if (!hasKey())
+QString AiServices::maskedKeyFor(const QString &providerId) const {
+    const QString id = providerId.trimmed().toLower();
+    const auto it = m_cloudEntries.constFind(id);
+    if (it == m_cloudEntries.cend() || !it->provider || !it->provider->hasKey())
         return {};
-    const QString key = m_fromEnvironment ? QString::fromUtf8(qgetenv("GEMINI_API_KEY")).trimmed()
-                                          : (!m_activeKey.isEmpty() ? m_activeKey.trimmed() : m_savedKey.trimmed());
-    if (key.size() < 12)
+    const CloudEntry &entry = it.value();
+    QString key;
+    if (entry.fromEnvironment) {
+        const QString envVar = envVarForProvider(id);
+        if (!envVar.isEmpty())
+            key = QString::fromUtf8(qgetenv(envVar.toLatin1().constData())).trimmed();
+    }
+    if (key.isEmpty())
+        key = !entry.activeKey.isEmpty() ? entry.activeKey.trimmed() : entry.savedKey.trimmed();
+    if (key.isEmpty())
         return QStringLiteral("••••••••");
-    return key.left(4) + QStringLiteral("••••") + key.right(4);
+    return maskKeyString(key);
 }
+
+QString AiServices::maskedKey() const { return maskedKeyFor(m_cloudProviderId); }
 
 QString AiServices::textModel() const {
-    auto *model = m_provider->text();
+    auto *model = m_provider ? m_provider->text() : nullptr;
     return model ? model->textModelName(false) : QString();
 }
 
 QString AiServices::speechModel() const {
-    auto *model = m_provider->speech();
+    auto *model = m_provider ? m_provider->speech() : nullptr;
     return model ? model->speechModelName(false) : QString();
 }
 
@@ -169,117 +478,159 @@ bool AiServices::fitsBudget(double cost) const {
 }
 
 double AiServices::listeningCost(double minutes, bool economy, bool flex) const {
-    auto *model = m_provider->speech();
+    auto *model = m_provider ? m_provider->speech() : nullptr;
     return model ? AiUsageLedger::listeningCost(model->speechModelName(economy), minutes, QDate::currentDate(), flex) : 0;
 }
 
-void AiServices::setKey(const QString &key) {
+void AiServices::setKey(const QString &key) { setKeyFor(m_cloudProviderId, key); }
+
+void AiServices::setKeyFor(const QString &providerId, const QString &key) {
     Q_ASSERT(QThread::currentThread() == thread());
+    const QString id = providerId.trimmed().toLower();
+    auto it = m_cloudEntries.find(id);
+    if (it == m_cloudEntries.end() || !it->provider)
+        return;
     const QString trimmed = key.trimmed();
     if (trimmed.isEmpty())
         return;
+    CloudEntry &entry = it.value();
     // Bump generation BEFORE aborting any previous check reply so synchronous
     // abort->finished callbacks see the stale generation and exit immediately.
-    const int generation = ++m_keyGeneration;
-    if (m_keyCheckReply) {
-        QPointer<Ai::Reply> oldReply = m_keyCheckReply;
-        m_keyCheckReply.clear();
+    const int generation = ++entry.keyGeneration;
+    if (entry.keyCheckReply) {
+        QPointer<Ai::Reply> oldReply = entry.keyCheckReply;
+        entry.keyCheckReply.clear();
         oldReply->abort();
     }
-    m_keyChangedHere = true;
-    m_checking = true;
-    m_checkFailed = false;
-    m_status = tr("Checking the key…");
+    entry.keyChangedHere = true;
+    entry.checking = true;
+    entry.checkFailed = false;
+    entry.status = tr("Checking the key…");
     emit changed();
-    // Stage the candidate key via checkKey() without mutating m_provider's active key
+    // Stage the candidate key via checkKey() without mutating the provider's active key
     // until validation succeeds, so concurrent requests keep using the verified key.
-    Ai::Reply *reply = m_provider->checkKey(trimmed);
-    m_keyCheckReply = reply;
-    connect(reply, &Ai::Reply::finished, this, [this, reply, trimmed, generation] {
+    Ai::Reply *reply = entry.provider->checkKey(trimmed);
+    entry.keyCheckReply = reply;
+    connect(reply, &Ai::Reply::finished, this, [this, reply, id, trimmed, generation] {
         reply->deleteLater();
-        if (generation != m_keyGeneration)
+        auto cur = m_cloudEntries.find(id);
+        if (cur == m_cloudEntries.end() || !cur->provider)
             return;
-        m_keyCheckReply.clear();
+        CloudEntry &target = cur.value();
+        if (generation != target.keyGeneration)
+            return;
+        target.keyCheckReply.clear();
         if (reply->error()) {
-            m_checking = false;
-            m_checkFailed = true;
-            if (!m_provider->hasKey())
-                m_connected = false;
-            m_status = describe(reply->error().kind, reply->error().message);
+            target.checking = false;
+            target.checkFailed = true;
+            if (!target.provider->hasKey())
+                target.connected = false;
+            target.status = describeFor(target.provider, reply->error().kind, reply->error().message);
             emit changed();
-            emit keyChecked(false, m_status);
+            emit keyChecked(false, target.status);
             return;
         }
-        auto finish = [this, trimmed](bool saved, const QString &problem) {
-            m_checking = false;
-            m_checkFailed = false;
-            m_activeKey = trimmed;
-            m_provider->setKey(trimmed);
+        auto finish = [this, id, trimmed](bool saved, const QString &problem) {
+            auto doneIt = m_cloudEntries.find(id);
+            if (doneIt == m_cloudEntries.end() || !doneIt->provider)
+                return;
+            CloudEntry &doneEntry = doneIt.value();
+            doneEntry.checking = false;
+            doneEntry.checkFailed = false;
+            doneEntry.activeKey = trimmed;
+            doneEntry.provider->setKey(trimmed);
             if (saved)
-                m_savedKey = trimmed;
-            m_fromEnvironment = false;
-            m_connected = true;
-            m_status = saved ? tr("Connected") : tr("Connected for now; the key couldn't be saved in your keyring (%1).").arg(problem);
+                doneEntry.savedKey = trimmed;
+            doneEntry.fromEnvironment = false;
+            doneEntry.connected = true;
+            doneEntry.status =
+                saved ? tr("Connected")
+                      : tr("Connected for now; the key couldn't be saved in your keyring (%1).").arg(problem);
+            if (id == m_cloudProviderId)
+                emit routingChanged();
             emit changed();
-            emit keyChecked(true, m_status);
+            emit keyChecked(true, doneEntry.status);
         };
         if (!m_keys) {
             finish(false, tr("no keyring"));
             return;
         }
         auto *watcher = new QFutureWatcher<QPair<bool, QString>>(this);
-        connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation, finish] {
+        connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, id, generation, finish] {
             watcher->deleteLater();
-            if (generation != m_keyGeneration)
+            auto saveIt = m_cloudEntries.find(id);
+            if (saveIt == m_cloudEntries.end() || generation != saveIt->keyGeneration)
                 return;
             const auto [saved, problem] = watcher->result();
             finish(saved, problem);
         });
-        watcher->setFuture(m_keys->saveLater(m_provider->id(), trimmed));
+        watcher->setFuture(m_keys->saveLater(id, trimmed));
     });
 }
 
-void AiServices::forgetKey() {
+void AiServices::forgetKey() { forgetKeyFor(m_cloudProviderId); }
+
+void AiServices::forgetKeyFor(const QString &providerId) {
     Q_ASSERT(QThread::currentThread() == thread());
-    ++m_keyGeneration;
-    if (m_keyCheckReply) {
-        QPointer<Ai::Reply> oldReply = m_keyCheckReply;
-        m_keyCheckReply.clear();
+    const QString id = providerId.trimmed().toLower();
+    auto it = m_cloudEntries.find(id);
+    if (it == m_cloudEntries.end() || !it->provider)
+        return;
+    CloudEntry &entry = it.value();
+    ++entry.keyGeneration;
+    if (entry.keyCheckReply) {
+        QPointer<Ai::Reply> oldReply = entry.keyCheckReply;
+        entry.keyCheckReply.clear();
         oldReply->abort();
     }
-    m_checking = false;
-    m_checkFailed = false;
+    entry.checking = false;
+    entry.checkFailed = false;
     if (m_keys)
-        (void)m_keys->removeLater(m_provider->id());
-    m_savedKey.clear();
-    m_activeKey.clear();
-    m_keyChangedHere = true;
-    m_provider->setKey({});
-    m_fromEnvironment = false;
-    m_connected = false;
-    m_status = tr("No key yet");
+        (void)m_keys->removeLater(id);
+    entry.savedKey.clear();
+    entry.activeKey.clear();
+    entry.keyChangedHere = true;
+    entry.provider->setKey({});
+    entry.fromEnvironment = false;
+    entry.connected = false;
+    entry.status = tr("No key yet");
+    if (id == m_cloudProviderId)
+        emit routingChanged();
     emit changed();
 }
 
 void AiServices::check() {
     Q_ASSERT(QThread::currentThread() == thread());
-    if (!hasKey() || m_checking)
+    CloudEntry *entry = activeEntry();
+    if (!entry || !entry->provider || !entry->provider->hasKey() || entry->checking)
         return;
-    const int generation = ++m_keyGeneration;
-    m_checking = true;
-    m_checkFailed = false;
-    m_status = tr("Checking the key…");
+    const QString id = entry->id;
+    const int generation = ++entry->keyGeneration;
+    if (entry->keyCheckReply) {
+        QPointer<Ai::Reply> oldReply = entry->keyCheckReply;
+        entry->keyCheckReply.clear();
+        oldReply->abort();
+    }
+    entry->checking = true;
+    entry->checkFailed = false;
+    entry->status = tr("Checking the key…");
     emit changed();
-    Ai::Reply *reply = m_provider->check();
-    m_keyCheckReply = reply;
-    connect(reply, &Ai::Reply::finished, this, [this, reply, generation] {
+    Ai::Reply *reply = entry->provider->check();
+    entry->keyCheckReply = reply;
+    connect(reply, &Ai::Reply::finished, this, [this, reply, id, generation] {
         reply->deleteLater();
-        if (generation != m_keyGeneration)
+        auto it = m_cloudEntries.find(id);
+        if (it == m_cloudEntries.end() || !it->provider)
             return;
-        m_checking = false;
-        m_connected = !reply->error();
-        m_checkFailed = bool(reply->error());
-        m_status = reply->error() ? describe(reply->error().kind, reply->error().message) : tr("Connected");
+        CloudEntry &target = it.value();
+        if (generation != target.keyGeneration)
+            return;
+        target.keyCheckReply.clear();
+        target.checking = false;
+        target.connected = !reply->error();
+        target.checkFailed = bool(reply->error());
+        target.status = reply->error() ? describeFor(target.provider, reply->error().kind, reply->error().message)
+                                       : tr("Connected");
         emit changed();
     });
 }
@@ -290,7 +641,7 @@ void AiServices::track(Ai::Reply *reply, bool flex, double estimatedCost) {
         return;
     // A reply belongs to the provider that made it (a local one costs nothing).
     const auto *maker = qobject_cast<Ai::Provider *>(reply->parent());
-    const QString providerId = maker ? maker->id() : m_provider->id();
+    const QString providerId = maker ? maker->id() : (m_provider ? m_provider->id() : QString());
     const bool isCloud = (providerId != QLatin1String("local") && providerId != QLatin1String("builtin"));
 
     quint64 reservationId = 0;
@@ -341,11 +692,14 @@ void AiServices::track(Ai::Reply *reply, bool flex, double estimatedCost) {
             m_spentCache = -1;
             emit usageChanged();
         }
-        if (reply->error().kind == Ai::Error::BadKey && providerId == m_provider->id() && m_connected) {
-            m_connected = false;
-            m_checkFailed = true;
-            m_status = describe(Ai::Error::BadKey);
-            emit changed();
+        if (reply->error().kind == Ai::Error::BadKey) {
+            auto it = m_cloudEntries.find(providerId.trimmed().toLower());
+            if (it != m_cloudEntries.end() && it->connected) {
+                it->connected = false;
+                it->checkFailed = true;
+                it->status = describeFor(it->provider, Ai::Error::BadKey);
+                emit changed();
+            }
         }
     });
 }
@@ -382,32 +736,54 @@ QString AiServices::describeFor(const Ai::Provider *provider, int errorKind, con
             return detail.isEmpty() ? tr("%1 couldn't finish this request.").arg(who) : detail;
         }
     }
+    const QString id = provider ? provider->id().trimmed().toLower() : m_cloudProviderId;
+    const QString who = displayNameForProvider(id, provider);
+    const bool isGemini = (id == QLatin1String("gemini"));
     switch (Ai::Error::Kind(errorKind)) {
     case Ai::Error::None:
         return {};
     case Ai::Error::NoKey:
-        return tr("Add your Gemini key to use this.");
-    case Ai::Error::BadKey:
-        return tr("Gemini didn't accept the key. You can check it at aistudio.google.com/apikey.");
+        return isGemini ? tr("Add your Gemini key to use this.") : tr("Add your %1 key to use this.").arg(who);
+    case Ai::Error::BadKey: {
+        if (isGemini)
+            return tr("Gemini didn't accept the key. You can check it at aistudio.google.com/apikey.");
+        const QString url = consoleUrlForProvider(id);
+        if (!url.isEmpty()) {
+            const QString hostPath = url.startsWith(QLatin1String("https://")) ? url.mid(8) : url;
+            return tr("%1 didn't accept the key. You can check it at %2.").arg(who, hostPath);
+        }
+        return tr("%1 didn't accept the key.").arg(who);
+    }
     case Ai::Error::Limited:
-        return tr("Your key has reached Gemini's limit for now. It resets later; a key with billing has higher limits.");
+        return isGemini
+                   ? tr("Your key has reached Gemini's limit for now. It resets later; a key with billing has higher limits.")
+                   : tr("Your key has reached %1's limit for now. Try again in a moment.").arg(who);
     case Ai::Error::Budget:
         return tr("This would go past your monthly budget. You can raise it in Intelligence settings.");
     case Ai::Error::Offline:
-        return tr("Can't reach Gemini. Check your connection.");
+        return isGemini ? tr("Can't reach Gemini. Check your connection.")
+                        : tr("Can't reach %1. Check your connection.").arg(who);
     case Ai::Error::Refused:
-        return tr("Gemini refused this request with your key.");
+        return isGemini ? tr("Gemini refused this request with your key.")
+                        : tr("%1 refused this request with your key.").arg(who);
     case Ai::Error::Server:
-        return tr("Gemini had a problem. Try again in a moment.");
+        return isGemini ? tr("Gemini had a problem. Try again in a moment.")
+                        : tr("%1 had a problem. Try again in a moment.").arg(who);
     case Ai::Error::Unsupported:
         return tr("%1 can't do this.").arg(provider ? provider->name() : providerName());
     case Ai::Error::Cancelled:
         return tr("Cancelled.");
     case Ai::Error::NotFound:
-        return tr("Gemini no longer has this. A voice that isn't used for a year is let go.");
+        if (isGemini)
+            return tr("Gemini no longer has this. A voice that isn't used for a year is let go.");
+        return detail.isEmpty() ? tr("%1 doesn't have that model.").arg(who)
+                                : tr("%1 doesn't have that model: %2").arg(who, detail);
     case Ai::Error::Invalid:
-        return detail.isEmpty() ? tr("Gemini couldn't handle this request.")
-                                : tr("Gemini couldn't handle this request: %1").arg(detail);
+        if (isGemini)
+            return detail.isEmpty() ? tr("Gemini couldn't handle this request.")
+                                    : tr("Gemini couldn't handle this request: %1").arg(detail);
+        return detail.isEmpty() ? tr("%1 couldn't handle this request.").arg(who)
+                                : tr("%1 couldn't handle this request: %2").arg(who, detail);
     }
     return detail;
 }
@@ -556,10 +932,10 @@ QString AiServices::routeFor(const QString &feature) const {
     const QString overrideRoute = overrideFor(feature);
     const QString mode = preset();
     if (feature == QLatin1String("illustrate")) {
-        // Pictures are Gemini-only: never route to cloud in strict local mode or local override.
+        // Pictures require a provider with image generation (Gemini): never route to cloud in strict local mode.
         if (overrideRoute == QLatin1String("local") || (mode == QLatin1String("local") && overrideRoute.isEmpty()))
             return {};
-        return (m_provider->hasKey() && m_provider->images()) ? QStringLiteral("cloud") : QString();
+        return (m_provider && m_provider->hasKey() && m_provider->images()) ? QStringLiteral("cloud") : QString();
     }
     if (feature == QLatin1String("search")) {
         Ai::Provider *provider = embedderProvider();
@@ -567,7 +943,7 @@ QString AiServices::routeFor(const QString &feature) const {
             return {};
         return provider == m_localModels ? QStringLiteral("local") : QStringLiteral("cloud");
     }
-    const bool cloud = m_provider->hasKey() && m_provider->text();
+    const bool cloud = m_provider && m_provider->hasKey() && m_provider->text();
     const bool local = hasLocal();
     const bool strictLocalPreset = (mode == QLatin1String("local"));
     QString wanted = overrideRoute;
@@ -607,7 +983,7 @@ Ai::TextModel *AiServices::textFor(const QString &feature) const {
 
 Ai::Provider *AiServices::embedderProvider() const {
     const bool local = m_localModels && m_localModels->embedder();
-    const bool cloud = m_provider->hasKey() && m_provider->embedder();
+    const bool cloud = m_provider && m_provider->hasKey() && m_provider->embedder();
     const QString overrideRoute = overrideFor(QStringLiteral("search"));
     const QString mode = preset();
     const bool strictLocalPreset = (mode == QLatin1String("local"));
@@ -634,9 +1010,13 @@ Ai::Embedder *AiServices::embedder() const {
 
 QString AiServices::whereFor(const QString &feature) const {
     if (feature == QLatin1String("illustrate")) {
-        if (routeFor(feature).isEmpty())
-            return m_provider->hasKey() ? tr("Unavailable in This computer mode (pictures need Gemini).")
-                                        : tr("Not available: add a Gemini key.");
+        if (routeFor(feature).isEmpty()) {
+            if (m_provider && !m_provider->images())
+                return tr("Unavailable with %1 (pictures need Gemini).").arg(providerName());
+            return (m_provider && m_provider->hasKey())
+                       ? tr("Unavailable in This computer mode (pictures need Gemini).")
+                       : tr("Not available: add a Gemini key.");
+        }
         return tr("Sent to %1").arg(m_provider->name());
     }
     Ai::Provider *provider = feature == QLatin1String("search") ? embedderProvider() : textProviderFor(feature);
@@ -645,7 +1025,11 @@ QString AiServices::whereFor(const QString &feature) const {
             !localAllowedInStrictLocalMode()) {
             return tr("Blocked in This computer mode (%1 is not on this computer).").arg(m_localModels->server().url.host());
         }
-        return tr("Not available: add a Gemini key or a local model.");
+        if (feature == QLatin1String("search") && m_provider && m_provider->hasKey() && !m_provider->embedder())
+            return tr("Not available: %1 doesn't provide embeddings (add a local embedding model).").arg(providerName());
+        return m_cloudProviderId == QLatin1String("gemini")
+                   ? tr("Not available: add a Gemini key or a local model.")
+                   : tr("Not available: add a %1 key or a local model.").arg(providerName());
     }
     if (provider->isLocal())
         return tr("On this computer, with %1").arg(provider->name());

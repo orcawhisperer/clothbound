@@ -2,6 +2,7 @@
 
 #include "library/library.h"
 #include "library/librarymodel.h"
+#include "library/libraryreadstore.h"
 #include "library/libraryschema.h"
 
 #include <QDir>
@@ -17,6 +18,7 @@
 #include <QUndoCommand>
 #include <QUndoStack>
 #include <QUrl>
+#include <QUuid>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -28,46 +30,6 @@ QVariant text(const QString &value) { return value.isNull() ? QStringLiteral("")
 
 bool before(const Mark &a, const Mark &b) {
     return a.chapter != b.chapter ? a.chapter < b.chapter : a.start != b.start ? a.start < b.start : a.id < b.id;
-}
-
-QString colorTitle(const QString &color) {
-    if (color.isEmpty())
-        return {};
-    return color.left(1).toUpper() + color.mid(1).toLower();
-}
-
-QString formatBlockquote(const QString &raw) {
-    QString quote = raw;
-    quote.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
-    quote.replace(QLatin1Char('\r'), QLatin1Char('\n'));
-    const QStringList lines = quote.split(QLatin1Char('\n'));
-    QStringList out;
-    out.reserve(lines.size());
-    for (const QString &line : lines)
-        out.append(line.isEmpty() ? QStringLiteral(">") : QStringLiteral("> ") + line);
-    return out.join(QLatin1Char('\n'));
-}
-
-QString yamlEscape(QString value) {
-    value.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
-    value.replace(QLatin1Char('"'), QStringLiteral("\\\""));
-    value.replace(QStringLiteral("\r\n"), QStringLiteral(" "));
-    value.replace(QLatin1Char('\r'), QLatin1Char(' '));
-    value.replace(QLatin1Char('\n'), QLatin1Char(' '));
-    return QLatin1Char('"') + value + QLatin1Char('"');
-}
-
-QString sanitizeInline(QString value) {
-    value.replace(QStringLiteral("\r\n"), QStringLiteral(" "));
-    value.replace(QLatin1Char('\r'), QLatin1Char(' '));
-    value.replace(QLatin1Char('\n'), QLatin1Char(' '));
-    return value;
-}
-
-QString normalizeLf(QString value) {
-    value.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
-    value.replace(QLatin1Char('\r'), QLatin1Char('\n'));
-    return value;
 }
 
 QString csvEscape(QString value) {
@@ -472,9 +434,12 @@ void Marks::load() {
             if (maxQ.exec(QStringLiteral("SELECT COALESCE(MAX(id), 0) + 1 FROM annotations")) && maxQ.next())
                 m_minNextId = qMax(m_minNextId, maxQ.value(0).toInt());
         }
+        bool hasUuid = false;
+        LibrarySchema::hasColumn(db, QStringLiteral("annotations"), QStringLiteral("uuid"), &hasUuid);
         QSqlQuery query(db);
         query.prepare(QStringLiteral("SELECT id, kind, chapter, start, finish, text, note, color, label, created_at,"
-                                     " updated_at, prefix, suffix FROM annotations WHERE book_id = ?"));
+                                     " updated_at, prefix, suffix, %1 FROM annotations WHERE book_id = ?")
+                          .arg(hasUuid ? QStringLiteral("uuid") : QStringLiteral("''")));
         query.addBindValue(m_bookId);
         if (query.exec())
             while (query.next()) {
@@ -492,6 +457,7 @@ void Marks::load() {
                 mark.updated = QDateTime::fromSecsSinceEpoch(query.value(10).toLongLong());
                 mark.prefix = query.value(11).toString();
                 mark.suffix = query.value(12).toString();
+                mark.uuid = query.value(13).toString();
                 m_marks.append(mark);
             }
         std::sort(m_marks.begin(), m_marks.end(), before);
@@ -546,6 +512,8 @@ int Marks::insert(Mark mark) {
     if (!mark.created.isValid())
         mark.created = QDateTime::currentDateTime();
     mark.updated = QDateTime::currentDateTime();
+    if (mark.uuid.isEmpty())
+        mark.uuid = QUuid::createUuid().toString(QUuid::WithoutBraces);
 
     LibrarySavepoint sp(db, "marks_insert");
     if (!sp.isActive())
@@ -579,14 +547,27 @@ int Marks::insert(Mark mark) {
         useExplicitId = true;
     }
 
+    bool hasUuid = false;
+    LibrarySchema::hasColumn(db, QStringLiteral("annotations"), QStringLiteral("uuid"), &hasUuid);
+
     QSqlQuery query(db);
-    query.prepare(useExplicitId
-                      ? QStringLiteral("INSERT INTO annotations (id, book_id, kind, chapter, start, finish, text, note, color,"
-                                       " label, prefix, suffix, created_at, updated_at)"
-                                       " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-                      : QStringLiteral("INSERT INTO annotations (book_id, kind, chapter, start, finish, text, note, color,"
-                                       " label, prefix, suffix, created_at, updated_at)"
-                                       " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"));
+    if (hasUuid) {
+        query.prepare(useExplicitId
+                          ? QStringLiteral("INSERT INTO annotations (id, book_id, kind, chapter, start, finish, text, note, color,"
+                                           " label, prefix, suffix, created_at, updated_at, uuid)"
+                                           " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+                          : QStringLiteral("INSERT INTO annotations (book_id, kind, chapter, start, finish, text, note, color,"
+                                           " label, prefix, suffix, created_at, updated_at, uuid)"
+                                           " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"));
+    } else {
+        query.prepare(useExplicitId
+                          ? QStringLiteral("INSERT INTO annotations (id, book_id, kind, chapter, start, finish, text, note, color,"
+                                           " label, prefix, suffix, created_at, updated_at)"
+                                           " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+                          : QStringLiteral("INSERT INTO annotations (book_id, kind, chapter, start, finish, text, note, color,"
+                                           " label, prefix, suffix, created_at, updated_at)"
+                                           " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"));
+    }
     if (useExplicitId)
         query.addBindValue(mark.id);
     for (const QVariant &value : {QVariant(m_bookId), text(mark.kind), QVariant(mark.chapter), QVariant(mark.start),
@@ -594,12 +575,19 @@ int Marks::insert(Mark mark) {
                                   text(mark.label), text(mark.prefix), text(mark.suffix),
                                   QVariant(mark.created.toSecsSinceEpoch()), QVariant(mark.updated.toSecsSinceEpoch())})
         query.addBindValue(value);
+    if (hasUuid)
+        query.addBindValue(text(mark.uuid));
     if (!query.exec()) {
         qWarning("marks: %s", qPrintable(query.lastError().text()));
         return 0;
     }
     const int insertedId = query.lastInsertId().toInt();
-    if (insertedId <= 0 || !sp.commit())
+    if (insertedId <= 0)
+        return 0;
+    const QString fp = m_library->fingerprintFor(m_bookId);
+    if (!fp.isEmpty() && !mark.uuid.isEmpty())
+        LibrarySchema::removeAnnotationTombstone(db, fp, mark.uuid);
+    if (!sp.commit())
         return 0;
     mark.id = insertedId;
     m_minNextId = qMax(minCandidate, mark.id + 1);
@@ -612,6 +600,7 @@ int Marks::insert(Mark mark) {
     Q_ASSERT(m_marks[row].id == mark.id);
     if (mark.kind == QLatin1String("highlight"))
         m_library->adjustHighlightCount(m_bookId, 1);
+    m_library->invalidatePaletteMarks();
     emit changed();
     return mark.id;
 }
@@ -625,7 +614,12 @@ bool Marks::erase(int id) {
         return false;
     Q_ASSERT(row >= 0 && row < m_marks.size());
     const bool wasHighlight = (m_marks[row].kind == QLatin1String("highlight"));
-    QSqlQuery query(m_library->database());
+    const QString deletedUuid = m_marks[row].uuid;
+    QSqlDatabase db = m_library->database();
+    LibrarySavepoint sp(db, "marks_erase");
+    if (!sp.isActive())
+        return false;
+    QSqlQuery query(db);
     query.prepare(QStringLiteral("DELETE FROM annotations WHERE id = ? AND book_id = ?"));
     query.addBindValue(id);
     query.addBindValue(m_bookId);
@@ -633,6 +627,13 @@ bool Marks::erase(int id) {
         qWarning("marks: %s", qPrintable(query.lastError().text()));
         return false;
     }
+    const QString fp = m_library->fingerprintFor(m_bookId);
+    if (!fp.isEmpty() && !deletedUuid.isEmpty()) {
+        if (!LibrarySchema::recordAnnotationTombstone(db, fp, deletedUuid, QDateTime::currentSecsSinceEpoch()))
+            return false;
+    }
+    if (!sp.commit())
+        return false;
     m_minNextId = qMax(m_minNextId, id + 1);
     m_searchCache.remove(id);
     beginRemoveRows({}, row, row);
@@ -640,6 +641,7 @@ bool Marks::erase(int id) {
     endRemoveRows();
     if (wasHighlight)
         m_library->adjustHighlightCount(m_bookId, -1);
+    m_library->invalidatePaletteMarks();
     emit changed();
     return true;
 }
@@ -679,6 +681,7 @@ bool Marks::update(const Mark &mark) {
     } else {
         emit dataChanged(index(row), index(row));
     }
+    m_library->invalidatePaletteMarks();
     emit this->changed();
     return true;
 }
@@ -699,10 +702,11 @@ int Marks::addBookmark(int chapter, qint64 offset, const QString &text, const QS
     const int inserted = insert(mark);
     if (inserted <= 0)
         return 0;
+    const Mark stored = find(inserted);
     mark.id = inserted;
     auto token = std::make_shared<int>(inserted);
     registerIdToken(inserted, token);
-    m_undo->push(new Place(this, mark, token, true, tr("Add the bookmark"), true));
+    m_undo->push(new Place(this, stored.id != 0 ? stored : mark, token, true, tr("Add the bookmark"), true));
     return inserted;
 }
 
@@ -724,10 +728,11 @@ int Marks::addHighlight(int chapter, qint64 start, qint64 end, const QString &te
     const int inserted = insert(mark);
     if (inserted <= 0)
         return 0;
+    const Mark stored = find(inserted);
     mark.id = inserted;
     auto token = std::make_shared<int>(inserted);
     registerIdToken(inserted, token);
-    m_undo->push(new Place(this, mark, token, true, tr("Highlight"), true));
+    m_undo->push(new Place(this, stored.id != 0 ? stored : mark, token, true, tr("Highlight"), true));
     return inserted;
 }
 
@@ -791,9 +796,10 @@ QVariantMap Marks::mark(int id) const {
     const Mark mark = find(id);
     if (mark.id == 0)
         return {};
-    return {{"id", mark.id},         {"kind", mark.kind},   {"chapter", mark.chapter}, {"start", mark.start},
-            {"end", mark.end},       {"text", mark.text},   {"note", mark.note},       {"color", mark.color},
-            {"label", mark.label},   {"prefix", mark.prefix}, {"suffix", mark.suffix}, {"created", mark.created}};
+    return {{"id", mark.id},         {"uuid", mark.uuid},   {"kind", mark.kind},   {"chapter", mark.chapter},
+            {"start", mark.start},   {"end", mark.end},     {"text", mark.text},   {"note", mark.note},
+            {"color", mark.color},   {"label", mark.label}, {"prefix", mark.prefix}, {"suffix", mark.suffix},
+            {"created", mark.created}};
 }
 
 int Marks::bookmarkBetween(int chapter, qint64 from, qint64 to) const {
@@ -864,184 +870,53 @@ QVariantList Marks::searchAll(const QString &query, int limit) const {
     QVariantList out;
     if (!m_library || !m_library->database().isOpen() || limit <= 0)
         return out;
-    const QStringList tokens = WorksModel::searchable(query).split(QLatin1Char(' '), Qt::SkipEmptyParts);
-
-    QSqlQuery sql(m_library->database());
-    sql.prepare(QStringLiteral(
-        "SELECT a.id, a.book_id, a.kind, a.chapter, a.start, a.finish, a.text, a.note, a.color, a.label, "
-        "a.created_at, a.updated_at, b.title, b.author "
-        "FROM annotations a "
-        "JOIN books b ON b.id = a.book_id "
-        "WHERE b.hidden = 0 AND b.missing = 0 "
-        "ORDER BY a.updated_at DESC, a.id DESC"));
-    if (!sql.exec())
-        return out;
-
-    struct ScoredHit {
-        int score = 0;
-        qint64 updatedAt = 0;
-        QVariantMap map;
-    };
-    QList<ScoredHit> hits;
-    QSet<int> seenIds;
-    const QString trimmed = query.trimmed();
-    while (sql.next()) {
-        const int id = sql.value(0).toInt();
-        const int bookId = sql.value(1).toInt();
-        const QString kind = sql.value(2).toString();
-        const int chapter = sql.value(3).toInt();
-        const qint64 start = sql.value(4).toLongLong();
-        const qint64 end = sql.value(5).toLongLong();
-        const QString quote = sql.value(6).toString();
-        const QString note = sql.value(7).toString();
-        const QString color = sql.value(8).toString();
-        const QString label = sql.value(9).toString();
-        const qint64 createdAt = sql.value(10).toLongLong();
-        const qint64 updatedAt = sql.value(11).toLongLong();
-        const QString bookTitle = sql.value(12).toString();
-        const QString bookAuthor = sql.value(13).toString();
-
-        int score = (bookId == m_bookId && m_bookId > 0) ? 20 : 0;
-        if (!tokens.isEmpty()) {
-            seenIds.insert(id);
-            auto it = m_searchCache.find(id);
-            if (it == m_searchCache.end() || it->updatedAt != updatedAt || it->rawNote != note ||
-                it->rawQuote != quote || it->rawLabel != label || it->rawBookTitle != bookTitle ||
-                it->rawBookAuthor != bookAuthor) {
-                SearchCacheEntry entry;
-                entry.updatedAt = updatedAt;
-                entry.rawNote = note;
-                entry.rawQuote = quote;
-                entry.rawLabel = label;
-                entry.rawBookTitle = bookTitle;
-                entry.rawBookAuthor = bookAuthor;
-                entry.hayNote = note.isEmpty() ? QString() : WorksModel::searchable(note);
-                entry.hayText = quote.isEmpty() ? QString() : WorksModel::searchable(quote);
-                entry.hayMeta = WorksModel::searchable(label + QLatin1Char(' ') + bookTitle + QLatin1Char(' ') + bookAuthor);
-                it = m_searchCache.insert(id, std::move(entry));
-            }
-            const QString &hayNote = it->hayNote;
-            const QString &hayText = it->hayText;
-            const QString &hayMeta = it->hayMeta;
-            bool ok = true;
-            for (const QString &tok : tokens) {
-                const bool inNote = !hayNote.isEmpty() && hayNote.contains(tok);
-                const bool inText = !hayText.isEmpty() && hayText.contains(tok);
-                const bool inMeta = !hayMeta.isEmpty() && hayMeta.contains(tok);
-                if (!inNote && !inText && !inMeta) {
-                    ok = false;
-                    break;
-                }
-                if (inNote)
-                    score += 30;
-                if (inText)
-                    score += 20;
-                if (inMeta)
-                    score += 10;
-            }
-            if (!ok)
-                continue;
-            if (!trimmed.isEmpty()) {
-                if (note.contains(trimmed, Qt::CaseInsensitive))
-                    score += 40;
-                if (quote.contains(trimmed, Qt::CaseInsensitive))
-                    score += 30;
-            }
-        }
-        hits.append({score, updatedAt,
-                     QVariantMap{{"id", id},
-                                 {"bookId", bookId},
-                                 {"bookTitle", bookTitle},
-                                 {"bookAuthor", bookAuthor},
-                                 {"kind", kind},
-                                 {"chapter", chapter},
-                                 {"start", start},
-                                 {"end", end},
-                                 {"text", quote},
-                                 {"note", note},
-                                 {"color", color},
-                                 {"label", label},
-                                 {"created", QDateTime::fromSecsSinceEpoch(createdAt)},
-                                 {"updated", QDateTime::fromSecsSinceEpoch(updatedAt)}}});
-        if (tokens.isEmpty() && hits.size() >= limit)
-            break;
+    const QList<LibraryReadStore::AnnotationRow> hits =
+        LibraryReadStore::searchAnnotations(m_library->database(), query, limit, 0, m_bookId, &m_searchCache);
+    out.reserve(hits.size());
+    for (const LibraryReadStore::AnnotationRow &h : hits) {
+        out.append(QVariantMap{{"id", h.id},
+                               {"bookId", h.bookId},
+                               {"bookTitle", h.bookTitle},
+                               {"bookAuthor", h.bookAuthor},
+                               {"kind", h.kind},
+                               {"chapter", h.chapter},
+                               {"start", h.start},
+                               {"end", h.end},
+                               {"text", h.quote},
+                               {"note", h.note},
+                               {"color", h.color},
+                               {"label", h.label},
+                               {"created", QDateTime::fromSecsSinceEpoch(h.createdAt)},
+                               {"updated", QDateTime::fromSecsSinceEpoch(h.updatedAt)}});
     }
-
-    if (!tokens.isEmpty() && m_searchCache.size() > seenIds.size()) {
-        for (auto it = m_searchCache.begin(); it != m_searchCache.end();)
-            it = seenIds.contains(it.key()) ? std::next(it) : m_searchCache.erase(it);
-    }
-
-    if (!tokens.isEmpty()) {
-        std::sort(hits.begin(), hits.end(), [](const ScoredHit &a, const ScoredHit &b) {
-            return a.score != b.score ? a.score > b.score : a.updatedAt > b.updatedAt;
-        });
-    }
-    const int n = qMin(limit, int(hits.size()));
-    out.reserve(n);
-    for (int i = 0; i < n; ++i)
-        out.append(hits[i].map);
     return out;
 }
 
 QString Marks::markdown(const QString &title, const QString &author, const QString &format) const {
     const bool obsidian = format.compare(QStringLiteral("obsidian"), Qt::CaseInsensitive) == 0 ||
                           format.compare(QStringLiteral("readwise"), Qt::CaseInsensitive) == 0;
-    QString out;
-    if (obsidian) {
-        int highlightCount = 0;
-        int bookmarkCount = 0;
-        for (const Mark &mark : m_marks) {
-            if (mark.kind == QLatin1String("bookmark"))
-                ++bookmarkCount;
-            else
-                ++highlightCount;
-        }
-        out += QStringLiteral("---\n");
-        out += QStringLiteral("title: %1\n").arg(yamlEscape(title));
-        if (!author.isEmpty())
-            out += QStringLiteral("author: %1\n").arg(yamlEscape(author));
-        out += QStringLiteral("exported: %1\n").arg(QDate::currentDate().toString(Qt::ISODate));
-        out += QStringLiteral("highlights: %1\n").arg(highlightCount);
-        if (bookmarkCount > 0)
-            out += QStringLiteral("bookmarks: %1\n").arg(bookmarkCount);
-        out += QStringLiteral("tags:\n  - clothbound\n  - reading-notes\n");
-        out += QStringLiteral("---\n\n");
+    QList<LibraryReadStore::AnnotationRow> rows;
+    rows.reserve(m_marks.size());
+    for (const Mark &m : m_marks) {
+        LibraryReadStore::AnnotationRow row;
+        row.id = m.id;
+        row.bookId = m_bookId;
+        row.uuid = m.uuid;
+        row.kind = m.kind;
+        row.chapter = m.chapter;
+        row.start = m.start;
+        row.end = m.end;
+        row.quote = m.text;
+        row.note = m.note;
+        row.color = m.color;
+        row.label = m.label;
+        row.prefix = m.prefix;
+        row.suffix = m.suffix;
+        row.createdAt = m.created.isValid() ? m.created.toSecsSinceEpoch() : 0;
+        row.updatedAt = m.updated.isValid() ? m.updated.toSecsSinceEpoch() : 0;
+        rows.append(std::move(row));
     }
-    out += QStringLiteral("# %1\n").arg(sanitizeInline(title));
-    if (!author.isEmpty())
-        out += QStringLiteral("\n*%1*\n").arg(sanitizeInline(author));
-    QString place;
-    for (const Mark &mark : m_marks) {
-        const QString cleanLabel = sanitizeInline(mark.label);
-        if (cleanLabel != place && !cleanLabel.isEmpty()) {
-            place = cleanLabel;
-            out += QStringLiteral("\n## %1\n").arg(place);
-        }
-        const QString dateStr = mark.created.isValid() ? mark.created.date().toString(Qt::ISODate) : QString();
-        if (mark.kind == QStringLiteral("bookmark")) {
-            out += QStringLiteral("\n- \U0001F516 %1").arg(sanitizeInline(mark.text));
-            if (obsidian && !dateStr.isEmpty())
-                out += QStringLiteral(" *(%1)*").arg(dateStr);
-            out += QLatin1Char('\n');
-        } else {
-            out += QLatin1Char('\n') + formatBlockquote(mark.text) + QLatin1Char('\n');
-        }
-        if (!mark.note.isEmpty())
-            out += QStringLiteral("\n%1\n").arg(normalizeLf(mark.note));
-        if (obsidian) {
-            QStringList meta;
-            if (!mark.color.isEmpty())
-                meta << colorTitle(mark.color);
-            if (!cleanLabel.isEmpty())
-                meta << cleanLabel;
-            if (!dateStr.isEmpty())
-                meta << dateStr;
-            if (!meta.isEmpty())
-                out += QStringLiteral("\n— *%1*\n").arg(meta.join(QStringLiteral(" · ")));
-        }
-    }
-    return out;
+    return LibraryReadStore::formatAnnotationsMarkdown(title, author, rows, obsidian);
 }
 
 QString Marks::readwiseCsv(const QString &title, const QString &author, const QString &sourceUrl) const {
@@ -1188,6 +1063,7 @@ int Marks::healChapter(int chapter, const QString &chapterText) {
         Q_ASSERT(firstRow >= 0 && lastRow >= firstRow && lastRow < m_marks.size());
         emit dataChanged(index(firstRow), index(lastRow), {StartRole, EndRole});
     }
+    m_library->invalidatePaletteMarks();
     emit changed();
     return int(pending.size());
 }

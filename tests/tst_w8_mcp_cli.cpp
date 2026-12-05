@@ -579,11 +579,17 @@ private slots:
         }
         QVERIFY(filesChecked >= 7);
 
-        // Verify mcpserver.cpp decomposition stays well below 1,350 LOC.
+        // Verify mcpserver.cpp and libraryqueryservice.cpp decompositions stay bounded.
         QFile mcpServerFile(mcpDir + QStringLiteral("/mcpserver.cpp"));
         QVERIFY(mcpServerFile.open(QIODevice::ReadOnly));
         const int lineCount = QString::fromUtf8(mcpServerFile.readAll()).count(QLatin1Char('\n'));
         QVERIFY2(lineCount < 1350, qPrintable(QStringLiteral("mcpserver.cpp has %1 lines").arg(lineCount)));
+
+        QFile queryServiceFile(mcpDir + QStringLiteral("/libraryqueryservice.cpp"));
+        QVERIFY(queryServiceFile.open(QIODevice::ReadOnly));
+        const int queryLineCount = QString::fromUtf8(queryServiceFile.readAll()).count(QLatin1Char('\n'));
+        QVERIFY2(queryLineCount < 1000,
+                 qPrintable(QStringLiteral("libraryqueryservice.cpp has %1 lines").arg(queryLineCount)));
 
         // Verify SettingsIntelligence.qml emits command "clothbound-mcp" and args [].
         QFile qmlFile(repoRoot + QStringLiteral("/src/ui/settings/SettingsIntelligence.qml"));
@@ -897,6 +903,77 @@ private slots:
         (void)svc.searchLibrary(QStringLiteral("Cheeger"), 0, 5, &err);
         QVERIFY2(err.isEmpty(), qPrintable(err));
         QCOMPARE(svc.readOnlyIndexOpenCount(), 1);
+    }
+
+    void mcpSeesSchemaV7MetadataOverridesReadOnly() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString dataDir = dir.filePath(QStringLiteral("data"));
+        const QString cacheDir = dir.filePath(QStringLiteral("cache"));
+        QVERIFY(QDir().mkpath(dataDir) && QDir().mkpath(cacheDir));
+
+        const QString epubPath = dir.filePath(QStringLiteral("override_mcp.epub"));
+        QVERIFY(TestBooks::write(epubPath, TestBooks::epub2({})));
+        const QString libraryDb = dataDir + QStringLiteral("/library.sqlite");
+        const QString indexDb = cacheDir + QStringLiteral("/index.sqlite");
+        int bookId = 0;
+        {
+            Library lib(dataDir, cacheDir);
+            QVERIFY(lib.open());
+            bookId = lib.addBookFile(epubPath);
+            QVERIFY(bookId > 0);
+            QVERIFY(lib.setBookMetadataOverride(
+                bookId, {{QStringLiteral("title"), QStringLiteral("MCP Overridden Title")},
+                         {QStringLiteral("author"), QStringLiteral("Grace Hopper")},
+                         {QStringLiteral("series"), QStringLiteral("Compiler Chronicles")},
+                         {QStringLiteral("seriesIndex"), 2.0}}));
+            Marks marks(&lib);
+            marks.setBook(bookId);
+            QVERIFY(marks.addHighlight(0, 10, 34, QStringLiteral("lamp's light & the sea"),
+                                       QStringLiteral("yellow"), QStringLiteral("Chapter One")) > 0);
+        }
+
+        const QByteArray shaBefore = sha256File(libraryDb);
+        QVERIFY(::chmod(libraryDb.toUtf8().constData(), 0444) == 0);
+        QVERIFY(::chmod(dataDir.toUtf8().constData(), 0555) == 0);
+        auto restore = qScopeGuard([&] {
+            ::chmod(dataDir.toUtf8().constData(), 0755);
+            ::chmod(libraryDb.toUtf8().constData(), 0644);
+        });
+
+        LibraryQueryService svc(nullptr, nullptr, nullptr, {indexDb, libraryDb});
+        QString err;
+        QVERIFY2(svc.openReadOnlyLibrary(&err), qPrintable(err));
+
+        const QJsonObject books = svc.listBooks({}, {}, {}, 20);
+        QCOMPARE(books.value(QStringLiteral("count")).toInt(), 1);
+        const QJsonObject b = books.value(QStringLiteral("books")).toArray()[0].toObject();
+        QCOMPARE(b.value(QStringLiteral("title")).toString(), QStringLiteral("MCP Overridden Title"));
+        QCOMPARE(b.value(QStringLiteral("author")).toString(), QStringLiteral("Grace Hopper"));
+        QCOMPARE(b.value(QStringLiteral("series")).toString(), QStringLiteral("Compiler Chronicles"));
+
+        const QJsonObject outline = svc.bookOutline(bookId, &err);
+        QVERIFY2(err.isEmpty(), qPrintable(err));
+        QCOMPARE(outline.value(QStringLiteral("title")).toString(), QStringLiteral("MCP Overridden Title"));
+        QCOMPARE(outline.value(QStringLiteral("author")).toString(), QStringLiteral("Grace Hopper"));
+
+        const QJsonObject marks = svc.listMarks(0, {}, 20, &err);
+        QVERIFY2(err.isEmpty(), qPrintable(err));
+        QCOMPARE(marks.value(QStringLiteral("count")).toInt(), 1);
+        const QJsonObject m = marks.value(QStringLiteral("marks")).toArray()[0].toObject();
+        QCOMPARE(m.value(QStringLiteral("book_title")).toString(), QStringLiteral("MCP Overridden Title"));
+        QCOMPARE(m.value(QStringLiteral("book_author")).toString(), QStringLiteral("Grace Hopper"));
+
+        int mdCount = 0;
+        const QString md = svc.formatMarksMarkdown(0, {}, 20, &err, &mdCount);
+        QVERIFY2(err.isEmpty(), qPrintable(err));
+        QCOMPARE(mdCount, 1);
+        QVERIFY(md.contains(QStringLiteral("# MCP Overridden Title")));
+        QVERIFY(md.contains(QStringLiteral("*Grace Hopper*")));
+
+        QCOMPARE(sha256File(libraryDb), shaBefore);
+        QVERIFY(!QFileInfo::exists(libraryDb + QStringLiteral("-wal")));
+        QVERIFY(!QFileInfo::exists(libraryDb + QStringLiteral("-shm")));
     }
 };
 

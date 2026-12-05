@@ -13,8 +13,10 @@
 #include <QDBusPendingReply>
 #include <QDir>
 #include <QFileInfo>
+#include <QGuiApplication>
 #include <QRandomGenerator>
 #include <QStandardPaths>
+#include <QWindow>
 
 namespace {
 struct PortalFilterRule {
@@ -90,6 +92,28 @@ PortalFileFilters bookFilters() {
     };
 }
 
+PortalFileFilter coverImageFilter() {
+    return {
+        QCoreApplication::translate("PortalFilePicker", "Images"),
+        {
+            {1, QStringLiteral("image/png")},
+            {1, QStringLiteral("image/jpeg")},
+            {1, QStringLiteral("image/webp")},
+            {0, QStringLiteral("*.png")},
+            {0, QStringLiteral("*.jpg")},
+            {0, QStringLiteral("*.jpeg")},
+            {0, QStringLiteral("*.webp")},
+        },
+    };
+}
+
+PortalFileFilters coverImageFilters() {
+    return {
+        coverImageFilter(),
+        {QCoreApplication::translate("PortalFilePicker", "All files"), {{0, QStringLiteral("*")}}},
+    };
+}
+
 QString portalToken() {
     return QStringLiteral("clothbound_%1").arg(QRandomGenerator::global()->generate());
 }
@@ -100,21 +124,46 @@ QByteArray portalPathBytes(const QString &path) {
     return bytes;
 }
 
-QString openFolder() {
-    const QString documents = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
-    const bool inFlatpak = !qEnvironmentVariableIsEmpty("FLATPAK_ID");
-    if (!documents.isEmpty() && QDir(documents).exists()) {
-        // Inside a Flatpak sandbox, if xdg-user-dirs points Documents at $HOME itself,
-        // avoid forcing the portal chooser onto $HOME.
-        if (!inFlatpak || QDir::cleanPath(documents) != QDir::cleanPath(QDir::homePath()))
-            return documents;
+QString sanitizeSuggestedName(const QString &raw) {
+    QString name = raw.trimmed();
+    if (name.contains(QLatin1Char('/')) || name.contains(QLatin1Char('\\')))
+        name = QFileInfo(name).fileName();
+    QString clean;
+    clean.reserve(name.size());
+    for (const QChar c : std::as_const(name)) {
+        if (c.unicode() >= 0x20 && c.unicode() != 0x7F && c != QLatin1Char('/') && c != QLatin1Char('\\'))
+            clean.append(c);
     }
+    return clean.trimmed();
+}
+
+QString standardFolder(QStandardPaths::StandardLocation loc) {
+    const QString path = QStandardPaths::writableLocation(loc);
+    const bool inFlatpak = !qEnvironmentVariableIsEmpty("FLATPAK_ID");
+    if (!path.isEmpty() && QDir(path).exists()) {
+        // Inside a Flatpak sandbox, if xdg-user-dirs points a folder at $HOME itself,
+        // avoid forcing the portal chooser onto $HOME.
+        if (!inFlatpak || QDir::cleanPath(path) != QDir::cleanPath(QDir::homePath()))
+            return path;
+    }
+    return {};
+}
+
+QString openFolder() {
+    if (const QString docs = standardFolder(QStandardPaths::DocumentsLocation); !docs.isEmpty())
+        return docs;
     // Inside a Flatpak sandbox, ~/Documents is typically not mounted directly.
     // Returning an empty path omits current_folder so xdg-desktop-portal opens
     // at the user's real desktop Documents or last-used folder instead of $HOME.
-    if (inFlatpak)
+    if (!qEnvironmentVariableIsEmpty("FLATPAK_ID"))
         return {};
     return QDir::homePath();
+}
+
+QString picturesFolder() {
+    if (const QString pics = standardFolder(QStandardPaths::PicturesLocation); !pics.isEmpty())
+        return pics;
+    return openFolder();
 }
 }  // namespace
 
@@ -125,6 +174,19 @@ PortalFilePicker::PortalFilePicker(QObject *parent) : FilePicker(parent) {
 PortalFilePicker::~PortalFilePicker() {
     closePendingRequest();
     clearPending();
+}
+
+void PortalFilePicker::setParentWindow(QWindow *window) { m_parentWindow = window; }
+
+QString PortalFilePicker::parentWindowIdentifier() const {
+    if (!m_parentWindow || !m_parentWindow->isVisible())
+        return {};
+    if (QGuiApplication::platformName() == QLatin1String("xcb")) {
+        const WId wid = m_parentWindow->winId();
+        if (wid != 0)
+            return QStringLiteral("x11:%1").arg(qulonglong(wid), 0, 16);
+    }
+    return {};
 }
 
 void PortalFilePicker::chooseFolders() {
@@ -150,12 +212,66 @@ void PortalFilePicker::chooseBooks() {
     requestFile(QStringLiteral("OpenFile"), tr("Add Books"), options, Action::Open);
 }
 
+void PortalFilePicker::chooseSaveFile(const QString &title, const QString &suggestedName,
+                                      const QString &filterName, const QStringList &patterns,
+                                      const QString &tag) {
+    QVariantMap options;
+    options.insert(QStringLiteral("modal"), true);
+    if (const QString safeName = sanitizeSuggestedName(suggestedName); !safeName.isEmpty())
+        options.insert(QStringLiteral("current_name"), safeName);
+    if (const QString folder = openFolder(); !folder.isEmpty())
+        options.insert(QStringLiteral("current_folder"), portalPathBytes(folder));
+
+    PortalFilterRules rules;
+    for (const QString &raw : patterns) {
+        const QString pat = raw.trimmed();
+        if (!pat.isEmpty())
+            rules.append({0, pat});
+    }
+    if (!rules.isEmpty()) {
+        const QString label = filterName.trimmed().isEmpty() ? tr("Files") : filterName.trimmed();
+        const PortalFileFilter primary{label, rules};
+        const PortalFileFilters all{
+            primary,
+            {tr("All files"), {{0, QStringLiteral("*")}}},
+        };
+        options.insert(QStringLiteral("filters"), QVariant::fromValue(all));
+        options.insert(QStringLiteral("current_filter"), QVariant::fromValue(primary));
+    }
+
+    const QString dialogTitle = title.trimmed().isEmpty() ? tr("Save File") : title.trimmed();
+    requestFile(QStringLiteral("SaveFile"), dialogTitle, options, Action::SaveFile, tag);
+}
+
+void PortalFilePicker::chooseSingleFolder(const QString &title, const QString &tag) {
+    QVariantMap options;
+    options.insert(QStringLiteral("modal"), true);
+    options.insert(QStringLiteral("directory"), true);
+    options.insert(QStringLiteral("multiple"), false);
+    if (const QString folder = openFolder(); !folder.isEmpty())
+        options.insert(QStringLiteral("current_folder"), portalPathBytes(folder));
+    const QString dialogTitle = title.trimmed().isEmpty() ? tr("Choose Folder") : title.trimmed();
+    requestFile(QStringLiteral("OpenFile"), dialogTitle, options, Action::SingleFolder, tag);
+}
+
+void PortalFilePicker::chooseCoverImage(const QString &tag) {
+    QVariantMap options;
+    options.insert(QStringLiteral("accept_label"), tr("Choose"));
+    options.insert(QStringLiteral("modal"), true);
+    options.insert(QStringLiteral("multiple"), false);
+    if (const QString folder = picturesFolder(); !folder.isEmpty())
+        options.insert(QStringLiteral("current_folder"), portalPathBytes(folder));
+    options.insert(QStringLiteral("filters"), QVariant::fromValue(coverImageFilters()));
+    options.insert(QStringLiteral("current_filter"), QVariant::fromValue(coverImageFilter()));
+    requestFile(QStringLiteral("OpenFile"), tr("Choose Cover Image"), options, Action::CoverImage, tag);
+}
+
 bool PortalFilePicker::connectToRequestPath(const QString &path) {
     m_pendingPath = path;
     return QDBusConnection::sessionBus().connect(
         QStringLiteral("org.freedesktop.portal.Desktop"), m_pendingPath,
         QStringLiteral("org.freedesktop.portal.Request"), QStringLiteral("Response"),
-        this, SLOT(handleResponse(uint,QVariantMap)));
+        this, SLOT(handleResponse(uint,QVariantMap,QDBusMessage)));
 }
 
 void PortalFilePicker::closePendingRequest() {
@@ -171,7 +287,7 @@ void PortalFilePicker::closePendingRequest() {
 }
 
 void PortalFilePicker::requestFile(const QString &method, const QString &title,
-                                   QVariantMap options, Action action) {
+                                   QVariantMap options, Action action, const QString &tag) {
     // A request whose Response never arrives (the portal crashed or was
     // killed with the dialog up) must not wedge every later dialog behind
     // it: close the stuck one best-effort and replace it.
@@ -197,6 +313,7 @@ void PortalFilePicker::requestFile(const QString &method, const QString &title,
         QStringLiteral("/org/freedesktop/portal/desktop/request/%1/%2").arg(sender, token);
 
     m_pendingAction = action;
+    m_pendingTag = tag;
     if (!connectToRequestPath(predictedPath)) {
         clearPending();
         emit failed(tr("Could not listen for the portal file picker response."));
@@ -208,7 +325,7 @@ void PortalFilePicker::requestFile(const QString &method, const QString &title,
         QStringLiteral("/org/freedesktop/portal/desktop"),
         QStringLiteral("org.freedesktop.portal.FileChooser"),
         method);
-    message << QString() << title << options;
+    message << parentWindowIdentifier() << title << options;
 
     const int generation = ++m_pendingGeneration;
     auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(message), this);
@@ -239,7 +356,7 @@ void PortalFilePicker::requestFile(const QString &method, const QString &title,
             QDBusConnection::sessionBus().disconnect(
                 QStringLiteral("org.freedesktop.portal.Desktop"), m_pendingPath,
                 QStringLiteral("org.freedesktop.portal.Request"), QStringLiteral("Response"),
-                this, SLOT(handleResponse(uint,QVariantMap)));
+                this, SLOT(handleResponse(uint,QVariantMap,QDBusMessage)));
             if (!connectToRequestPath(actualPath)) {
                 clearPending();
                 emit failed(tr("Could not listen for the portal file picker response."));
@@ -248,8 +365,17 @@ void PortalFilePicker::requestFile(const QString &method, const QString &title,
     });
 }
 
-void PortalFilePicker::handleResponse(uint response, const QVariantMap &results) {
+void PortalFilePicker::handleResponse(uint response, const QVariantMap &results, const QDBusMessage &msg) {
+    // Reject late or superseded responses whose D-Bus object path does not
+    // match the currently active request path.
+    const QString incomingPath = !msg.path().isEmpty() ? msg.path()
+                               : calledFromDBus()       ? message().path()
+                                                        : QString();
+    if (m_pendingAction == Action::None || m_pendingPath.isEmpty() || incomingPath != m_pendingPath)
+        return;
+
     const Action action = m_pendingAction;
+    const QString tag = m_pendingTag;
     clearPending();
 
     if (response == 1)
@@ -260,20 +386,35 @@ void PortalFilePicker::handleResponse(uint response, const QVariantMap &results)
     }
 
     const QStringList uris = results.value(QStringLiteral("uris")).toStringList();
-    if (uris.isEmpty() || action != Action::Open)
+    if (uris.isEmpty())
         return;
-    QList<QUrl> urls;
-    urls.reserve(uris.size());
-    for (const QString &uri : uris) {
+
+    auto parseUri = [](const QString &uri) {
         QUrl url = QUrl::fromEncoded(uri.toUtf8(), QUrl::StrictMode);
         if (!url.isValid())
             url = QUrl(uri);
-        urls.append(url);
+        return url;
+    };
+
+    if (action == Action::Open) {
+        QList<QUrl> urls;
+        urls.reserve(uris.size());
+        for (const QString &uri : uris)
+            urls.append(parseUri(uri));
+        emit chosen(urls);
+    } else if (action == Action::SaveFile) {
+        emit saveFileChosen(parseUri(uris.first()), tag);
+    } else if (action == Action::SingleFolder) {
+        emit folderChosen(parseUri(uris.first()), tag);
+    } else if (action == Action::CoverImage) {
+        emit coverImageChosen(parseUri(uris.first()), tag);
     }
-    emit chosen(urls);
 }
 
 void PortalFilePicker::clearPending() {
+    // Bump generation so any in-flight reply watcher belonging to this request
+    // becomes a no-op if it finishes after clearPending().
+    ++m_pendingGeneration;
     // A caller that never gets its reply must not outlive the request it
     // belonged to (repeated stuck requests would otherwise pile them up).
     if (m_pendingWatcher) {
@@ -284,9 +425,10 @@ void PortalFilePicker::clearPending() {
         QDBusConnection::sessionBus().disconnect(
             QStringLiteral("org.freedesktop.portal.Desktop"), m_pendingPath,
             QStringLiteral("org.freedesktop.portal.Request"), QStringLiteral("Response"),
-            this, SLOT(handleResponse(uint,QVariantMap)));
+            this, SLOT(handleResponse(uint,QVariantMap,QDBusMessage)));
     }
 
     m_pendingPath.clear();
+    m_pendingTag.clear();
     m_pendingAction = Action::None;
 }
