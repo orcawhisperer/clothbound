@@ -1,3 +1,6 @@
+pragma ComponentBehavior: Bound
+
+import ClothboundCore
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -10,87 +13,99 @@ import "../components/Icons.js" as Icons
 ColumnLayout {
     id: page
 
+    property var toastHost: null
+
+    signal showWelcomeRequested(string mode)
+
     spacing: 16
 
     function prepare() {
-        systemCheck.refresh()
+        AppSystemCheck.refresh()
+    }
+    function showToast(message) {
+        if (page.toastHost)
+            page.toastHost.show(message)
     }
 
-    readonly property var machineInfo: systemCheck.machine || ({})
+    readonly property var machineInfo: AppSystemCheck.machine || ({})
+    readonly property string versionString: AppRuntime.version || Qt.application.version
     readonly property string hardwareSummary: {
         const parts = []
-        if (machineInfo.architecture)
-            parts.push(machineInfo.architecture)
-        if (machineInfo.cores > 0)
-            parts.push(qsTr("%n cores", "", machineInfo.cores))
-        if (machineInfo.memoryGb > 0)
-            parts.push(qsTr("%1 GB RAM").arg(Math.round(machineInfo.memoryGb)))
-        if (machineInfo.graphics)
-            parts.push(machineInfo.graphicsMemoryGb > 0
-                       ? qsTr("%1 (%2 GB)").arg(machineInfo.graphics).arg(Math.round(machineInfo.graphicsMemoryGb))
-                       : machineInfo.graphics)
+        if (page.machineInfo.architecture)
+            parts.push(page.machineInfo.architecture)
+        if (page.machineInfo.cores > 0)
+            parts.push(qsTr("%n cores", "", page.machineInfo.cores))
+        if (page.machineInfo.memoryGb > 0)
+            parts.push(qsTr("%1 GB RAM").arg(Math.round(page.machineInfo.memoryGb)))
+        if (page.machineInfo.graphics)
+            parts.push(page.machineInfo.graphicsMemoryGb > 0
+                       ? qsTr("%1 (%2 GB)").arg(page.machineInfo.graphics).arg(Math.round(page.machineInfo.graphicsMemoryGb))
+                       : page.machineInfo.graphics)
         return parts.length > 0 ? parts.join(" · ") : Qt.platform.os
     }
-    readonly property string presetLabel: ai.preset === "local" ? qsTr("This computer")
-                                        : ai.preset === "hybrid" ? qsTr("Hybrid")
+    readonly property string presetLabel: AppAi.preset === "local" ? qsTr("This computer")
+                                        : AppAi.preset === "hybrid" ? qsTr("Hybrid")
                                         : qsTr("Cloud")
-    readonly property string appearanceLabel: theme.appearance === "dark" ? qsTr("Dark")
-                                            : theme.appearance === "light" ? qsTr("Light")
+    readonly property string appearanceLabel: AppTheme.appearance === "dark" ? qsTr("Dark")
+                                            : AppTheme.appearance === "light" ? qsTr("Light")
                                             : qsTr("Match desktop")
     readonly property string aiSummary: {
-        const parts = [presetLabel]
-        if (ai.hasKey)
-            parts.push(ai.connected ? qsTr("Gemini connected") : ai.checkFailed ? qsTr("Gemini error") : qsTr("Gemini key saved"))
-        if (ai.hasLocal)
-            parts.push(ai.localName + (ai.localTextModel ? " (" + ai.localTextModel + ")" : ""))
+        const parts = [page.presetLabel]
+        if (AppAi.hasKey) {
+            parts.push(AppAi.connected ? qsTr("%1 connected").arg(AppAi.providerName)
+                     : AppAi.checkFailed ? qsTr("%1 error").arg(AppAi.providerName)
+                     : qsTr("%1 key saved").arg(AppAi.providerName))
+        }
+        if (AppAi.hasLocal)
+            parts.push(AppAi.localName + (AppAi.localTextModel ? " (" + AppAi.localTextModel + ")" : ""))
         return parts.join(" · ")
     }
     readonly property string speechSummary: {
-        if (!voicePacks.supported)
+        if (!AppVoicePacks.supported)
             return qsTr("Unsupported processor")
-        const engine = voicePacks.engineInstalled
-                     ? qsTr("Sherpa-ONNX %1 (%2 voices)").arg(voicePacks.engineVersion).arg(voicePacks.installedVoiceCount)
+        const engine = AppVoicePacks.engineInstalled
+                     ? qsTr("Sherpa-ONNX %1 (%2 voices)").arg(AppVoicePacks.engineVersion).arg(AppVoicePacks.installedVoiceCount)
                      : qsTr("Not downloaded")
-        const exportTool = audioCache.ffmpegAvailable ? qsTr("ffmpeg ready") : qsTr("ffmpeg missing")
+        const exportTool = AppAudioCache.ffmpegAvailable ? qsTr("ffmpeg ready") : qsTr("ffmpeg missing")
         return engine + " · " + exportTool
     }
 
     function diagnosticsText() {
-        const osName = machineInfo.os || Qt.platform.os
+        const osName = page.machineInfo.os || Qt.platform.os
         const platformBits = []
-        if (machineInfo.architecture)
-            platformBits.push(machineInfo.architecture)
-        if (machineInfo.sandbox)
-            platformBits.push("Flatpak: " + machineInfo.sandbox)
+        if (page.machineInfo.architecture)
+            platformBits.push(page.machineInfo.architecture)
+        if (page.machineInfo.sandbox)
+            platformBits.push("Flatpak: " + page.machineInfo.sandbox)
         const qtParts = []
-        if (machineInfo.qtVersion)
-            qtParts.push("Qt " + machineInfo.qtVersion)
-        if (machineInfo.displayPlatform)
-            qtParts.push(machineInfo.displayPlatform)
+        if (page.machineInfo.qtVersion)
+            qtParts.push("Qt " + page.machineInfo.qtVersion)
+        if (page.machineInfo.displayPlatform)
+            qtParts.push(page.machineInfo.displayPlatform)
         const lines = [
-            "Clothbound " + Qt.application.version,
+            "Clothbound " + page.versionString,
             "Platform: " + osName + (platformBits.length > 0 ? " (" + platformBits.join(", ") + ")" : "")
         ]
         if (qtParts.length > 0)
             lines.push("Runtime: " + qtParts.join(" · "))
         lines.push(
-            "Hardware: " + hardwareSummary,
-            "Language: " + translator.language,
-            "Appearance: " + theme.appearance + (theme.omarchy ? " (Omarchy)" : " (standalone)")
-                + (theme.reducedMotion ? ", reduced motion" : ""),
-            "Library: " + library.bookCount + " books, " + library.folders.length + " folders"
-                + ", FTS5 " + (libraryIndex.available ? "ready (" + libraryIndex.bookCount + " indexed)" : "unavailable"),
-            "Intelligence: " + aiSummary,
-            "Built-in speech: " + speechSummary,
-            "Audio cache: " + Format.size(audioCache.megabytes * 1024 * 1024, Qt.locale())
-                + " (" + audioCache.clipCount + " clips)"
+            "Hardware: " + page.hardwareSummary,
+            "Language: " + AppTranslator.language,
+            "Appearance: " + AppTheme.appearance + (AppTheme.omarchy ? " (Omarchy)" : " (desktop)")
+                + (AppTheme.reducedMotion ? ", reduced motion" : ""),
+            "Library: " + AppLibrary.bookCount + " books, " + AppLibrary.folders.length + " folders"
+                + ", FTS5 " + (AppLibraryIndex.available ? "ready (" + AppLibraryIndex.bookCount + " indexed)" : "unavailable"),
+            "Intelligence: " + page.aiSummary,
+            "Built-in speech: " + page.speechSummary,
+            "Audio cache: " + Format.size(AppAudioCache.megabytes * 1024 * 1024, Qt.locale())
+                + " (" + AppAudioCache.clipCount + " clips)"
         )
         return lines.join("\n")
     }
 
     function reportIssueUrl() {
         return "https://github.com/orcawhisperer/clothbound/issues/new?template=bug_report.yml&environment="
-               + encodeURIComponent(diagnosticsText())
+               + encodeURIComponent(page.diagnosticsText())
     }
 
     SettingsCard {
@@ -109,20 +124,22 @@ ColumnLayout {
                 spacing: 3
                 Label {
                     text: "Clothbound"
-                    color: theme.ink1
+                    color: AppTheme.ink1
                     font.family: "Literata"
                     font.pixelSize: 22
                     font.weight: Font.DemiBold
                 }
                 Label {
-                    text: qsTr("Version %1").arg(Qt.application.version)
-                    color: theme.ink3
+                    text: qsTr("Version %1").arg(page.versionString)
+                    color: AppTheme.ink3
                     font.pixelSize: 13
                 }
                 Label {
                     Layout.fillWidth: true
-                    text: qsTr("An ebook reader for Omarchy. GPL-3.0-or-later licensed.")
-                    color: theme.ink2
+                    text: AppTheme.omarchyAvailable
+                          ? qsTr("An ebook reader for Omarchy. GPL-3.0-or-later licensed.")
+                          : qsTr("A Linux ebook reader. GPL-3.0-or-later licensed.")
+                    color: AppTheme.ink2
                     font.pixelSize: 13
                     wrapMode: Text.Wrap
                 }
@@ -138,7 +155,7 @@ ColumnLayout {
                     contentItem: Label {
                         id: websiteLabel
                         text: "clothbound.app"
-                        color: theme.accentInk
+                        color: AppTheme.accentInk
                         font.pixelSize: 12
                         font.underline: websiteLink.hovered || websiteLink.activeFocus
                     }
@@ -146,20 +163,20 @@ ColumnLayout {
                 }
             }
         }
-        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: theme.hairline }
+        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: AppTheme.hairline }
         RowLayout {
             Layout.fillWidth: true
             spacing: 8
             TextButton {
                 size: "compact"
                 text: qsTr("What's new")
-                onClicked: welcome.show("whatsnew")
+                onClicked: page.showWelcomeRequested("whatsnew")
             }
             TextButton {
                 size: "compact"
                 ghost: true
                 text: qsTr("Welcome guide")
-                onClicked: welcome.show("welcome")
+                onClicked: page.showWelcomeRequested("welcome")
             }
         }
     }
@@ -176,9 +193,9 @@ ColumnLayout {
                 glyph: Icons.external
                 text: qsTr("Report issue")
                 onClicked: {
-                    reader.copyText(page.diagnosticsText())
+                    AppReader.copyText(page.diagnosticsText())
                     Qt.openUrlExternally(page.reportIssueUrl())
-                    toast.show(qsTr("Diagnostics copied"))
+                    page.showToast(qsTr("Diagnostics copied"))
                 }
             }
             TextButton {
@@ -186,8 +203,8 @@ ColumnLayout {
                 glyph: Icons.copy
                 text: qsTr("Copy")
                 onClicked: {
-                    reader.copyText(page.diagnosticsText())
-                    toast.show(qsTr("Diagnostics copied"))
+                    AppReader.copyText(page.diagnosticsText())
+                    page.showToast(qsTr("Diagnostics copied"))
                 }
             }
         }
@@ -198,63 +215,63 @@ ColumnLayout {
             columnSpacing: 16
             rowSpacing: 8
 
-            Label { text: qsTr("Version"); color: theme.ink3; font.pixelSize: 12 }
+            Label { text: qsTr("Version"); color: AppTheme.ink3; font.pixelSize: 12 }
             Label {
                 Layout.fillWidth: true
-                text: Qt.application.version
-                color: theme.ink1
+                text: page.versionString
+                color: AppTheme.ink1
                 font.pixelSize: 12
                 font.features: ({ "tnum": 1 })
                 elide: Text.ElideRight
             }
 
-            Label { text: qsTr("System"); color: theme.ink3; font.pixelSize: 12 }
+            Label { text: qsTr("System"); color: AppTheme.ink3; font.pixelSize: 12 }
             Label {
                 Layout.fillWidth: true
-                text: (machineInfo.os ? machineInfo.os + " · " : "")
+                text: (page.machineInfo.os ? page.machineInfo.os + " · " : "")
                       + page.hardwareSummary
-                      + (machineInfo.qtVersion ? " · Qt " + machineInfo.qtVersion : "")
-                color: theme.ink1
+                      + (page.machineInfo.qtVersion ? " · Qt " + page.machineInfo.qtVersion : "")
+                color: AppTheme.ink1
                 font.pixelSize: 12
                 wrapMode: Text.Wrap
             }
 
-            Label { text: qsTr("Appearance"); color: theme.ink3; font.pixelSize: 12 }
+            Label { text: qsTr("Appearance"); color: AppTheme.ink3; font.pixelSize: 12 }
             Label {
                 Layout.fillWidth: true
-                text: (theme.omarchy ? qsTr("Omarchy theme · %1").arg(page.appearanceLabel)
-                                     : qsTr("Standalone · %1").arg(page.appearanceLabel))
-                      + (theme.reducedMotion ? " · " + qsTr("Reduced motion") : "")
-                color: theme.ink1
+                text: (AppTheme.omarchy ? qsTr("Omarchy theme · %1").arg(page.appearanceLabel)
+                                        : qsTr("Desktop · %1").arg(page.appearanceLabel))
+                      + (AppTheme.reducedMotion ? " · " + qsTr("Reduced motion") : "")
+                color: AppTheme.ink1
                 font.pixelSize: 12
                 wrapMode: Text.Wrap
             }
 
-            Label { text: qsTr("Library"); color: theme.ink3; font.pixelSize: 12 }
+            Label { text: qsTr("Library"); color: AppTheme.ink3; font.pixelSize: 12 }
             Label {
                 Layout.fillWidth: true
-                text: qsTr("%n books", "", library.bookCount)
+                text: qsTr("%n books", "", AppLibrary.bookCount)
                       + " · "
-                      + (libraryIndex.available ? qsTr("FTS5 ready") : qsTr("FTS5 unavailable"))
-                color: theme.ink1
+                      + (AppLibraryIndex.available ? qsTr("FTS5 ready") : qsTr("FTS5 unavailable"))
+                color: AppTheme.ink1
                 font.pixelSize: 12
                 wrapMode: Text.Wrap
             }
 
-            Label { text: qsTr("Intelligence"); color: theme.ink3; font.pixelSize: 12 }
+            Label { text: qsTr("Intelligence"); color: AppTheme.ink3; font.pixelSize: 12 }
             Label {
                 Layout.fillWidth: true
                 text: page.aiSummary
-                color: theme.ink1
+                color: AppTheme.ink1
                 font.pixelSize: 12
                 wrapMode: Text.Wrap
             }
 
-            Label { text: qsTr("Built-in speech"); color: theme.ink3; font.pixelSize: 12 }
+            Label { text: qsTr("Built-in speech"); color: AppTheme.ink3; font.pixelSize: 12 }
             Label {
                 Layout.fillWidth: true
                 text: page.speechSummary
-                color: theme.ink1
+                color: AppTheme.ink1
                 font.pixelSize: 12
                 wrapMode: Text.Wrap
             }
@@ -268,7 +285,7 @@ ColumnLayout {
             Layout.fillWidth: true
             textFormat: Text.StyledText
             text: qsTr("Built-in voices use <b>sherpa-onnx</b> (Apache 2.0) with <b>ONNX Runtime</b> (MIT) and <b>espeak-ng</b> (GPL 3.0), downloaded with the voices; <b>Kokoro-82M</b> (Apache 2.0); <b>Pocket TTS</b> by Kyutai (CC BY 4.0, its voices from Kyutai's recordings); and <b>Piper</b> voices (MIT, each voice under its recording's own license, in its folder). The reading face is <b>Literata</b> and the interface face <b>Inter</b> (both OFL).")
-            color: theme.ink2
+            color: AppTheme.ink2
             font.pixelSize: 12
             wrapMode: Text.Wrap
             lineHeight: 1.4
@@ -276,7 +293,7 @@ ColumnLayout {
         Label {
             Layout.fillWidth: true
             text: qsTr("Clothbound reads with Qt (LGPL) and Chromium's engine.")
-            color: theme.ink3
+            color: AppTheme.ink3
             font.pixelSize: 12
             wrapMode: Text.Wrap
             lineHeight: 1.35

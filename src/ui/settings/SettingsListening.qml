@@ -1,3 +1,6 @@
+pragma ComponentBehavior: Bound
+
+import ClothboundCore
 import QtCore
 import QtQuick
 import QtQuick.Controls
@@ -10,43 +13,60 @@ import "../components/Ui.js" as Ui
 
 // Settings › Voices (page id "listening"): default narrator, playback speed,
 // delivery style, sleep timer defaults, built-in voice packs, Studio & M4B
-// audiobook export, and cached audio management.
+// audiobook export, Labs full cast toggle, and cached audio management.
 ColumnLayout {
     id: page
+
+    property var toastHost: null
+    property var listenSettings: null
+
+    signal openPageRequested(string pageId)
+    signal defaultSleepChanged()
 
     spacing: 16
 
     Settings {
         id: listenPrefs
-        location: settingsUrl
+        location: AppRuntime.settingsUrl
         category: "listen"
         property string voice: ""
         property string voiceName: ""
+        property string defaultSleep: "off"
+    }
+
+    Settings {
+        id: labsPrefs
+        location: AppRuntime.settingsUrl
+        category: "labs"
+        property bool fullCast: false
     }
 
     property int packsVersion: 0
-    property string fallbackDefaultSleep: "off"
-    readonly property bool hasMainListenSettings: typeof listenSettings !== "undefined" && listenSettings !== null
-    readonly property string currentDefaultSleep: hasMainListenSettings ? listenSettings.defaultSleep : fallbackDefaultSleep
+    readonly property string currentDefaultSleep: page.listenSettings ? String(page.listenSettings.defaultSleep || "off") : listenPrefs.defaultSleep
 
-    function prepare() {
-        audioCache.refreshStats()
-        if (ai.localSpeechModel !== "")
-            voices.loadStudioVoices()
-        if (ai.hasKey && voices.count === 0 && !voices.loading)
-            voices.refresh(false)
+    function showToast(message) {
+        if (page.toastHost)
+            page.toastHost.show(message)
     }
 
-    readonly property var installedPacks: packsVersion >= 0 && voicePacks.megabytes >= 0
-                                        ? voicePacks.installedPacks() : []
-    readonly property var downloadablePacks: packsVersion >= 0 ? voicePacks.catalogPacks() : []
-    readonly property string activeVoiceId: narration.voice !== "" ? narration.voice : listenPrefs.voice
-    readonly property string activeVoiceName: narration.voiceName !== "" ? narration.voiceName : listenPrefs.voiceName
+    function prepare() {
+        AppAudioCache.refreshStats()
+        if (AppAi.localSpeechModel !== "")
+            AppVoices.loadStudioVoices()
+        if (AppAi.hasKey && AppVoices.count === 0 && !AppVoices.loading)
+            AppVoices.refresh(false)
+    }
+
+    readonly property var installedPacks: page.packsVersion >= 0 && AppVoicePacks.megabytes >= 0
+                                        ? AppVoicePacks.installedPacks() : []
+    readonly property var downloadablePacks: page.packsVersion >= 0 ? AppVoicePacks.catalogPacks() : []
+    readonly property string activeVoiceId: AppNarration.voice !== "" ? AppNarration.voice : listenPrefs.voice
+    readonly property string activeVoiceName: AppNarration.voiceName !== "" ? AppNarration.voiceName : listenPrefs.voiceName
 
     // Ready-to-use voices for the default narrator picker (built-in installed,
-    // Studio, and Gemini suggestions when configured).
+    // Studio, and cloud voice suggestions when configured).
     readonly property var readyVoices: {
-        void(page.packsVersion); void(voices.count); void(voices.studioVoices.length); void(ai.hasKey)
+        void(page.packsVersion); void(AppVoices.count); void(AppVoices.studioVoices.length); void(AppAi.hasKey); void(AppAi.cloudProvider)
         const list = []
         const seen = {}
         const add = (id, name, source, subtitle) => {
@@ -55,18 +75,18 @@ ColumnLayout {
             seen[id] = true
             list.push({ id: id, name: name || id, source: source, subtitle: subtitle || "" })
         }
-        if (voicePacks.engineInstalled) {
-            const installed = voicePacks.searchVoices("", "", true)
+        if (AppVoicePacks.engineInstalled) {
+            const installed = AppVoicePacks.searchVoices("", "", true)
             for (let i = 0; i < installed.length && i < 24; ++i)
                 add(installed[i].id, installed[i].name, "local", installed[i].engine + " · " + installed[i].accent)
         }
-        const studio = voices.studioVoices || []
+        const studio = AppVoices.studioVoices || []
         for (let s = 0; s < studio.length; ++s)
             add(studio[s].id, studio[s].name, "local", qsTr("Studio"))
-        if (ai.hasKey) {
-            const suggested = voices.suggestions("")
+        if (AppAi.canSpeak) {
+            const suggested = AppVoices.suggestions("")
             for (let g = 0; g < suggested.length && g < 16; ++g)
-                add(suggested[g].id, suggested[g].title || suggested[g].name, "cloud", qsTr("Gemini"))
+                add(suggested[g].id, suggested[g].title || suggested[g].name, "cloud", AppAi.providerName)
         }
         if (page.activeVoiceId !== "" && !seen[page.activeVoiceId]) {
             const isLocal = page.activeVoiceId.startsWith("builtin:") || page.activeVoiceId.startsWith("studio:")
@@ -91,41 +111,38 @@ ColumnLayout {
     }
 
     function setDefaultSleep(value) {
-        if (hasMainListenSettings)
-            listenSettings.defaultSleep = value
+        if (page.listenSettings)
+            page.listenSettings.defaultSleep = value
         else
-            fallbackDefaultSleep = value
+            listenPrefs.defaultSleep = value
     }
 
-    function applyDefaultSleep() {
-        if (typeof win !== "undefined" && win && typeof win.applyDefaultSleep === "function") {
-            win.applyDefaultSleep()
-            return
-        }
-        const pref = currentDefaultSleep
+    function applyDefaultSleepNow() {
+        page.defaultSleepChanged()
+        const pref = page.currentDefaultSleep
         if (pref === "chapter")
-            narration.sleepAtEndOfChapter()
+            AppNarration.sleepAtEndOfChapter()
         else if (pref === "15" || pref === "30" || pref === "60")
-            narration.sleepIn(parseInt(pref, 10))
+            AppNarration.sleepIn(parseInt(pref, 10))
     }
 
     Connections {
-        target: voicePacks
+        target: AppVoicePacks
         function onChanged() { page.packsVersion++ }
     }
     Connections {
-        target: narration
+        target: AppNarration
         function onVoiceChanged() {
-            if (narration.voice !== "") {
-                listenPrefs.voice = narration.voice
-                listenPrefs.voiceName = narration.voiceName
+            if (AppNarration.voice !== "") {
+                listenPrefs.voice = AppNarration.voice
+                listenPrefs.voiceName = AppNarration.voiceName
             }
         }
     }
 
     onVisibleChanged: {
-        if (!visible && voices.previewing !== "")
-            voices.stopPreview()
+        if (!page.visible && AppVoices.previewing !== "")
+            AppVoices.stopPreview()
     }
 
     // --- 1. Playback & defaults --------------------------------------------
@@ -138,7 +155,7 @@ ColumnLayout {
             title: qsTr("Default narrator")
             description: page.readyVoices.length > 0
                          ? qsTr("Used when you press P on a book that doesn't have a narrator yet.")
-                         : qsTr("Download a built-in voice below or connect Gemini in Intelligence to choose a narrator.")
+                         : qsTr("Download a built-in voice below or connect a speech-capable cloud provider in Intelligence to choose a narrator.")
 
             ProviderPill {
                 visible: page.activeVoiceId !== ""
@@ -148,36 +165,41 @@ ColumnLayout {
                 showIcon: true
                 text: page.activeVoiceId.startsWith("studio:") ? qsTr("Studio")
                     : page.activeVoiceId.startsWith("builtin:") ? qsTr("Built-in")
-                    : qsTr("Gemini")
+                    : AppAi.providerName
             }
             ComboBox {
                 visible: page.readyVoices.length > 0
                 width: 200
+                Accessible.role: Accessible.ComboBox
+                Accessible.name: qsTr("Default narrator")
                 model: page.readyVoices.map(v => v.subtitle !== "" ? (v.name + " · " + v.subtitle) : v.name)
                 currentIndex: Math.max(0, page.readyVoices.findIndex(v => v.id === page.activeVoiceId))
                 onActivated: (index) => {
                     const picked = page.readyVoices[index]
                     if (!picked)
                         return
-                    narration.setVoice(picked.id, picked.name)
+                    AppNarration.setVoice(picked.id, picked.name)
                     listenPrefs.voice = picked.id
                     listenPrefs.voiceName = picked.name
                 }
             }
             TextButton {
-                visible: page.activeVoiceId !== "" && ai.canSpeakWith(page.activeVoiceId)
+                id: previewBtn
+                visible: page.activeVoiceId !== "" && AppAi.canSpeakWith(page.activeVoiceId)
                 size: "compact"
-                readonly property bool thisPreview: voices.previewing === page.activeVoiceId
-                text: thisPreview ? qsTr("Stop") : qsTr("Preview")
+                readonly property bool thisPreview: AppVoices.previewing === page.activeVoiceId
+                text: previewBtn.thisPreview ? qsTr("Stop") : qsTr("Preview")
+                Accessible.role: Accessible.Button
+                Accessible.name: previewBtn.thisPreview ? qsTr("Stop narrator preview") : qsTr("Preview default narrator")
                 onClicked: {
-                    if (thisPreview)
-                        voices.stopPreview()
+                    if (previewBtn.thisPreview)
+                        AppVoices.stopPreview()
                     else
-                        voices.preview(page.activeVoiceId, qsTr("This is how your books will sound when read aloud."))
+                        AppVoices.preview(page.activeVoiceId, qsTr("This is how your books will sound when read aloud."))
                 }
             }
             BusyIndicator {
-                visible: voices.previewing === page.activeVoiceId && voices.previewBuffering
+                visible: AppVoices.previewing === page.activeVoiceId && AppVoices.previewBuffering
                 running: visible
                 anchors.verticalCenter: parent.verticalCenter
                 implicitWidth: 16
@@ -186,24 +208,26 @@ ColumnLayout {
         }
 
         Label {
-            visible: voices.problem !== ""
+            visible: AppVoices.problem !== ""
             Layout.fillWidth: true
-            text: voices.problem
-            color: theme.danger
+            text: AppVoices.problem
+            color: AppTheme.danger
             font.pixelSize: 12
             wrapMode: Text.Wrap
         }
 
-        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: theme.hairline }
+        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: AppTheme.hairline }
 
         SettingsRow {
             title: qsTr("Playback speed")
-            description: qsTr("%1×").arg(Number(narration.rate).toLocaleString(Qt.locale(), 'f', 2))
+            description: qsTr("%1×").arg(Number(AppNarration.rate).toLocaleString(Qt.locale(), 'f', 2))
             Slider {
                 width: 200
                 from: 0.75; to: 2.0; stepSize: 0.05
-                value: narration.rate
-                onMoved: narration.rate = Math.round(value * 20) / 20
+                Accessible.role: Accessible.Slider
+                Accessible.name: qsTr("Playback speed")
+                value: AppNarration.rate
+                onMoved: AppNarration.rate = Math.round(value * 20) / 20
             }
         }
         Flow {
@@ -212,123 +236,126 @@ ColumnLayout {
             Repeater {
                 model: [0.9, 1.0, 1.25, 1.5, 1.75]
                 delegate: TextButton {
+                    id: speedPreset
                     required property real modelData
                     size: "compact"
-                    primary: Math.abs(narration.rate - modelData) < 0.01
-                    text: Number(modelData).toLocaleString(Qt.locale(), 'f', (modelData === 1.25 || modelData === 1.75) ? 2 : 1) + "×"
-                    onClicked: narration.rate = modelData
+                    primary: Math.abs(AppNarration.rate - speedPreset.modelData) < 0.01
+                    text: Number(speedPreset.modelData).toLocaleString(Qt.locale(), 'f', (speedPreset.modelData === 1.25 || speedPreset.modelData === 1.75) ? 2 : 1) + "×"
+                    onClicked: AppNarration.rate = speedPreset.modelData
                 }
             }
         }
 
-        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: theme.hairline }
+        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: AppTheme.hairline }
 
         SettingsRow {
             title: qsTr("Delivery style")
-            description: qsTr("How expressively Gemini and style-capable voices read each scene. Built-in voices always read plainly.")
+            description: qsTr("How expressively style-capable cloud voices read each scene. Built-in voices always read plainly.")
             Segmented {
                 model: [{ value: "plain", label: qsTr("Plain") },
                         { value: "natural", label: qsTr("Natural") },
                         { value: "dramatic", label: qsTr("Dramatic") }]
-                current: narration.performance
-                onActivated: (value) => narration.performance = value
+                current: AppNarration.performance
+                onActivated: (value) => AppNarration.performance = value
             }
         }
 
         Rectangle {
-            visible: ai.hasKey
+            visible: AppAi.hasKey && AppAi.canSpeak
             Layout.fillWidth: true
             Layout.preferredHeight: 1
-            color: theme.hairline
+            color: AppTheme.hairline
         }
         SettingsRow {
-            visible: ai.hasKey
-            title: qsTr("Lower-cost Gemini voice")
-            description: qsTr("Use Gemini Flash Lite for narration to cut online listening cost roughly in half.")
+            visible: AppAi.hasKey && AppAi.canSpeak
+            title: qsTr("Lower-cost %1 voice").arg(AppAi.providerName)
+            description: qsTr("Use Gemini Flash Lite for narration — about a third cheaper than standard online voices.")
             Switch {
-                checked: narration.economy
-                onToggled: narration.economy = checked
+                Accessible.role: Accessible.CheckBox
+                Accessible.name: qsTr("Lower-cost voice")
+                checked: AppNarration.economy
+                onToggled: AppNarration.economy = checked
             }
         }
 
-        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: theme.hairline }
+        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: AppTheme.hairline }
 
         SettingsRow {
             title: qsTr("Default sleep timer")
-            description: narration.active && (narration.sleepSecondsLeft > 0 || narration.sleepAtChapterEnd)
-                         ? (narration.sleepAtChapterEnd
+            description: AppNarration.active && (AppNarration.sleepSecondsLeft > 0 || AppNarration.sleepAtChapterEnd)
+                         ? (AppNarration.sleepAtChapterEnd
                             ? qsTr("Active now: stopping at the end of this chapter.")
-                            : qsTr("Active now: %1 remaining (fades out gently in the final 10 seconds).").arg(page.formatCountdown(narration.sleepSecondsLeft)))
+                            : qsTr("Active now: %1 remaining (fades out gently in the final 10 seconds).").arg(page.formatCountdown(AppNarration.sleepSecondsLeft)))
                          : qsTr("Automatically arm a sleep timer whenever you start listening.")
             ComboBox {
                 width: 170
+                Accessible.role: Accessible.ComboBox
+                Accessible.name: qsTr("Default sleep timer")
                 model: page.sleepOptions.map(o => o.label)
                 currentIndex: Math.max(0, page.sleepOptions.findIndex(o => o.value === page.currentDefaultSleep))
                 onActivated: (index) => {
                     const picked = page.sleepOptions[index].value
                     page.setDefaultSleep(picked)
-                    if (narration.active) {
+                    if (AppNarration.active) {
                         if (picked === "off")
-                            narration.sleepIn(0)
+                            AppNarration.sleepIn(0)
                         else
-                            page.applyDefaultSleep()
+                            page.applyDefaultSleepNow()
                     }
                 }
             }
             TextButton {
-                visible: narration.active && (narration.sleepSecondsLeft > 0 || narration.sleepAtChapterEnd)
+                visible: AppNarration.active && (AppNarration.sleepSecondsLeft > 0 || AppNarration.sleepAtChapterEnd)
                 size: "compact"
                 ghost: true
                 text: qsTr("Stop timer")
-                onClicked: narration.sleepIn(0)
+                onClicked: AppNarration.sleepIn(0)
             }
         }
     }
 
     // --- 2. Built-in voices (Sherpa-ONNX / Kokoro / Pocket / Piper) --------
     SettingsCard {
-        visible: voicePacks.supported
+        visible: AppVoicePacks.supported
         title: qsTr("Built-in voices")
         glyph: Icons.computer
-        glyphColor: theme.positive
+        glyphColor: AppTheme.positive
         description: qsTr("Run privately on this computer without an API key or internet connection.")
         headerExtra: Badge {
             showDot: true
-            where: voicePacks.engineInstalled ? "local" : "none"
-            text: voicePacks.engineInstalled
-                  ? qsTr("Sherpa-ONNX %1").arg(voicePacks.engineVersion)
+            where: AppVoicePacks.engineInstalled ? "local" : "none"
+            text: AppVoicePacks.engineInstalled
+                  ? qsTr("Sherpa-ONNX %1").arg(AppVoicePacks.engineVersion)
                   : qsTr("Not installed")
         }
 
-        // Engine runtime details when installed.
         Label {
-            visible: voicePacks.engineInstalled
+            visible: AppVoicePacks.engineInstalled
             Layout.fillWidth: true
             text: {
                 const parts = [
-                    qsTr("%1 voices ready").arg(voicePacks.installedVoiceCount),
-                    qsTr("%1 CPU threads").arg(localSpeech.threads),
-                    Format.size(voicePacks.megabytes * 1024 * 1024, Qt.locale())
+                    qsTr("%1 voices ready").arg(AppVoicePacks.installedVoiceCount),
+                    qsTr("%1 CPU threads").arg(AppLocalSpeech.threads),
+                    Format.size(AppVoicePacks.megabytes * 1024 * 1024, Qt.locale())
                 ]
-                if (localSpeech.averageSpeed > 0)
-                    parts.push(qsTr("%1× real time").arg(Number(localSpeech.averageSpeed).toLocaleString(Qt.locale(), 'f', 1)))
+                if (AppLocalSpeech.averageSpeed > 0)
+                    parts.push(qsTr("%1× real time").arg(Number(AppLocalSpeech.averageSpeed).toLocaleString(Qt.locale(), 'f', 1)))
                 return parts.join(" · ")
             }
-            color: theme.ink3
+            color: AppTheme.ink3
             font.pixelSize: 12
             font.features: ({ "tnum": 1 })
             wrapMode: Text.Wrap
         }
 
-        // Active download banner with real progress and Cancel.
         Rectangle {
-            visible: voicePacks.busy
+            visible: AppVoicePacks.busy
             Layout.fillWidth: true
             implicitHeight: dlCol.implicitHeight + 20
-            radius: Ui.radius(8, theme.radius)
-            color: theme.accentSoft
+            radius: Ui.radius(8, AppTheme.radius)
+            color: AppTheme.accentSoft
             border.width: 1
-            border.color: Ui.tint(theme.accent, 0.25)
+            border.color: Ui.tint(AppTheme.accent, 0.25)
 
             ColumnLayout {
                 id: dlCol
@@ -341,44 +368,32 @@ ColumnLayout {
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 8
-                    BusyIndicator {
-                        running: voicePacks.busy
-                        implicitWidth: 14
-                        implicitHeight: 14
-                    }
+                    BusyIndicator { running: AppVoicePacks.busy; implicitWidth: 14; implicitHeight: 14 }
                     Label {
                         Layout.fillWidth: true
-                        text: voicePacks.installing !== ""
-                              ? qsTr("Downloading %1… %2%").arg(voicePacks.installing).arg(Math.round(voicePacks.progress * 100))
+                        text: AppVoicePacks.installing !== ""
+                              ? qsTr("Downloading %1… %2%").arg(AppVoicePacks.installing).arg(Math.round(AppVoicePacks.progress * 100))
                               : qsTr("Installing voice pack…")
-                        color: theme.ink1
+                        color: AppTheme.ink1
                         font.pixelSize: 12
                         font.weight: Font.Medium
                         elide: Text.ElideRight
                     }
-                    TextButton {
-                        size: "compact"
-                        text: qsTr("Cancel")
-                        onClicked: voicePacks.cancel()
-                    }
+                    TextButton { size: "compact"; text: qsTr("Cancel"); onClicked: AppVoicePacks.cancel() }
                 }
-                ProgressBar {
-                    Layout.fillWidth: true
-                    value: voicePacks.progress
-                }
+                ProgressBar { Layout.fillWidth: true; value: AppVoicePacks.progress }
             }
         }
 
         Label {
-            visible: voicePacks.problem !== ""
+            visible: AppVoicePacks.problem !== ""
             Layout.fillWidth: true
-            text: voicePacks.problem
-            color: theme.danger
+            text: AppVoicePacks.problem
+            color: AppTheme.danger
             font.pixelSize: 12
             wrapMode: Text.Wrap
         }
 
-        // Installed packs list.
         Repeater {
             model: page.installedPacks
             delegate: ColumnLayout {
@@ -400,7 +415,7 @@ ColumnLayout {
                     visible: packEntry.index > 0
                     Layout.fillWidth: true
                     Layout.preferredHeight: 1
-                    color: theme.hairline
+                    color: AppTheme.hairline
                 }
 
                 RowLayout {
@@ -413,7 +428,7 @@ ColumnLayout {
                         Label {
                             Layout.fillWidth: true
                             text: packEntry.modelData.title
-                            color: theme.ink1
+                            color: AppTheme.ink1
                             font.pixelSize: 13
                             font.weight: Font.Medium
                             elide: Text.ElideRight
@@ -429,7 +444,7 @@ ColumnLayout {
                                 return parts.join(" · ")
                             }
                             visible: text !== ""
-                            color: theme.ink4
+                            color: AppTheme.ink4
                             font.pixelSize: 11
                             elide: Text.ElideRight
                         }
@@ -437,38 +452,40 @@ ColumnLayout {
 
                     Label {
                         text: Format.size((packEntry.modelData.megabytes || 0) * 1024 * 1024, Qt.locale())
-                        color: theme.ink3
+                        color: AppTheme.ink3
                         font.pixelSize: 12
                         font.features: ({ "tnum": 1 })
                     }
 
                     TextButton {
                         size: "compact"
-                        enabled: !voicePacks.busy
+                        enabled: !AppVoicePacks.busy
                         text: packEntry.confirming ? qsTr("Remove?") : qsTr("Remove")
+                        Accessible.role: Accessible.Button
+                        Accessible.name: packEntry.confirming ? qsTr("Confirm remove %1").arg(packEntry.modelData.title) : qsTr("Remove %1").arg(packEntry.modelData.title)
                         onClicked: {
                             if (!packEntry.confirming) {
                                 packEntry.confirming = true
                                 return
                             }
                             packEntry.confirming = false
-                            if (voices.previewing !== "")
-                                voices.stopPreview()
-                            if (narration.active && narration.voice.startsWith("builtin:"))
-                                narration.stop()
+                            if (AppVoices.previewing !== "")
+                                AppVoices.stopPreview()
+                            if (AppNarration.active && AppNarration.voice.startsWith("builtin:"))
+                                AppNarration.stop()
                             const removedTitle = packEntry.modelData.title
-                            voicePacks.remove(packEntry.modelData.id)
-                            toast.show(qsTr("Removed %1").arg(removedTitle))
+                            AppVoicePacks.remove(packEntry.modelData.id)
+                            page.showToast(qsTr("Removed %1").arg(removedTitle))
                         }
                     }
                 }
             }
         }
 
-        // Featured downloadable voice packs not yet installed.
         ColumnLayout {
+            id: catalogWrap
             readonly property var pendingPacks: page.downloadablePacks.filter(p => !p.installed)
-            visible: pendingPacks.length > 0
+            visible: catalogWrap.pendingPacks.length > 0
             Layout.fillWidth: true
             spacing: 8
 
@@ -476,11 +493,11 @@ ColumnLayout {
                 visible: page.installedPacks.length > 0
                 Layout.fillWidth: true
                 Layout.preferredHeight: 1
-                color: theme.hairline
+                color: AppTheme.hairline
             }
 
             Repeater {
-                model: parent.pendingPacks
+                model: catalogWrap.pendingPacks
                 delegate: ColumnLayout {
                     id: catalogEntry
                     required property var modelData
@@ -492,7 +509,7 @@ ColumnLayout {
                         visible: catalogEntry.index > 0
                         Layout.fillWidth: true
                         Layout.preferredHeight: 1
-                        color: theme.hairline
+                        color: AppTheme.hairline
                     }
 
                     RowLayout {
@@ -505,7 +522,7 @@ ColumnLayout {
                             Label {
                                 Layout.fillWidth: true
                                 text: catalogEntry.modelData.title
-                                color: theme.ink1
+                                color: AppTheme.ink1
                                 font.pixelSize: 13
                                 font.weight: Font.Medium
                                 elide: Text.ElideRight
@@ -515,7 +532,7 @@ ColumnLayout {
                                 text: qsTr("%1 voices · %2 download")
                                       .arg(catalogEntry.modelData.voiceCount)
                                       .arg(Format.size(catalogEntry.modelData.bytes, Qt.locale()))
-                                color: theme.ink3
+                                color: AppTheme.ink3
                                 font.pixelSize: 11
                                 elide: Text.ElideRight
                             }
@@ -525,9 +542,11 @@ ColumnLayout {
                             size: "compact"
                             primary: page.installedPacks.length === 0 && catalogEntry.modelData.kind === "kokoro"
                             glyph: Icons.download
-                            enabled: !voicePacks.busy
+                            enabled: !AppVoicePacks.busy
                             text: qsTr("Download")
-                            onClicked: voicePacks.installPack(catalogEntry.modelData.id)
+                            Accessible.role: Accessible.Button
+                            Accessible.name: qsTr("Download %1").arg(catalogEntry.modelData.title)
+                            onClicked: AppVoicePacks.installPack(catalogEntry.modelData.id)
                         }
                     }
                 }
@@ -537,94 +556,98 @@ ColumnLayout {
         Label {
             Layout.fillWidth: true
             text: qsTr("Individual Piper voices for 40+ more languages can be downloaded on demand in Narrator (V) while reading.")
-            color: theme.ink4
+            color: AppTheme.ink4
             font.pixelSize: 11
             wrapMode: Text.Wrap
             lineHeight: 1.35
         }
     }
 
-    // --- 3. Studio & Audiobook export --------------------------------------
+    // --- 3. Studio, Offline Pre-Download & Audiobook export ----------------
     SettingsCard {
         title: qsTr("Studio & audiobooks")
         glyph: Icons.disc
-        description: qsTr("Local Studio voice servers and M4B audiobook export settings.")
+        description: qsTr("Pre-download chapters for offline listening and export chaptered M4B audiobooks from the Narrator panel (V) while reading, or from any book's Details drawer.")
 
         SettingsRow {
-            readonly property bool studioConnected: ai.localSpeechModel !== ""
+            id: studioRow
+            readonly property bool studioConnected: AppAi.localSpeechModel !== ""
             title: qsTr("Studio voice server")
-            description: studioConnected
+            description: studioRow.studioConnected
                          ? qsTr("Connected to %1 (%2) · %3 Studio voices available.")
-                               .arg(ai.localName).arg(ai.localSpeechModel).arg(voices.studioVoices.length)
+                               .arg(AppAi.localName).arg(AppAi.localSpeechModel).arg(AppVoices.studioVoices.length)
                          : qsTr("Connect an OpenAI-compatible local speech server in Settings › Intelligence for Studio voices.")
             TextButton {
-                visible: ai.localSpeechModel !== ""
+                visible: AppAi.localSpeechModel !== ""
                 size: "compact"
                 text: qsTr("Refresh")
                 onClicked: {
-                    voices.loadStudioVoices()
-                    toast.show(qsTr("Refreshed Studio voices"))
+                    AppVoices.loadStudioVoices()
+                    page.showToast(qsTr("Refreshed Studio voices"))
                 }
             }
             TextButton {
                 size: "compact"
-                ghost: ai.localSpeechModel !== ""
-                text: ai.localSpeechModel !== "" ? qsTr("Configure…") : qsTr("Set up…")
-                onClicked: settingsView.show("intelligence")
+                ghost: AppAi.localSpeechModel !== ""
+                text: AppAi.localSpeechModel !== "" ? qsTr("Configure…") : qsTr("Set up…")
+                onClicked: page.openPageRequested("intelligence")
             }
         }
 
-        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: theme.hairline }
+        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: AppTheme.hairline }
 
         SettingsRow {
             title: qsTr("Audiobook export folder")
             description: {
-                const folder = audioCache.audiobookFolder.replace(/^\/home\/[^/]+/, "~")
-                if (!audioCache.ffmpegAvailable)
+                const folder = AppAudioCache.audiobookFolder.replace(/^\/home\/[^/]+/, "~")
+                if (!AppAudioCache.ffmpegAvailable)
                     return qsTr("%1 · ffmpeg not found on PATH (install ffmpeg to save M4B audiobooks).").arg(folder)
                 return qsTr("Saved M4B files with chapter markers go to %1 · ffmpeg ready.").arg(folder)
             }
             Badge {
                 anchors.verticalCenter: parent.verticalCenter
                 showDot: true
-                where: audioCache.ffmpegAvailable ? "local" : "cloud"
-                text: audioCache.ffmpegAvailable ? qsTr("ffmpeg ready") : qsTr("ffmpeg missing")
+                where: AppAudioCache.ffmpegAvailable ? "local" : "cloud"
+                text: AppAudioCache.ffmpegAvailable ? qsTr("ffmpeg ready") : qsTr("ffmpeg missing")
             }
             TextButton {
                 size: "compact"
                 text: qsTr("Open folder")
-                onClicked: audioCache.openAudiobookFolder()
+                Accessible.role: Accessible.Button
+                Accessible.name: qsTr("Open audiobook export folder")
+                onClicked: AppAudioCache.openAudiobookFolder()
             }
         }
 
-        // Live export progress when an audiobook is currently building.
         ColumnLayout {
-            visible: audiobook.busy
+            visible: AppAudiobook.busy
             Layout.fillWidth: true
             spacing: 6
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 8
-                BusyIndicator {
-                    running: audiobook.busy
-                    implicitWidth: 14
-                    implicitHeight: 14
-                }
+                BusyIndicator { running: AppAudiobook.busy; implicitWidth: 14; implicitHeight: 14 }
                 Label {
                     Layout.fillWidth: true
-                    text: qsTr("Exporting M4B audiobook… %1%").arg(Math.round(audiobook.progress * 100))
-                    color: theme.ink2
+                    text: qsTr("Exporting M4B audiobook… %1%").arg(Math.round(AppAudiobook.progress * 100))
+                    color: AppTheme.ink2
                     font.pixelSize: 12
                 }
-                TextButton {
-                    size: "compact"
-                    text: qsTr("Cancel")
-                    onClicked: audiobook.cancel()
-                }
+                TextButton { size: "compact"; text: qsTr("Cancel"); onClicked: AppAudiobook.cancel() }
             }
-            ProgressBar {
-                Layout.fillWidth: true
-                value: audiobook.progress
+            ProgressBar { Layout.fillWidth: true; value: AppAudiobook.progress }
+        }
+
+        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: AppTheme.hairline }
+
+        SettingsRow {
+            title: qsTr("Full cast narration (Labs)")
+            description: qsTr("Opt-in: assign distinct voices to characters in Narrator (V). Off by default.")
+            Switch {
+                Accessible.role: Accessible.CheckBox
+                Accessible.name: qsTr("Enable full cast narration")
+                checked: labsPrefs.fullCast
+                onToggled: labsPrefs.fullCast = checked
             }
         }
     }
@@ -637,7 +660,7 @@ ColumnLayout {
         description: qsTr("Narration is cached on disk so chapters heard once replay instantly and cost nothing the second time.")
 
         property bool confirmingClear: false
-        readonly property bool hasCachedAudio: audioCache.clipCount > 0 || audioCache.megabytes > 0
+        readonly property bool hasCachedAudio: AppAudioCache.clipCount > 0 || AppAudioCache.megabytes > 0
 
         Timer {
             running: cacheCard.confirmingClear
@@ -646,19 +669,19 @@ ColumnLayout {
         }
 
         SettingsRow {
-            title: audioCache.clearing
+            title: AppAudioCache.clearing
                    ? qsTr("Clearing audio cache…")
                    : cacheCard.hasCachedAudio
                    ? qsTr("%1 kept on disk (%2 clips)")
-                         .arg(Format.size(audioCache.megabytes * 1024 * 1024, Qt.locale()))
-                         .arg(audioCache.clipCount.toLocaleString(Qt.locale(), 'f', 0))
+                         .arg(Format.size(AppAudioCache.megabytes * 1024 * 1024, Qt.locale()))
+                         .arg(AppAudioCache.clipCount.toLocaleString(Qt.locale(), 'f', 0))
                    : qsTr("No audio kept")
             description: cacheCard.hasCachedAudio
                          ? qsTr("Clearing removes cached clips; saved M4B audiobooks in %1 stay untouched.")
-                               .arg(audioCache.audiobookFolder.replace(/^\/home\/[^/]+/, "~"))
+                               .arg(AppAudioCache.audiobookFolder.replace(/^\/home\/[^/]+/, "~"))
                          : ""
             BusyIndicator {
-                visible: audioCache.clearing
+                visible: AppAudioCache.clearing
                 running: visible
                 anchors.verticalCenter: parent.verticalCenter
                 implicitWidth: 16
@@ -666,16 +689,18 @@ ColumnLayout {
             }
             TextButton {
                 size: "compact"
-                enabled: cacheCard.hasCachedAudio && !audioCache.clearing
+                enabled: cacheCard.hasCachedAudio && !AppAudioCache.clearing
                 text: cacheCard.confirmingClear ? qsTr("Clear cache?") : qsTr("Clear")
+                Accessible.role: Accessible.Button
+                Accessible.name: cacheCard.confirmingClear ? qsTr("Confirm clear audio cache") : qsTr("Clear audio cache")
                 onClicked: {
                     if (!cacheCard.confirmingClear) {
                         cacheCard.confirmingClear = true
                         return
                     }
                     cacheCard.confirmingClear = false
-                    audioCache.clear()
-                    toast.show(qsTr("Audio cache cleared"))
+                    AppAudioCache.clear()
+                    page.showToast(qsTr("Audio cache cleared"))
                 }
             }
         }

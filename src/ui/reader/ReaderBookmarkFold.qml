@@ -1,6 +1,9 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Shapes
+import ClothboundCore
 
 import "../components/Ui.js" as Ui
 
@@ -19,7 +22,7 @@ Item {
 
     property real fold: bookmarked ? 1 : (earHover.hovered ? 0.55 : 0)
     Behavior on fold {
-        enabled: !theme.reducedMotion
+        enabled: !AppTheme.reducedMotion
         NumberAnimation { duration: 160; easing.type: Easing.OutCubic }
     }
 
@@ -34,6 +37,7 @@ Item {
 
     Accessible.role: Accessible.Button
     Accessible.name: bookmarked ? qsTr("Remove bookmark") : qsTr("Bookmark this page")
+    Accessible.checked: bookmarked
 
     HoverHandler { id: earHover; cursorShape: Qt.PointingHandCursor }
     TapHandler { onTapped: pageFold.toggled() }

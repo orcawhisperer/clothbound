@@ -1,278 +1,166 @@
+pragma ComponentBehavior: Bound
+
 import QtCore
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import ClothboundCore
 import "../components"
 
 import "../components/Icons.js" as Icons
 import "../components/Ui.js" as Ui
 
-// Settings › Intelligence (06_intelligence): responsive two-column workspace.
-// Left: 3-card "Where it runs" preset picker + 7-row "Feature by feature"
-// table (with expandable 10-feature advanced routing). Right: compact Google
-// Gemini (key + test + monthly budget sheet) and This computer (WhereItRuns).
+// Settings › Intelligence: Cloud AI (OpenAI, Anthropic, Gemini, OpenRouter),
+// per-feature routing, local inference (WhereItRuns), Labs, and MCP.
 ColumnLayout {
     id: page
 
-    spacing: 20
-
-    Settings {
-        id: mcpSettings
-        location: settingsUrl
-        category: "ai"
-        property bool mcpEnabled: true
-    }
-
+    property var toastHost: null
     property bool replacing: false
     property bool showKeyText: false
     property bool confirmingRemoveKey: false
-    property bool confirmingResetUsage: false
     property bool advancedRouting: false
-    readonly property bool askingForKey: !ai.hasKey || replacing
-    readonly property bool twoColumns: width >= 760
-    readonly property bool budgetOpen: budgetSheet.open
+
+    readonly property bool askingForKey: !AppAi.hasKey || page.replacing
+    readonly property bool twoColumns: page.width >= 760
+    readonly property bool budgetOpen: budgetLoader.wantOpen || !!(budgetLoader.instance && budgetLoader.instance.open)
+    readonly property var activeProvider: {
+        const list = AppAi.cloudProviders || []
+        for (let i = 0; i < list.length; ++i)
+            if (list[i].id === AppAi.cloudProvider)
+                return list[i]
+        return list.length > 0 ? list[0] : ({ id: AppAi.cloudProvider, name: AppAi.providerName, consoleUrl: "", defaultModel: "", supportsImages: false, supportsSpeech: false })
+    }
     readonly property string mcpCommandPath: "clothbound-mcp"
-    readonly property string flatpakId: (systemCheck.machine && systemCheck.machine.sandbox)
-                                      ? String(systemCheck.machine.sandbox) : ""
-    readonly property string mcpDisplayCommand: flatpakId.length > 0
-                                              ? "flatpak run --command=clothbound-mcp " + flatpakId
-                                              : mcpCommandPath
+    readonly property string flatpakId: (AppSystemCheck.machine && AppSystemCheck.machine.sandbox) ? String(AppSystemCheck.machine.sandbox) : ""
+    readonly property string mcpDisplayCommand: page.flatpakId.length > 0 ? "flatpak run --command=clothbound-mcp " + page.flatpakId : page.mcpCommandPath
+
+    spacing: 20
+
+    Settings { id: mcpSettings; location: AppRuntime.settingsUrl; category: "ai"; property bool mcpEnabled: true }
+    Timer { running: page.confirmingRemoveKey; interval: 4000; onTriggered: page.confirmingRemoveKey = false }
+
     function mcpConfigJson() {
-        if (flatpakId.length > 0) {
-            return JSON.stringify({
-                mcpServers: {
-                    clothbound: {
-                        command: "flatpak",
-                        args: ["run", "--command=clothbound-mcp", flatpakId]
-                    }
-                }
-            }, null, 2)
-        }
+        if (page.flatpakId.length > 0)
+            return JSON.stringify({ mcpServers: { clothbound: { command: "flatpak", args: ["run", "--command=clothbound-mcp", page.flatpakId] } } }, null, 2)
         return JSON.stringify({
             mcpServers: {
                 clothbound: {
-                    command: mcpCommandPath,
+                    command: page.mcpCommandPath,
                     args: []
                 }
             }
         }, null, 2)
     }
-
-    Timer {
-        running: page.confirmingRemoveKey
-        interval: 4000
-        onTriggered: page.confirmingRemoveKey = false
-    }
-    Timer {
-        running: page.confirmingResetUsage
-        interval: 4000
-        onTriggered: page.confirmingResetUsage = false
-    }
-
-    function closeBudget() { budgetSheet.close() }
+    function closeBudget() { budgetLoader.closeSheet() }
     function cancelReplace() {
-        replacing = false
-        showKeyText = false
-        confirmingRemoveKey = false
+        page.replacing = false; page.showKeyText = false; page.confirmingRemoveKey = false
         keyInput.text = ""
     }
-    onVisibleChanged: if (!visible && budgetSheet.open) budgetSheet.close()
+    onVisibleChanged: if (!page.visible && page.budgetOpen) page.closeBudget()
 
-    // Called when the page is shown: fresh status for both sides.
     function prepare() {
-        keyInput.text = ""
-        replacing = false
-        showKeyText = false
-        confirmingRemoveKey = false
-        if (ai.hasKey && !ai.connected && !ai.checking && !ai.checkFailed)
-            ai.check()
-        if (!ai.localServers.length && !ai.findingLocal)
-            ai.findLocal()
-        localSetup.refresh()
-        systemCheck.refresh()
+        keyInput.text = ""; modelInput.text = AppAi.cloudModel
+        page.replacing = false; page.showKeyText = false; page.confirmingRemoveKey = false
+        if (AppAi.hasKey && !AppAi.connected && !AppAi.checking && !AppAi.checkFailed) AppAi.check()
+        if (!AppAi.localServers.length && !AppAi.findingLocal) AppAi.findLocal()
+        AppLocalSetup.refresh(); AppSystemCheck.refresh()
     }
-    function save() {
-        if (keyInput.text.trim() !== "")
-            ai.setKey(keyInput.text)
+    function save() { if (keyInput.text.trim() !== "") AppAi.setKeyFor(AppAi.cloudProvider, keyInput.text) }
+    function commitModel() {
+        const clean = modelInput.text.trim()
+        if (clean !== AppAi.cloudModel) AppAi.cloudModel = clean
     }
-    function money(value) { return Number(value).toLocaleCurrencyString(Qt.locale("en_US"), "$") }
+    function money(v) { return Number(v).toLocaleCurrencyString(Qt.locale("en_US"), "$") }
+    function hostLabel(url) { return String(url || "").replace(/^https?:\/\//, "") }
     function formatCents(dollars) {
-        const value = Number(dollars) || 0
-        if (value < 0.01)
-            return qsTr("less than 1¢")
-        if (value < 1.0)
-            return qsTr("%1¢").arg(Math.max(1, Math.round(value * 100)))
-        return money(value)
+        const v = Number(dollars) || 0
+        if (v < 0.01) return qsTr("less than 1¢")
+        return v < 1.0 ? qsTr("%1¢").arg(Math.max(1, Math.round(v * 100))) : page.money(v)
     }
-    // Honest route for Narration (depends on installed local voices / Studio / Gemini).
     function narrationRoute() {
-        const hasBuiltin = voicePacks.engineInstalled && voicePacks.installedVoiceCount > 0
-        const hasStudio = ai.localSpeechModel !== ""
+        const hasBuiltin = AppVoicePacks.engineInstalled && AppVoicePacks.installedVoiceCount > 0
+        const hasStudio = AppAi.localSpeechModel !== ""
         const hasLocalVoice = hasBuiltin || hasStudio
-        if (ai.preset === "local") {
-            if (!hasLocalVoice)
-                return "none"
-            return (hasStudio && !hasBuiltin && !ai.localIsLoopback) ? "remoteLocal" : "local"
-        }
-        if (ai.hasKey)
-            return "cloud"
-        if (!hasLocalVoice)
-            return "none"
-        return (hasStudio && !hasBuiltin && !ai.localIsLoopback) ? "remoteLocal" : "local"
+        if (AppAi.preset !== "local" && AppAi.hasKey && AppAi.canSpeak) return "cloud"
+        if (!hasLocalVoice) return "none"
+        return (hasStudio && !hasBuiltin && !AppAi.localIsLoopback) ? "remoteLocal" : "local"
     }
-    // Resolve a grouped feature row's effective route ("local", "remoteLocal", "cloud", "mixed", or "none").
     function groupRoute(ids) {
-        void(ai.overrideCount); void(ai.preset); void(ai.hasKey); void(ai.hasLocal)
-        void(ai.localUrl); void(ai.localEmbeddingModel); void(ai.localSpeechModel)
-        void(voicePacks.engineInstalled); void(voicePacks.installedVoiceCount)
-        if (!ids || ids.length === 0)
-            return narrationRoute()
-        let seenLocal = false
-        let seenCloud = false
-        let seenNone = false
+        void(AppAi.overrideCount); void(AppAi.preset); void(AppAi.hasKey); void(AppAi.hasLocal)
+        void(AppAi.localUrl); void(AppAi.localEmbeddingModel); void(AppAi.localSpeechModel); void(AppAi.canSpeak)
+        void(AppVoicePacks.engineInstalled); void(AppVoicePacks.installedVoiceCount)
+        if (!ids || ids.length === 0) return page.narrationRoute()
+        let seenLocal = false, seenCloud = false, seenNone = false
         for (let i = 0; i < ids.length; ++i) {
-            const r = ai.routeFor(ids[i])
-            if (r === "local") seenLocal = true
-            else if (r === "cloud") seenCloud = true
-            else seenNone = true
+            const r = AppAi.routeFor(ids[i])
+            if (r === "local") seenLocal = true; else if (r === "cloud") seenCloud = true; else seenNone = true
         }
-        const kinds = (seenLocal ? 1 : 0) + (seenCloud ? 1 : 0) + (seenNone ? 1 : 0)
-        if (kinds > 1)
-            return "mixed"
-        if (seenLocal)
-            return ai.localIsLoopback ? "local" : "remoteLocal"
-        if (seenCloud)
-            return "cloud"
-        return "none"
+        if ((seenLocal ? 1 : 0) + (seenCloud ? 1 : 0) + (seenNone ? 1 : 0) > 1) return "mixed"
+        if (seenLocal) return AppAi.localIsLoopback ? "local" : "remoteLocal"
+        return seenCloud ? "cloud" : "none"
     }
     function groupOverride(ids) {
-        void(ai.overrideCount); void(ai.preset)
-        if (!ids || ids.length === 0)
-            return ""
-        const first = ai.overrideFor(ids[0])
-        for (let i = 1; i < ids.length; ++i)
-            if (ai.overrideFor(ids[i]) !== first)
-                return "mixed"
+        void(AppAi.overrideCount); void(AppAi.preset)
+        if (!ids || ids.length === 0) return ""
+        const first = AppAi.overrideFor(ids[0])
+        for (let i = 1; i < ids.length; ++i) if (AppAi.overrideFor(ids[i]) !== first) return "mixed"
         return first
     }
-    function setGroupOverride(ids, route) {
-        for (let i = 0; i < ids.length; ++i)
-            ai.setOverride(ids[i], route)
-    }
-    function routePillWhere(route) {
-        if (route === "local")
-            return "local"
-        if (route === "cloud" || route === "remoteLocal")
-            return "cloud"
-        return "none"
-    }
+    function setGroupOverride(ids, route) { for (let i = 0; i < ids.length; ++i) AppAi.setOverride(ids[i], route) }
+    function routePillWhere(route) { return route === "local" ? "local" : (route === "cloud" || route === "remoteLocal") ? "cloud" : "none" }
     function routePillLabel(route) {
         if (route === "mixed") return qsTr("Mixed")
         if (route === "local") return qsTr("This computer")
         if (route === "remoteLocal") return qsTr("Your server")
-        if (route === "cloud") return qsTr("Gemini")
-        return qsTr("Unavailable")
+        return route === "cloud" ? AppAi.providerName : qsTr("Unavailable")
     }
 
     Connections {
-        target: ai
-        function onKeyChecked(ok, message) {
-            if (ok) {
-                page.replacing = false
-                page.showKeyText = false
-                page.confirmingRemoveKey = false
-                keyInput.text = ""
-            }
-        }
+        target: AppAi
+        function onKeyChecked(ok, message) { void(message); if (ok) page.cancelReplace() }
+        function onChanged() { if (!modelInput.activeFocus) modelInput.text = AppAi.cloudModel }
     }
 
-    // Declarative radio card (never uses checkable/autoExclusive so programmatic
-    // ai.preset updates from LocalSetup or CLI always keep selection in sync).
     component PresetCard: AbstractButton {
         id: presetCard
         property string title
         property string description
         property bool recommended: false
         property bool selected: false
-
-        hoverEnabled: true
-        focusPolicy: Qt.TabFocus
+        hoverEnabled: true; focusPolicy: Qt.TabFocus
         implicitHeight: presetContent.implicitHeight + 28
-        Accessible.role: Accessible.RadioButton
-        Accessible.name: title
-        Accessible.description: description
-        Accessible.checked: selected
+        Accessible.role: Accessible.RadioButton; Accessible.name: presetCard.title
+        Accessible.description: presetCard.description; Accessible.checked: presetCard.selected
         HoverHandler { cursorShape: Qt.PointingHandCursor }
-
         background: Rectangle {
-            radius: Ui.radius(10, theme.radius)
-            color: presetCard.selected ? Ui.tint(theme.accent, 0.10)
-                 : presetCard.hovered ? Ui.tint(theme.ink1, 0.05) : Ui.tint(theme.ink1, 0.03)
+            radius: Ui.radius(10, AppTheme.radius)
+            color: presetCard.selected ? Ui.tint(AppTheme.accent, 0.10) : presetCard.hovered ? Ui.tint(AppTheme.ink1, 0.05) : Ui.tint(AppTheme.ink1, 0.03)
             border.width: presetCard.selected ? 1.5 : 1
-            border.color: presetCard.selected ? Ui.tint(theme.accent, 0.65) : Ui.tint(theme.ink1, 0.08)
-            Behavior on color { ColorAnimation { duration: theme.reducedMotion ? 0 : 100 } }
-
+            border.color: presetCard.selected ? Ui.tint(AppTheme.accent, 0.65) : Ui.tint(AppTheme.ink1, 0.08)
+            Behavior on color { ColorAnimation { duration: AppTheme.reducedMotion ? 0 : 100 } }
             Rectangle {
-                anchors.fill: parent
-                anchors.margins: -3
-                visible: presetCard.visualFocus
-                radius: Ui.radius(13, theme.radius)
-                color: "transparent"
-                border.width: 2
-                border.color: theme.accent
+                anchors.fill: parent; anchors.margins: -3; visible: presetCard.visualFocus
+                radius: Ui.radius(13, AppTheme.radius); color: "transparent"; border.width: 2; border.color: AppTheme.accent
             }
         }
-
         contentItem: ColumnLayout {
             id: presetContent
-            anchors.fill: parent
-            anchors.margins: 14
-            spacing: 6
-
+            anchors.fill: parent; anchors.margins: 14; spacing: 6
             RowLayout {
-                Layout.fillWidth: true
-                spacing: 8
-
+                Layout.fillWidth: true; spacing: 8
                 Rectangle {
-                    Layout.preferredWidth: 16
-                    Layout.preferredHeight: 16
-                    radius: 8
-                    color: "transparent"
+                    Layout.preferredWidth: 16; Layout.preferredHeight: 16; radius: 8; color: "transparent"
                     border.width: presetCard.selected ? 5 : 1.5
-                    border.color: presetCard.selected ? theme.accent : theme.ink4
+                    border.color: presetCard.selected ? AppTheme.accent : AppTheme.ink4
                 }
-                Label {
-                    Layout.fillWidth: true
-                    text: presetCard.title
-                    color: theme.ink1
-                    font.pixelSize: 13
-                    font.weight: Font.DemiBold
-                    elide: Text.ElideRight
-                }
+                Label { Layout.fillWidth: true; text: presetCard.title; color: AppTheme.ink1; font.pixelSize: 13; font.weight: Font.DemiBold; elide: Text.ElideRight }
                 Rectangle {
-                    visible: presetCard.recommended
-                    implicitHeight: 18
-                    implicitWidth: recLabel.implicitWidth + 12
-                    radius: 9
-                    color: theme.accentSoft
-                    Label {
-                        id: recLabel
-                        anchors.centerIn: parent
-                        text: qsTr("Recommended")
-                        color: theme.accentInk
-                        font.pixelSize: 10
-                        font.weight: Font.DemiBold
-                    }
+                    visible: presetCard.recommended; implicitHeight: 18; implicitWidth: recLabel.implicitWidth + 12; radius: 9; color: AppTheme.accentSoft
+                    Label { id: recLabel; anchors.centerIn: parent; text: qsTr("Recommended"); color: AppTheme.accentInk; font.pixelSize: 10; font.weight: Font.DemiBold }
                 }
             }
-            Label {
-                Layout.fillWidth: true
-                text: presetCard.description
-                color: theme.ink3
-                font.pixelSize: 12
-                lineHeight: 1.45
-                wrapMode: Text.Wrap
-            }
+            Label { Layout.fillWidth: true; text: presetCard.description; color: AppTheme.ink3; font.pixelSize: 12; lineHeight: 1.45; wrapMode: Text.Wrap }
         }
     }
 
@@ -280,142 +168,67 @@ ColumnLayout {
     GridLayout {
         Layout.fillWidth: true
         columns: page.twoColumns ? 2 : 1
-        columnSpacing: 24
-        rowSpacing: 22
+        columnSpacing: 24; rowSpacing: 22
 
         // --- Left column: Where it runs + Feature by feature ---------------
         ColumnLayout {
-            Layout.fillWidth: true
-            Layout.alignment: Qt.AlignTop
-            spacing: 22
+            Layout.fillWidth: true; Layout.alignment: Qt.AlignTop; spacing: 22
 
-            // 1. Where it runs (3 radio cards)
             ColumnLayout {
-                Layout.fillWidth: true
-                spacing: 10
-
-                Label {
-                    text: qsTr("Where it runs")
-                    color: theme.ink2
-                    font.pixelSize: 13
-                    font.weight: Font.DemiBold
-                }
-
+                Layout.fillWidth: true; spacing: 10
+                Label { text: qsTr("Where it runs"); color: AppTheme.ink2; font.pixelSize: 13; font.weight: Font.DemiBold }
                 GridLayout {
-                    Layout.fillWidth: true
-                    columns: page.width >= 520 ? 3 : 1
-                    columnSpacing: 10
-                    rowSpacing: 10
-
+                    Layout.fillWidth: true; columns: page.width >= 520 ? 3 : 1; columnSpacing: 10; rowSpacing: 10
                     PresetCard {
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        title: qsTr("Cloud")
-                        description: qsTr("Gemini does everything. Best quality; costs a little.")
-                        selected: ai.preset === "cloud"
-                        onClicked: ai.preset = "cloud"
+                        Layout.fillWidth: true; Layout.fillHeight: true; title: qsTr("Cloud")
+                        description: qsTr("%1 does everything. Best quality; costs a little.").arg(AppAi.providerName)
+                        selected: AppAi.preset === "cloud"; onClicked: AppAi.preset = "cloud"
                     }
                     PresetCard {
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        title: qsTr("Hybrid")
-                        description: qsTr("Quick things here, careful things with Gemini. Offline falls back here.")
-                        recommended: true
-                        selected: ai.preset === "hybrid"
-                        onClicked: ai.preset = "hybrid"
+                        Layout.fillWidth: true; Layout.fillHeight: true; title: qsTr("Hybrid"); recommended: true
+                        description: qsTr("Quick things here, careful things with %1. Offline falls back here.").arg(AppAi.providerName)
+                        selected: AppAi.preset === "hybrid"; onClicked: AppAi.preset = "hybrid"
                     }
                     PresetCard {
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        title: qsTr("This computer")
+                        Layout.fillWidth: true; Layout.fillHeight: true; title: qsTr("This computer")
                         description: qsTr("Nothing leaves this computer. Cloud is never contacted.")
-                        selected: ai.preset === "local"
-                        onClicked: ai.preset = "local"
+                        selected: AppAi.preset === "local"; onClicked: AppAi.preset = "local"
                     }
                 }
             }
 
-            // 2. Feature by feature (7-row table + legend + expandable 10-feature overrides)
             ColumnLayout {
-                Layout.fillWidth: true
-                spacing: 10
-
-                Label {
-                    text: qsTr("Feature by feature")
-                    color: theme.ink2
-                    font.pixelSize: 13
-                    font.weight: Font.DemiBold
-                }
+                Layout.fillWidth: true; spacing: 10
+                Label { text: qsTr("Feature by feature"); color: AppTheme.ink2; font.pixelSize: 13; font.weight: Font.DemiBold }
 
                 Rectangle {
-                    Layout.fillWidth: true
-                    implicitHeight: featureTableCol.implicitHeight
-                    radius: Ui.radius(10, theme.radius)
-                    color: Ui.tint(theme.ink1, 0.03)
-                    border.width: 1
-                    border.color: Ui.tint(theme.ink1, 0.07)
+                    Layout.fillWidth: true; implicitHeight: featureTableCol.implicitHeight
+                    radius: Ui.radius(10, AppTheme.radius); color: Ui.tint(AppTheme.ink1, 0.03)
+                    border.width: 1; border.color: Ui.tint(AppTheme.ink1, 0.07)
 
                     ColumnLayout {
                         id: featureTableCol
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        spacing: 0
+                        anchors.left: parent.left; anchors.right: parent.right; spacing: 0
 
                         readonly property var rows: {
-                            void(ai.overrideCount); void(ai.preset); void(ai.hasKey); void(ai.hasLocal)
-                            void(voicePacks.engineInstalled); void(voicePacks.installedVoiceCount)
+                            void(AppAi.overrideCount); void(AppAi.preset); void(AppAi.hasKey); void(AppAi.hasLocal)
+                            void(AppAi.cloudProvider); void(AppAi.providerName); void(AppAi.canSpeak)
+                            void(AppVoicePacks.engineInstalled); void(AppVoicePacks.installedVoiceCount)
+                            const prov = AppAi.providerName
+                            const picNote = AppAi.routeFor("illustrate") !== ""
+                                ? qsTr("About %1 each").arg(page.formatCents(AppIllustrator.cost || 0.03))
+                                : (AppAi.overrideFor("illustrate") === "local" || AppAi.preset === "local")
+                                  ? qsTr("Disabled in local-only mode (cloud only)")
+                                  : (page.activeProvider && !page.activeProvider.supportsImages)
+                                    ? qsTr("Not supported by %1").arg(prov) : qsTr("Needs a %1 key").arg(prov)
                             return [
-                                {
-                                    name: qsTr("Narration"),
-                                    note: page.narrationRoute() === "none"
-                                          ? qsTr("Download a built-in voice in Settings › Voices, or add a Gemini key")
-                                          : qsTr("Falls back to a built-in voice here when offline"),
-                                    ids: [],
-                                    editable: false
-                                },
-                                {
-                                    name: qsTr("Scene moods"),
-                                    note: qsTr("How the narrator reads each scene"),
-                                    ids: ["director", "cast"],
-                                    editable: true
-                                },
-                                {
-                                    name: qsTr("Define, translate, who's who"),
-                                    note: qsTr("Short answers"),
-                                    ids: ["define", "translate", "whoswho"],
-                                    editable: true
-                                },
-                                {
-                                    name: qsTr("Explain, Previously…"),
-                                    note: qsTr("Careful answers"),
-                                    ids: ["explain", "recap"],
-                                    editable: true
-                                },
-                                {
-                                    name: qsTr("Ask the book"),
-                                    note: ai.preset === "local" || ai.overrideFor("ask") === "local"
-                                          ? (ai.hasLocal ? qsTr("Matched passages here · 32 GB for whole book") : qsTr("Needs a local model (32 GB for whole book)"))
-                                          : qsTr("Reads the book up to your page"),
-                                    ids: ["ask"],
-                                    editable: true
-                                },
-                                {
-                                    name: qsTr("Search by meaning"),
-                                    note: qsTr("Finds passages, not just words"),
-                                    ids: ["search"],
-                                    editable: true
-                                },
-                                {
-                                    name: qsTr("Pictures"),
-                                    note: ai.routeFor("illustrate") === ""
-                                          ? (ai.overrideFor("illustrate") === "local" || ai.preset === "local"
-                                             ? qsTr("Disabled in local-only mode (Gemini only)")
-                                             : qsTr("Needs a Gemini key"))
-                                          : qsTr("About %1 each").arg(page.formatCents(illustrator.cost || 0.03)),
-                                    ids: ["illustrate"],
-                                    editable: true,
-                                    cloudOnly: true
-                                }
+                                { name: qsTr("Narration"), note: page.narrationRoute() === "none" ? qsTr("Download a built-in voice in Settings › Voices, or add a %1 key").arg(prov) : qsTr("Falls back to a built-in voice here when offline"), ids: [], editable: false, cloudOnly: false },
+                                { name: qsTr("Scene moods"), note: qsTr("How the narrator reads each scene"), ids: ["director", "cast"], editable: true, cloudOnly: false },
+                                { name: qsTr("Define, translate, who's who"), note: qsTr("Short answers"), ids: ["define", "translate", "whoswho"], editable: true, cloudOnly: false },
+                                { name: qsTr("Explain, Previously…"), note: qsTr("Careful answers"), ids: ["explain", "recap"], editable: true, cloudOnly: false },
+                                { name: qsTr("Ask the book"), note: (AppAi.preset === "local" || AppAi.overrideFor("ask") === "local") ? (AppAi.hasLocal ? qsTr("Matched passages here · 32 GB for whole book") : qsTr("Needs a local model (32 GB for whole book)")) : qsTr("Reads the book up to your page"), ids: ["ask"], editable: true, cloudOnly: false },
+                                { name: qsTr("Search by meaning"), note: qsTr("Finds passages, not just words"), ids: ["search"], editable: true, cloudOnly: false },
+                                { name: qsTr("Pictures"), note: picNote, ids: ["illustrate"], editable: true, cloudOnly: true }
                             ]
                         }
 
@@ -425,187 +238,97 @@ ColumnLayout {
                                 id: featRow
                                 required property var modelData
                                 required property int index
-                                readonly property string route: page.groupRoute(modelData.ids)
-                                readonly property string currentOverride: page.groupOverride(modelData.ids)
-                                Layout.fillWidth: true
-                                spacing: 0
+                                readonly property string route: page.groupRoute(featRow.modelData.ids)
+                                readonly property string currentOverride: page.groupOverride(featRow.modelData.ids)
+                                Layout.fillWidth: true; spacing: 0
 
                                 RowLayout {
-                                    Layout.fillWidth: true
-                                    Layout.minimumHeight: 46
-                                    Layout.leftMargin: 14
-                                    Layout.rightMargin: 12
-                                    Layout.topMargin: 6
-                                    Layout.bottomMargin: 6
-                                    spacing: 12
-
-                                    Label {
-                                        Layout.preferredWidth: 170
-                                        text: featRow.modelData.name
-                                        color: theme.ink1
-                                        font.pixelSize: 13
-                                        font.weight: Font.Medium
-                                        wrapMode: Text.Wrap
-                                    }
-                                    Label {
-                                        Layout.fillWidth: true
-                                        text: featRow.modelData.note
-                                        color: theme.ink4
-                                        font.pixelSize: 12
-                                        wrapMode: Text.Wrap
-                                    }
+                                    Layout.fillWidth: true; Layout.minimumHeight: 46; spacing: 12
+                                    Layout.leftMargin: 14; Layout.rightMargin: 12; Layout.topMargin: 6; Layout.bottomMargin: 6
+                                    Label { Layout.preferredWidth: 170; text: featRow.modelData.name; color: AppTheme.ink1; font.pixelSize: 13; font.weight: Font.Medium; wrapMode: Text.Wrap }
+                                    Label { Layout.fillWidth: true; text: featRow.modelData.note; color: AppTheme.ink4; font.pixelSize: 12; wrapMode: Text.Wrap }
                                     ProviderPill {
                                         id: routePill
-                                        showDot: true
-                                        interactive: !!featRow.modelData.editable
-                                        where: page.routePillWhere(featRow.route)
-                                        text: page.routePillLabel(featRow.route)
+                                        showDot: true; interactive: !!featRow.modelData.editable
+                                        where: page.routePillWhere(featRow.route); text: page.routePillLabel(featRow.route)
+                                        Accessible.role: Accessible.Button
+                                        Accessible.name: qsTr("%1 route: %2").arg(featRow.modelData.name).arg(routePill.text)
                                         onClicked: if (featRow.modelData.editable) routeMenu.popup(routePill, 0, routePill.height + 4)
-
                                         Menu {
                                             id: routeMenu
-                                            MenuItem {
-                                                text: qsTr("Follow preset")
-                                                checkable: true
-                                                checked: featRow.currentOverride === ""
-                                                onTriggered: page.setGroupOverride(featRow.modelData.ids, "")
-                                            }
-                                            MenuItem {
-                                                text: qsTr("Gemini")
-                                                checkable: true
-                                                checked: featRow.currentOverride === "cloud"
-                                                onTriggered: page.setGroupOverride(featRow.modelData.ids, "cloud")
-                                            }
-                                            MenuItem {
-                                                text: featRow.modelData.cloudOnly ? qsTr("Off (local only)") : qsTr("This computer")
-                                                checkable: true
-                                                checked: featRow.currentOverride === "local"
-                                                onTriggered: page.setGroupOverride(featRow.modelData.ids, "local")
-                                            }
+                                            MenuItem { text: qsTr("Follow preset"); checkable: true; checked: featRow.currentOverride === ""; onTriggered: page.setGroupOverride(featRow.modelData.ids, "") }
+                                            MenuItem { text: AppAi.providerName; checkable: true; checked: featRow.currentOverride === "cloud"; onTriggered: page.setGroupOverride(featRow.modelData.ids, "cloud") }
+                                            MenuItem { text: featRow.modelData.cloudOnly ? qsTr("Off (local only)") : qsTr("This computer"); checkable: true; checked: featRow.currentOverride === "local"; onTriggered: page.setGroupOverride(featRow.modelData.ids, "local") }
                                         }
                                     }
                                 }
-
-                                Rectangle {
-                                    Layout.fillWidth: true
-                                    Layout.preferredHeight: 1
-                                    visible: featRow.index < featureTableCol.rows.length - 1
-                                    color: Ui.tint(theme.ink1, 0.05)
-                                }
+                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; visible: featRow.index < featureTableCol.rows.length - 1; color: Ui.tint(AppTheme.ink1, 0.05) }
                             }
                         }
                     }
                 }
 
-                // Legend directly below table.
                 Flow {
-                    Layout.fillWidth: true
-                    spacing: 14
+                    Layout.fillWidth: true; spacing: 14
+                    Row { spacing: 6; Rectangle { anchors.verticalCenter: parent.verticalCenter; width: 6; height: 6; radius: 3; color: AppTheme.positive } Label { text: qsTr("On this computer, nothing leaves it"); color: AppTheme.ink4; font.pixelSize: 12 } }
                     Row {
                         spacing: 6
-                        Rectangle { anchors.verticalCenter: parent.verticalCenter; width: 6; height: 6; radius: 3; color: theme.positive }
-                        Label { text: qsTr("On this computer, nothing leaves it"); color: theme.ink4; font.pixelSize: 12 }
-                    }
-                    Row {
-                        spacing: 6
-                        Rectangle { anchors.verticalCenter: parent.verticalCenter; width: 6; height: 6; radius: 3; color: theme.cloud }
+                        Rectangle { anchors.verticalCenter: parent.verticalCenter; width: 6; height: 6; radius: 3; color: AppTheme.cloud }
                         Label {
-                            text: ai.hasLocal && !ai.localIsLoopback
-                                  ? qsTr("Sent to Google or your LAN server")
-                                  : qsTr("Sent to Google, with your key")
-                            color: theme.ink4
-                            font.pixelSize: 12
+                            text: AppAi.hasLocal && !AppAi.localIsLoopback ? qsTr("Sent to %1 or your LAN server").arg(AppAi.providerName) : qsTr("Sent to %1, with your key").arg(AppAi.providerName)
+                            color: AppTheme.ink4; font.pixelSize: 12
                         }
                     }
                 }
 
-                // Expandable granular 10-feature routing & Reset to preset.
                 RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 8
+                    Layout.fillWidth: true; spacing: 8
                     TextButton {
-                        size: "compact"
-                        ghost: true
-                        text: page.advancedRouting ? qsTr("Hide per-feature overrides")
-                            : ai.overrideCount > 0 ? qsTr("Per-feature routing (%n custom)", "", ai.overrideCount)
-                            : qsTr("Advanced per-feature routing…")
+                        size: "compact"; ghost: true
+                        text: page.advancedRouting ? qsTr("Hide per-feature overrides") : AppAi.overrideCount > 0 ? qsTr("Per-feature routing (%n custom)", "", AppAi.overrideCount) : qsTr("Advanced per-feature routing…")
+                        Accessible.role: Accessible.Button; Accessible.name: text
                         onClicked: page.advancedRouting = !page.advancedRouting
                     }
                     Item { Layout.fillWidth: true }
                     TextButton {
-                        size: "compact"
-                        visible: ai.overrideCount > 0
-                        text: qsTr("Reset to preset")
-                        onClicked: ai.clearOverrides()
+                        size: "compact"; visible: AppAi.overrideCount > 0; text: qsTr("Reset to preset")
+                        Accessible.role: Accessible.Button; Accessible.name: qsTr("Reset per-feature routing to preset")
+                        onClicked: AppAi.clearOverrides()
                     }
                 }
 
                 Rectangle {
-                    visible: page.advancedRouting
-                    Layout.fillWidth: true
-                    implicitHeight: advCol.implicitHeight + 24
-                    radius: Ui.radius(10, theme.radius)
-                    color: Ui.tint(theme.ink1, 0.025)
-                    border.width: 1
-                    border.color: Ui.tint(theme.ink1, 0.07)
-
+                    visible: page.advancedRouting; Layout.fillWidth: true; implicitHeight: advCol.implicitHeight + 24
+                    radius: Ui.radius(10, AppTheme.radius); color: Ui.tint(AppTheme.ink1, 0.025); border.width: 1; border.color: Ui.tint(AppTheme.ink1, 0.07)
                     ColumnLayout {
                         id: advCol
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.top: parent.top
-                        anchors.margins: 12
-                        spacing: 8
-
+                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 12; spacing: 8
                         Repeater {
                             model: [
-                                { id: "ask",        label: qsTr("Ask about the book"), cloudOnly: false },
-                                { id: "explain",    label: qsTr("Explain a passage"),  cloudOnly: false },
-                                { id: "recap",      label: qsTr("Previously… recaps"), cloudOnly: false },
-                                { id: "whoswho",    label: qsTr("Who's who"),          cloudOnly: false },
-                                { id: "define",     label: qsTr("Define a word"),      cloudOnly: false },
-                                { id: "translate",  label: qsTr("Translate"),          cloudOnly: false },
-                                { id: "search",     label: qsTr("Search by meaning"),  cloudOnly: false },
-                                { id: "director",   label: qsTr("Narration styles"),   cloudOnly: false },
-                                { id: "cast",       label: qsTr("Full cast"),          cloudOnly: false },
-                                { id: "illustrate", label: qsTr("Pictures"),           cloudOnly: true }
+                                { id: "ask", label: qsTr("Ask about the book"), cloudOnly: false }, { id: "explain", label: qsTr("Explain a passage"), cloudOnly: false },
+                                { id: "recap", label: qsTr("Previously… recaps"), cloudOnly: false }, { id: "whoswho", label: qsTr("Who's who"), cloudOnly: false },
+                                { id: "define", label: qsTr("Define a word"), cloudOnly: false }, { id: "translate", label: qsTr("Translate"), cloudOnly: false },
+                                { id: "search", label: qsTr("Search by meaning"), cloudOnly: false }, { id: "director", label: qsTr("Narration styles"), cloudOnly: false },
+                                { id: "cast", label: qsTr("Full cast"), cloudOnly: false }, { id: "illustrate", label: qsTr("Pictures"), cloudOnly: true }
                             ]
                             delegate: RowLayout {
                                 id: advRow
                                 required property var modelData
                                 readonly property string rawRoute: {
-                                    void(ai.overrideCount); void(ai.preset); void(ai.hasKey); void(ai.hasLocal)
-                                    void(ai.localUrl); void(ai.localEmbeddingModel)
-                                    return ai.routeFor(modelData.id)
+                                    void(AppAi.overrideCount); void(AppAi.preset); void(AppAi.hasKey); void(AppAi.hasLocal); void(AppAi.localUrl); void(AppAi.localEmbeddingModel); void(AppAi.cloudProvider)
+                                    return AppAi.routeFor(advRow.modelData.id)
                                 }
-                                readonly property string displayRoute: rawRoute === "local"
-                                                                     ? (ai.localIsLoopback ? "local" : "remoteLocal")
-                                                                     : (rawRoute === "cloud" ? "cloud" : "none")
-                                readonly property string override: {
-                                    void(ai.overrideCount); void(ai.preset)
-                                    return ai.overrideFor(modelData.id)
-                                }
-                                Layout.fillWidth: true
-                                spacing: 10
-                                Label {
-                                    Layout.fillWidth: true
-                                    text: advRow.modelData.label
-                                    color: theme.ink2
-                                    font.pixelSize: 12
-                                    elide: Text.ElideRight
-                                }
-                                Badge {
-                                    showDot: true
-                                    where: page.routePillWhere(advRow.displayRoute)
-                                    text: page.routePillLabel(advRow.displayRoute)
-                                }
+                                readonly property string displayRoute: advRow.rawRoute === "local" ? (AppAi.localIsLoopback ? "local" : "remoteLocal") : (advRow.rawRoute === "cloud" ? "cloud" : "none")
+                                readonly property string override: { void(AppAi.overrideCount); void(AppAi.preset); return AppAi.overrideFor(advRow.modelData.id) }
+                                Layout.fillWidth: true; spacing: 10
+                                Label { Layout.fillWidth: true; text: advRow.modelData.label; color: AppTheme.ink2; font.pixelSize: 12; elide: Text.ElideRight }
+                                Badge { showDot: true; where: page.routePillWhere(advRow.displayRoute); text: page.routePillLabel(advRow.displayRoute) }
                                 ComboBox {
-                                    Layout.preferredWidth: 118
-                                    model: advRow.modelData.cloudOnly
-                                           ? [qsTr("Auto"), qsTr("Gemini"), qsTr("Off (local)")]
-                                           : [qsTr("Auto"), qsTr("Gemini"), qsTr("Local")]
+                                    Layout.preferredWidth: 124
+                                    Accessible.role: Accessible.ComboBox; Accessible.name: qsTr("%1 routing").arg(advRow.modelData.label)
+                                    model: advRow.modelData.cloudOnly ? [qsTr("Auto"), AppAi.providerName, qsTr("Off (local)")] : [qsTr("Auto"), AppAi.providerName, qsTr("Local")]
                                     currentIndex: advRow.override === "cloud" ? 1 : advRow.override === "local" ? 2 : 0
-                                    onActivated: (index) => ai.setOverride(advRow.modelData.id, ["", "cloud", "local"][index])
+                                    onActivated: (index) => AppAi.setOverride(advRow.modelData.id, ["", "cloud", "local"][index])
                                 }
                             }
                         }
@@ -614,594 +337,297 @@ ColumnLayout {
             }
         }
 
-        // --- Right column (340 px): Google Gemini + This computer ----------
+        // --- Right column (340 px): Unified Cloud AI + This computer -------
         ColumnLayout {
             Layout.preferredWidth: page.twoColumns ? 340 : -1
             Layout.minimumWidth: page.twoColumns ? 340 : 0
             Layout.maximumWidth: page.twoColumns ? 340 : 10000
-            Layout.fillWidth: !page.twoColumns
-            Layout.alignment: Qt.AlignTop
-            spacing: 14
+            Layout.fillWidth: !page.twoColumns; Layout.alignment: Qt.AlignTop; spacing: 14
 
-            // Card 1: Google Gemini
             Rectangle {
-                Layout.fillWidth: true
-                implicitHeight: geminiCol.implicitHeight + 32
-                radius: Ui.radius(10, theme.radius)
-                color: Ui.tint(theme.ink1, 0.03)
-                border.width: 1
-                border.color: Ui.tint(theme.ink1, 0.07)
+                Layout.fillWidth: true; implicitHeight: cloudCol.implicitHeight + 32
+                radius: Ui.radius(10, AppTheme.radius); color: Ui.tint(AppTheme.ink1, 0.03); border.width: 1; border.color: Ui.tint(AppTheme.ink1, 0.07)
 
                 ColumnLayout {
-                    id: geminiCol
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.top: parent.top
-                    anchors.margins: 16
-                    spacing: 12
+                    id: cloudCol
+                    anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 12
 
                     RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 8
-                        Label {
-                            Layout.fillWidth: true
-                            text: qsTr("Google Gemini")
-                            color: theme.ink1
-                            font.pixelSize: 13
-                            font.weight: Font.DemiBold
-                        }
-                        BusyIndicator {
-                            visible: ai.checking
-                            running: visible
-                            implicitWidth: 14
-                            implicitHeight: 14
-                        }
+                        Layout.fillWidth: true; spacing: 8
+                        Label { Layout.fillWidth: true; text: qsTr("Cloud AI"); color: AppTheme.ink1; font.pixelSize: 13; font.weight: Font.DemiBold }
+                        BusyIndicator { visible: AppAi.checking; running: visible; implicitWidth: 14; implicitHeight: 14 }
                         Row {
                             spacing: 6
                             Rectangle {
-                                anchors.verticalCenter: parent.verticalCenter
-                                width: 7
-                                height: 7
-                                radius: 3.5
-                                color: ai.checking ? theme.cloud
-                                     : ai.connected ? theme.positive
-                                     : ai.checkFailed ? theme.danger
-                                     : ai.hasKey ? theme.cloud : theme.ink4
+                                anchors.verticalCenter: parent.verticalCenter; width: 7; height: 7; radius: 3.5
+                                color: AppAi.checking ? AppTheme.cloud : AppAi.connected ? AppTheme.positive : AppAi.checkFailed ? AppTheme.danger : AppAi.hasKey ? AppTheme.cloud : AppTheme.ink4
                             }
                             Label {
                                 anchors.verticalCenter: parent.verticalCenter
-                                text: ai.checking ? qsTr("Checking…")
-                                    : ai.connected ? qsTr("Connected")
-                                    : ai.checkFailed ? qsTr("Connection failed")
-                                    : ai.hasKey ? qsTr("Key saved")
-                                    : qsTr("Not connected")
-                                color: ai.checkFailed ? theme.danger : theme.ink3
-                                font.pixelSize: 12
+                                text: AppAi.checking ? qsTr("Checking…") : AppAi.connected ? qsTr("Connected") : AppAi.checkFailed ? qsTr("Connection failed") : AppAi.hasKey ? qsTr("Key saved") : qsTr("Not connected")
+                                color: AppAi.checkFailed ? AppTheme.danger : AppTheme.ink3; font.pixelSize: 12
+                            }
+                        }
+                    }
+
+                    // Provider selector pills: OpenAI, Anthropic, Gemini, OpenRouter.
+                    Flow {
+                        Layout.fillWidth: true; spacing: 6
+                        Repeater {
+                            model: AppAi.cloudProviders
+                            delegate: AbstractButton {
+                                id: provBtn
+                                required property var modelData
+                                readonly property bool selected: AppAi.cloudProvider === provBtn.modelData.id
+                                hoverEnabled: true; focusPolicy: Qt.TabFocus
+                                implicitWidth: provRow.implicitWidth + 16; implicitHeight: 26
+                                Accessible.role: Accessible.RadioButton; Accessible.checked: provBtn.selected
+                                Accessible.name: String(provBtn.modelData.name || provBtn.modelData.id || "")
+                                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                onClicked: {
+                                    if (!provBtn.selected) {
+                                        page.cancelReplace()
+                                        AppAi.cloudProvider = String(provBtn.modelData.id || "")
+                                        modelInput.text = AppAi.cloudModel
+                                    }
+                                }
+                                background: Rectangle {
+                                    radius: Ui.radius(6, AppTheme.radius)
+                                    color: provBtn.selected ? AppTheme.accentSoft : provBtn.hovered ? Ui.tint(AppTheme.ink1, 0.07) : Ui.tint(AppTheme.ink1, 0.04)
+                                    border.width: 1; border.color: provBtn.selected ? Ui.tint(AppTheme.accent, 0.55) : Ui.tint(AppTheme.ink1, 0.08)
+                                }
+                                contentItem: Row {
+                                    id: provRow; anchors.centerIn: parent; spacing: 5
+                                    Rectangle { visible: !!provBtn.modelData.hasKey; anchors.verticalCenter: parent.verticalCenter; width: 6; height: 6; radius: 3; color: provBtn.modelData.verified ? AppTheme.positive : AppTheme.cloud }
+                                    Label { anchors.verticalCenter: parent.verticalCenter; text: String(provBtn.modelData.name || provBtn.modelData.id || ""); color: provBtn.selected ? AppTheme.accentInk : AppTheme.ink2; font.pixelSize: 11; font.weight: provBtn.selected ? Font.DemiBold : Font.Normal }
+                                }
                             }
                         }
                     }
 
                     Label {
                         Layout.fillWidth: true
-                        text: !ai.hasKey ? qsTr("Add your own key from Google AI Studio. Kept in the system keyring, never in a file.")
-                            : ai.keyFromEnvironment ? qsTr("Your key is in %1.").arg(ai.keyLocation)
-                            : qsTr("Your key is in the system keyring, never in a file.")
-                        color: theme.ink3
-                        font.pixelSize: 12
-                        wrapMode: Text.Wrap
-                        lineHeight: 1.4
+                        text: !AppAi.hasKey ? qsTr("Add your own %1 key. Kept in the system keyring, never in a file.").arg(AppAi.providerName)
+                            : AppAi.keyFromEnvironment ? qsTr("Your %1 key is in %2.").arg(AppAi.providerName).arg(AppAi.keyLocation)
+                            : qsTr("Your %1 key is in the system keyring, never in a file.").arg(AppAi.providerName)
+                        color: AppTheme.ink3; font.pixelSize: 12; wrapMode: Text.Wrap; lineHeight: 1.4
                     }
 
-                    // Masked key summary when a key is saved and not being edited.
                     RowLayout {
-                        Layout.fillWidth: true
-                        visible: ai.hasKey && !page.replacing && ai.maskedKey !== ""
-                        spacing: 8
-                        Label {
-                            Layout.fillWidth: true
-                            text: ai.maskedKey
-                            color: theme.ink2
-                            font.pixelSize: 12
-                            font.features: ({ "tnum": 1 })
-                            elide: Text.ElideMiddle
-                        }
+                        Layout.fillWidth: true; visible: AppAi.hasKey && !page.replacing && AppAi.maskedKey !== ""; spacing: 8
+                        Label { Layout.fillWidth: true; text: AppAi.maskedKey; color: AppTheme.ink2; font.pixelSize: 12; font.features: ({ "tnum": 1 }); elide: Text.ElideMiddle }
                         TextButton {
-                            size: "compact"
-                            ghost: true
-                            enabled: !ai.checking
-                            text: qsTr("Test")
-                            onClicked: ai.check()
+                            size: "compact"; ghost: true; enabled: !AppAi.checking; text: qsTr("Test")
+                            Accessible.role: Accessible.Button; Accessible.name: qsTr("Test %1 connection").arg(AppAi.providerName)
+                            onClicked: AppAi.check()
                         }
                     }
 
-                    // Inline key input when unconfigured or replacing.
                     ColumnLayout {
-                        Layout.fillWidth: true
-                        visible: page.askingForKey
-                        spacing: 8
-
+                        Layout.fillWidth: true; visible: page.askingForKey; spacing: 8
                         RowLayout {
-                            Layout.fillWidth: true
-                            spacing: 6
+                            Layout.fillWidth: true; spacing: 6
                             TextField {
-                                id: keyInput
-                                Layout.fillWidth: true
+                                id: keyInput; Layout.fillWidth: true
                                 echoMode: page.showKeyText ? TextInput.Normal : TextInput.Password
-                                placeholderText: qsTr("Paste your Gemini API key")
-                                Keys.onReturnPressed: page.save()
-                                Keys.onEnterPressed: page.save()
-                                Keys.onEscapePressed: (event) => {
-                                    if (page.replacing) {
-                                        page.cancelReplace()
-                                        event.accepted = true
-                                    }
-                                }
+                                placeholderText: qsTr("Paste your %1 API key").arg(AppAi.providerName)
+                                Accessible.role: Accessible.EditableText; Accessible.name: qsTr("%1 API key").arg(AppAi.providerName)
+                                Keys.onReturnPressed: page.save(); Keys.onEnterPressed: page.save()
+                                Keys.onEscapePressed: (event) => { if (page.replacing) { page.cancelReplace(); event.accepted = true } }
                             }
                             TextButton {
-                                size: "compact"
-                                ghost: true
-                                text: page.showKeyText ? qsTr("Hide") : qsTr("Show")
+                                size: "compact"; ghost: true; text: page.showKeyText ? qsTr("Hide") : qsTr("Show")
+                                Accessible.role: Accessible.Button; Accessible.name: page.showKeyText ? qsTr("Hide API key") : qsTr("Show API key")
                                 onClicked: page.showKeyText = !page.showKeyText
                             }
                             TextButton {
-                                size: "compact"
-                                primary: true
-                                text: qsTr("Save")
-                                enabled: keyInput.text.trim() !== "" && !ai.checking
+                                size: "compact"; primary: true; text: qsTr("Save"); enabled: keyInput.text.trim() !== "" && !AppAi.checking
+                                Accessible.role: Accessible.Button; Accessible.name: qsTr("Save %1 API key").arg(AppAi.providerName)
                                 onClicked: page.save()
                             }
                         }
                         Label {
-                            Layout.fillWidth: true
+                            id: consoleLinkLabel; Layout.fillWidth: true
+                            visible: String(page.activeProvider.consoleUrl || "") !== ""
                             textFormat: Text.StyledText
-                            text: qsTr("Get a key at <a href=\"https://aistudio.google.com/apikey\">aistudio.google.com/apikey</a>.")
-                            color: theme.ink4
-                            linkColor: theme.accentInk
-                            font.pixelSize: 11
-                            wrapMode: Text.Wrap
+                            text: qsTr("Get a key at <a href=\"%1\">%2</a>.").arg(String(page.activeProvider.consoleUrl || "")).arg(page.hostLabel(page.activeProvider.consoleUrl))
+                            color: AppTheme.ink4; linkColor: AppTheme.accentInk; font.pixelSize: 11; wrapMode: Text.Wrap
                             onLinkActivated: (link) => Qt.openUrlExternally(link)
-                            HoverHandler { cursorShape: parent.hoveredLink ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                            HoverHandler { cursorShape: consoleLinkLabel.hoveredLink ? Qt.PointingHandCursor : Qt.ArrowCursor }
                         }
                     }
 
-                    // Key / connection errors always visible (never hidden when a key is saved).
-                    Label {
-                        Layout.fillWidth: true
-                        visible: ai.status !== "" && !ai.checking
-                                 && (ai.checkFailed || (!ai.connected && ai.status !== qsTr("No key yet") && ai.status !== qsTr("Ready")))
-                        text: ai.status
-                        color: theme.danger
-                        font.pixelSize: 11
-                        wrapMode: Text.Wrap
-                        lineHeight: 1.35
+                    ColumnLayout {
+                        Layout.fillWidth: true; spacing: 4
+                        Label { text: qsTr("Model"); color: AppTheme.ink3; font.pixelSize: 11 }
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: 6
+                            TextField {
+                                id: modelInput; Layout.fillWidth: true; text: AppAi.cloudModel
+                                placeholderText: String(page.activeProvider.defaultModel || AppAi.textModel || qsTr("Provider default"))
+                                Accessible.role: Accessible.EditableText; Accessible.name: qsTr("%1 model override").arg(AppAi.providerName)
+                                onEditingFinished: page.commitModel(); Keys.onReturnPressed: page.commitModel(); Keys.onEnterPressed: page.commitModel()
+                            }
+                            TextButton {
+                                size: "compact"; ghost: true; visible: AppAi.cloudModel !== ""; text: qsTr("Default")
+                                Accessible.role: Accessible.Button; Accessible.name: qsTr("Reset model to provider default")
+                                onClicked: { AppAi.cloudModel = ""; modelInput.text = "" }
+                            }
+                        }
                     }
 
-                    // Monthly spending & 6px bar.
-                    ColumnLayout {
+                    Label {
                         Layout.fillWidth: true
-                        spacing: 6
+                        visible: AppAi.status !== "" && !AppAi.checking && (AppAi.checkFailed || (!AppAi.connected && AppAi.status !== qsTr("No key yet") && AppAi.status !== qsTr("Ready")))
+                        text: AppAi.status; color: AppTheme.danger; font.pixelSize: 11; wrapMode: Text.Wrap; lineHeight: 1.35
+                    }
 
+                    ColumnLayout {
+                        Layout.fillWidth: true; spacing: 6
                         RowLayout {
                             Layout.fillWidth: true
+                            Label { Layout.fillWidth: true; text: qsTr("This month"); color: AppTheme.ink1; font.pixelSize: 12 }
                             Label {
-                                Layout.fillWidth: true
-                                text: qsTr("This month")
-                                color: theme.ink1
-                                font.pixelSize: 12
-                            }
-                            Label {
-                                text: ai.unlimitedBudget
-                                      ? qsTr("%1 · no limit").arg(page.money(ai.spentThisMonth))
-                                      : ai.budget <= 0
-                                      ? qsTr("%1 · paused ($0)").arg(page.money(ai.spentThisMonth))
-                                      : qsTr("%1 of %2").arg(page.money(ai.spentThisMonth)).arg(page.money(ai.budget))
-                                color: !ai.unlimitedBudget && ai.budget > 0 && ai.spentThisMonth >= ai.budget
-                                       ? theme.danger : theme.ink3
-                                font.pixelSize: 12
-                                font.features: ({ "tnum": 1 })
+                                text: AppAi.unlimitedBudget ? qsTr("%1 · no limit").arg(page.money(AppAi.spentThisMonth))
+                                    : AppAi.budget <= 0 ? qsTr("%1 · paused ($0)").arg(page.money(AppAi.spentThisMonth))
+                                    : qsTr("%1 of %2").arg(page.money(AppAi.spentThisMonth)).arg(page.money(AppAi.budget))
+                                color: !AppAi.unlimitedBudget && AppAi.budget > 0 && AppAi.spentThisMonth >= AppAi.budget ? AppTheme.danger : AppTheme.ink3
+                                font.pixelSize: 12; font.features: ({ "tnum": 1 })
                             }
                         }
                         Rectangle {
-                            Layout.fillWidth: true
-                            Layout.preferredHeight: 6
-                            radius: 3
-                            color: Ui.tint(theme.ink1, 0.08)
+                            id: spendTrack; Layout.fillWidth: true; Layout.preferredHeight: 6; radius: 3; color: Ui.tint(AppTheme.ink1, 0.08)
                             Rectangle {
-                                width: parent.width * (ai.unlimitedBudget ? 0
-                                       : Math.min(1, ai.budget > 0 ? ai.spentThisMonth / ai.budget : (ai.spentThisMonth > 0 ? 1 : 0)))
-                                height: parent.height
-                                radius: 3
-                                color: !ai.unlimitedBudget && ai.budget > 0 && ai.spentThisMonth >= ai.budget ? theme.danger
-                                     : ai.budget <= 0 || (!ai.unlimitedBudget && ai.spentThisMonth > ai.budget * 0.8) ? theme.cloud
-                                     : theme.accent
+                                width: spendTrack.width * (AppAi.unlimitedBudget ? 0 : Math.min(1, AppAi.budget > 0 ? AppAi.spentThisMonth / AppAi.budget : (AppAi.spentThisMonth > 0 ? 1 : 0)))
+                                height: spendTrack.height; radius: 3
+                                color: !AppAi.unlimitedBudget && AppAi.budget > 0 && AppAi.spentThisMonth >= AppAi.budget ? AppTheme.danger : AppAi.budget <= 0 || (!AppAi.unlimitedBudget && AppAi.spentThisMonth > AppAi.budget * 0.8) ? AppTheme.cloud : AppTheme.accent
                             }
                         }
                         Label {
                             Layout.fillWidth: true
-                            text: ai.unlimitedBudget
-                                  ? qsTr("No monthly cap is set.")
-                                  : ai.budget <= 0
-                                  ? qsTr("Cloud spending is paused ($0 budget).")
-                                  : qsTr("Clothbound stops and asks before going over.")
-                            color: theme.ink4
-                            font.pixelSize: 11
-                            wrapMode: Text.Wrap
+                            text: AppAi.unlimitedBudget ? qsTr("No monthly cap is set.") : AppAi.budget <= 0 ? qsTr("Cloud spending is paused ($0 budget).") : qsTr("Clothbound stops and asks before going over.")
+                            color: AppTheme.ink4; font.pixelSize: 11; wrapMode: Text.Wrap
                         }
                     }
 
                     RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 8
+                        Layout.fillWidth: true; spacing: 8
                         TextButton {
-                            size: "compact"
-                            visible: ai.hasKey && !ai.keyFromEnvironment
+                            size: "compact"; visible: AppAi.hasKey && !AppAi.keyFromEnvironment
                             text: page.replacing ? qsTr("Cancel") : qsTr("Change key")
-                            onClicked: {
-                                if (page.replacing) {
-                                    page.cancelReplace()
-                                } else {
-                                    page.replacing = true
-                                    keyInput.forceActiveFocus()
-                                }
-                            }
+                            Accessible.role: Accessible.Button; Accessible.name: text
+                            onClicked: { if (page.replacing) page.cancelReplace(); else { page.replacing = true; keyInput.forceActiveFocus() } }
                         }
                         TextButton {
-                            size: "compact"
-                            text: qsTr("Budget…")
-                            onClicked: budgetSheet.show()
+                            size: "compact"; text: qsTr("Budget…")
+                            Accessible.role: Accessible.Button; Accessible.name: qsTr("Monthly budget and usage")
+                            onClicked: budgetLoader.openSheet()
                         }
                         Item { Layout.fillWidth: true }
                         TextButton {
-                            size: "compact"
-                            ghost: true
-                            visible: page.replacing && ai.hasKey && !ai.keyFromEnvironment
+                            size: "compact"; ghost: true; visible: page.replacing && AppAi.hasKey && !AppAi.keyFromEnvironment
                             text: page.confirmingRemoveKey ? qsTr("Remove key?") : qsTr("Remove")
+                            Accessible.role: Accessible.Button; Accessible.name: qsTr("Remove %1 API key").arg(AppAi.providerName)
                             onClicked: {
-                                if (!page.confirmingRemoveKey) {
-                                    page.confirmingRemoveKey = true
-                                    return
-                                }
-                                page.cancelReplace()
-                                ai.forgetKey()
-                                toast.show(qsTr("Gemini API key removed"))
+                                if (!page.confirmingRemoveKey) { page.confirmingRemoveKey = true; return }
+                                const removed = AppAi.providerName
+                                page.cancelReplace(); AppAi.forgetKeyFor(AppAi.cloudProvider)
+                                if (page.toastHost) page.toastHost.show(qsTr("%1 API key removed").arg(removed))
                             }
                         }
                     }
                 }
             }
 
-            // Card 2: This computer
-            WhereItRuns { Layout.fillWidth: true }
+            WhereItRuns { Layout.fillWidth: true; toastHost: page.toastHost }
         }
     }
 
-    // --- Privacy footnote --------------------------------------------------
     Label {
         Layout.fillWidth: true
-        text: (ai.preset === "local" && ai.hasLocal && ai.localIsLoopback
-               ? qsTr("Running on this computer with %1: nothing is sent anywhere.").arg(ai.localName)
-               : ai.privacyNote)
+        text: (AppAi.preset === "local" && AppAi.hasLocal && AppAi.localIsLoopback
+               ? qsTr("Running on this computer with %1: nothing is sent anywhere.").arg(AppAi.localName) : AppAi.privacyNote)
               + " " + qsTr("Clothbound sends only what a feature needs, and never text past where you're reading.")
-        color: theme.ink4
-        font.pixelSize: 12
-        wrapMode: Text.Wrap
-        lineHeight: 1.35
+        color: AppTheme.ink4; font.pixelSize: 12; wrapMode: Text.Wrap; lineHeight: 1.35
     }
+
+    SettingsLabsCard { Layout.fillWidth: true }
 
     // --- Local agents (MCP) ------------------------------------------------
     Rectangle {
         id: mcpCard
-        Layout.fillWidth: true
-        implicitHeight: mcpCol.implicitHeight + 32
-        radius: Ui.radius(10, theme.radius)
-        color: Ui.tint(theme.ink1, 0.03)
-        border.width: 1
-        border.color: Ui.tint(theme.ink1, 0.07)
+        Layout.fillWidth: true; implicitHeight: mcpCol.implicitHeight + 32
+        radius: Ui.radius(10, AppTheme.radius); color: Ui.tint(AppTheme.ink1, 0.03); border.width: 1; border.color: Ui.tint(AppTheme.ink1, 0.07)
 
         ColumnLayout {
             id: mcpCol
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.top: parent.top
-            anchors.margins: 16
-            spacing: 12
-
+            anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 12
             RowLayout {
-                Layout.fillWidth: true
-                spacing: 8
-                Glyph {
-                    Layout.preferredWidth: 15
-                    Layout.preferredHeight: 15
-                    path: Icons.computer
-                    color: mcpSettings.mcpEnabled ? theme.accentInk : theme.ink4
-                }
-                Label {
-                    Layout.fillWidth: true
-                    text: qsTr("Local agents (MCP)")
-                    color: theme.ink1
-                    font.pixelSize: 13
-                    font.weight: Font.DemiBold
-                    elide: Text.ElideRight
-                }
+                Layout.fillWidth: true; spacing: 8
+                Glyph { Layout.preferredWidth: 15; Layout.preferredHeight: 15; path: Icons.computer; color: mcpSettings.mcpEnabled ? AppTheme.accentInk : AppTheme.ink4 }
+                Label { Layout.fillWidth: true; text: qsTr("Local agents (MCP)"); color: AppTheme.ink1; font.pixelSize: 13; font.weight: Font.DemiBold; elide: Text.ElideRight }
                 Row {
                     spacing: 6
-                    Rectangle {
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: 7
-                        height: 7
-                        radius: 3.5
-                        color: mcpSettings.mcpEnabled ? theme.positive : theme.ink4
-                    }
-                    Label {
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: mcpSettings.mcpEnabled ? qsTr("Ready") : qsTr("Off")
-                        color: theme.ink3
-                        font.pixelSize: 12
-                    }
+                    Rectangle { anchors.verticalCenter: parent.verticalCenter; width: 7; height: 7; radius: 3.5; color: mcpSettings.mcpEnabled ? AppTheme.positive : AppTheme.ink4 }
+                    Label { anchors.verticalCenter: parent.verticalCenter; text: mcpSettings.mcpEnabled ? qsTr("Ready") : qsTr("Off"); color: AppTheme.ink3; font.pixelSize: 12 }
                 }
             }
-
             Label {
                 Layout.fillWidth: true
                 text: qsTr("Let Antigravity, Claude Code, Cursor, or Codex search your private library and cite exact pages locally over stdio — nothing leaves your computer.")
-                color: theme.ink3
-                font.pixelSize: 12
-                wrapMode: Text.Wrap
-                lineHeight: 1.4
+                color: AppTheme.ink3; font.pixelSize: 12; wrapMode: Text.Wrap; lineHeight: 1.4
             }
-
-            Rectangle {
-                Layout.fillWidth: true
-                Layout.preferredHeight: 1
-                color: Ui.tint(theme.ink1, 0.06)
-            }
-
+            Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Ui.tint(AppTheme.ink1, 0.06) }
             SettingsRow {
                 title: qsTr("Enable local MCP server")
                 description: qsTr("Allow local MCP clients to query your books, outlines, passages, and marks (read-only).")
                 Switch {
-                    Accessible.name: qsTr("Enable local MCP server")
-                    checked: mcpSettings.mcpEnabled
-                    onToggled: mcpSettings.mcpEnabled = checked
+                    id: mcpSwitch
+                    Accessible.role: Accessible.CheckBox; Accessible.name: qsTr("Enable local MCP server")
+                    checked: mcpSettings.mcpEnabled; onToggled: mcpSettings.mcpEnabled = mcpSwitch.checked
                 }
             }
-
             RowLayout {
-                Layout.fillWidth: true
-                spacing: 10
-                opacity: mcpSettings.mcpEnabled ? 1.0 : 0.55
-
+                Layout.fillWidth: true; spacing: 10; opacity: mcpSettings.mcpEnabled ? 1.0 : 0.55
                 Rectangle {
-                    Layout.fillWidth: true
-                    implicitHeight: 30
-                    radius: Ui.radius(7, theme.radius)
-                    color: Ui.tint(theme.ink1, 0.04)
-                    border.width: 1
-                    border.color: Ui.tint(theme.ink1, 0.06)
-
+                    Layout.fillWidth: true; implicitHeight: 30; radius: Ui.radius(7, AppTheme.radius)
+                    color: Ui.tint(AppTheme.ink1, 0.04); border.width: 1; border.color: Ui.tint(AppTheme.ink1, 0.06)
                     Label {
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.verticalCenter: parent.verticalCenter
-                        anchors.leftMargin: 10
-                        anchors.rightMargin: 10
-                        text: page.mcpDisplayCommand
-                        color: theme.ink2
-                        font.family: "monospace"
-                        font.pixelSize: 12
-                        elide: Text.ElideMiddle
+                        anchors.left: parent.left; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                        anchors.leftMargin: 10; anchors.rightMargin: 10
+                        text: page.mcpDisplayCommand; color: AppTheme.ink2; font.family: "monospace"; font.pixelSize: 12; elide: Text.ElideMiddle
                     }
                 }
-
                 TextButton {
-                    size: "compact"
-                    glyph: Icons.copy
-                    text: qsTr("Copy MCP config")
-                    onClicked: {
-                        reader.copyText(page.mcpConfigJson())
-                        toast.show(qsTr("Copied MCP config"))
-                    }
+                    size: "compact"; glyph: Icons.copy; text: qsTr("Copy MCP config")
+                    Accessible.role: Accessible.Button; Accessible.name: qsTr("Copy MCP configuration")
+                    onClicked: { AppReader.copyText(page.mcpConfigJson()); if (page.toastHost) page.toastHost.show(qsTr("Copied MCP config")) }
                 }
             }
         }
     }
 
-    // --- Budget & Usage Sheet (preserves $0 strict budget, No limit & ledger) ---
-    Sheet {
-        id: budgetSheet
-        parent: Overlay.overlay
-        z: 80
-        title: qsTr("Monthly budget")
-        glyph: Icons.sparkle
-        cardWidth: 460
-
-        Flickable {
-            width: parent.width
-            implicitHeight: Math.min(budgetBody.implicitHeight, Math.max(220, (Overlay.overlay ? Overlay.overlay.height : 600) - 180))
-            contentWidth: width
-            contentHeight: budgetBody.implicitHeight
-            clip: true
-            boundsBehavior: Flickable.StopAtBounds
-            ScrollBar.vertical: ScrollBar {}
-
-            ColumnLayout {
-                id: budgetBody
-                width: parent.width
-                spacing: 14
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 6
-                    Label {
-                        Layout.fillWidth: true
-                        text: ai.unlimitedBudget
-                              ? qsTr("About %1 this month · no limit").arg(page.money(ai.spentThisMonth))
-                              : ai.budget <= 0
-                              ? qsTr("About %1 this month · cloud spending paused ($0)").arg(page.money(ai.spentThisMonth))
-                              : qsTr("About %1 of your %2 budget").arg(page.money(ai.spentThisMonth)).arg(page.money(ai.budget))
-                        color: theme.ink1
-                        font.pixelSize: 13
-                        font.weight: Font.Medium
-                        wrapMode: Text.Wrap
-                    }
-                    IconButton {
-                        tip: qsTr("Lower the budget")
-                        enabled: !ai.unlimitedBudget && ai.budget > 0
-                        contentItem: Label {
-                            text: "−"
-                            color: theme.ink1
-                            font.pixelSize: 17
-                            horizontalAlignment: Text.AlignHCenter
-                            verticalAlignment: Text.AlignVCenter
-                        }
-                        onClicked: ai.budget = Math.max(0, ai.budget - (ai.budget > 20 ? 10 : 5))
-                    }
-                    IconButton {
-                        tip: qsTr("Raise the budget")
-                        contentItem: Label {
-                            text: "+"
-                            color: theme.ink1
-                            font.pixelSize: 17
-                            horizontalAlignment: Text.AlignHCenter
-                            verticalAlignment: Text.AlignVCenter
-                        }
-                        onClicked: {
-                            if (ai.unlimitedBudget)
-                                ai.unlimitedBudget = false
-                            ai.budget = ai.budget + (ai.budget >= 20 ? 10 : 5)
-                        }
-                    }
-                }
-
-                // Quick budget presets (strictly preserves $0 vs explicit No limit).
-                Flow {
-                    Layout.fillWidth: true
-                    spacing: 6
-                    TextButton {
-                        size: "compact"
-                        primary: !ai.unlimitedBudget && ai.budget <= 0
-                        text: qsTr("Pause ($0)")
-                        onClicked: {
-                            ai.unlimitedBudget = false
-                            ai.budget = 0
-                        }
-                    }
-                    Repeater {
-                        model: [5, 10, 25]
-                        delegate: TextButton {
-                            required property int modelData
-                            size: "compact"
-                            primary: !ai.unlimitedBudget && Math.abs(ai.budget - modelData) < 0.01
-                            text: "$" + modelData
-                            onClicked: {
-                                ai.unlimitedBudget = false
-                                ai.budget = modelData
-                            }
-                        }
-                    }
-                    TextButton {
-                        size: "compact"
-                        primary: ai.unlimitedBudget
-                        text: qsTr("No limit")
-                        onClicked: ai.unlimitedBudget = !ai.unlimitedBudget
-                    }
-                }
-
-                Rectangle {
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: 6
-                    radius: 3
-                    visible: !ai.unlimitedBudget
-                    color: Ui.tint(theme.ink1, 0.08)
-                    Rectangle {
-                        width: parent.width * Math.min(1, ai.budget > 0 ? ai.spentThisMonth / ai.budget : (ai.spentThisMonth > 0 ? 1 : 0))
-                        height: parent.height
-                        radius: 3
-                        color: ai.budget > 0 && ai.spentThisMonth >= ai.budget ? theme.danger
-                             : ai.budget <= 0 || ai.spentThisMonth > ai.budget * 0.8 ? theme.cloud : theme.accent
-                    }
-                }
-
-                Label {
-                    Layout.fillWidth: true
-                    visible: ai.connected && ai.textModel !== ""
-                    text: qsTr("Using %1 to understand and %2 to speak.").arg(ai.textModel).arg(ai.speechModel)
-                    color: theme.ink3
-                    font.pixelSize: 12
-                    wrapMode: Text.Wrap
-                }
-
-                Rectangle {
-                    visible: ai.usageThisMonth.length > 0
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: 1
-                    color: theme.hairline
-                }
-
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    visible: ai.usageThisMonth.length > 0
-                    spacing: 6
-                    Repeater {
-                        model: ai.usageThisMonth
-                        delegate: RowLayout {
-                            required property var modelData
-                            Layout.fillWidth: true
-                            Label {
-                                Layout.fillWidth: true
-                                text: {
-                                    const names = { listen: qsTr("Listening"), ask: qsTr("Asking"), explain: qsTr("Explaining"),
-                                                    define: qsTr("Defining"), translate: qsTr("Translating"), whoswho: qsTr("Who's who"),
-                                                    director: qsTr("Narration notes"), cast: qsTr("Full cast"), embed: qsTr("Search by meaning"),
-                                                    recap: qsTr("Recaps"), "voice design": qsTr("Designing voices"),
-                                                    voices: qsTr("Voice lists"), illustrate: qsTr("Illustrations") }
-                                    return names[modelData.feature] || modelData.feature
-                                }
-                                color: theme.ink2
-                                font.pixelSize: 12
-                            }
-                            Label {
-                                text: modelData.audioMinutes > 0.5
-                                      ? qsTr("%1 · %n min of audio", "", Math.round(modelData.audioMinutes)).arg(page.money(modelData.cost))
-                                      : qsTr("%1 · %n requests", "", modelData.requests).arg(page.money(modelData.cost))
-                                color: theme.ink3
-                                font.pixelSize: 12
-                                font.features: ({ "tnum": 1 })
-                            }
-                        }
-                    }
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    visible: ai.spentThisMonth > 0 || ai.usageThisMonth.length > 0
-                    Item { Layout.fillWidth: true }
-                    TextButton {
-                        size: "compact"
-                        ghost: true
-                        text: page.confirmingResetUsage ? qsTr("Reset this month?") : qsTr("Reset counter")
-                        onClicked: {
-                            if (!page.confirmingResetUsage) {
-                                page.confirmingResetUsage = true
-                                return
-                            }
-                            page.confirmingResetUsage = false
-                            ai.resetUsageThisMonth()
-                            toast.show(qsTr("Monthly usage counter reset"))
-                        }
-                    }
-                }
-
-                Label {
-                    Layout.fillWidth: true
-                    text: qsTr("Listening is about %1 an hour, or half that for books you download for offline. Asking about a book costs a few cents. These are estimates; Google's bill is the final word.")
-                          .arg(page.money(ai.listeningCost(60)))
-                    color: theme.ink4
-                    font.pixelSize: 12
-                    wrapMode: Text.Wrap
-                    lineHeight: 1.35
-                }
-            }
+    Loader {
+        id: budgetLoader
+        property bool wantOpen: false
+        property bool animatingOut: false
+        readonly property var instance: budgetLoader.item
+        active: budgetLoader.wantOpen || budgetLoader.animatingOut
+        function openSheet() { budgetLoader.animatingOut = false; budgetLoader.wantOpen = true; if (budgetLoader.instance) budgetLoader.instance.show() }
+        function closeSheet() {
+            budgetLoader.wantOpen = false
+            if (budgetLoader.instance && budgetLoader.instance.open) { budgetLoader.animatingOut = true; budgetLoader.instance.close() }
+            else budgetLoader.animatingOut = false
         }
+        sourceComponent: SettingsBudgetSheet {
+            id: budgetSheetItem; toastHost: page.toastHost
+            onClosed: {
+                budgetLoader.animatingOut = budgetSheetItem.visible
+                if (budgetLoader.animatingOut) budgetLoader.wantOpen = false
+                else Qt.callLater(() => { if (!budgetLoader.instance || !budgetLoader.instance.open) { budgetLoader.wantOpen = false; budgetLoader.animatingOut = false } })
+            }
+            onVisibleChanged: if (!budgetSheetItem.visible && !budgetLoader.wantOpen) Qt.callLater(() => { if (!budgetLoader.wantOpen) budgetLoader.animatingOut = false })
+        }
+        onLoaded: if (budgetLoader.wantOpen && budgetLoader.instance) budgetLoader.instance.show()
     }
 }

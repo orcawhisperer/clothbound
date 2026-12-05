@@ -1,3 +1,6 @@
+pragma ComponentBehavior: Bound
+
+import ClothboundCore
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -13,22 +16,22 @@ Rectangle {
     property string title
     property string description
     property string glyph
-    property color glyphColor: theme.accentInk
+    property color glyphColor: AppTheme.accentInk
     property alias headerExtra: extra.data
     default property alias content: body.data
 
     Layout.fillWidth: true
     implicitHeight: column.implicitHeight + 36
-    radius: Ui.radius(12, theme.radius)
-    color: theme.raised
+    radius: Ui.radius(12, AppTheme.radius)
+    color: AppTheme.raised
     border.width: 1
-    border.color: theme.hairline
+    border.color: AppTheme.hairline
 
     ColumnLayout {
         id: column
         x: 20
         y: 18
-        width: parent.width - 40
+        width: card.width - 40
         spacing: 12
 
         RowLayout {
@@ -45,7 +48,7 @@ Rectangle {
             Label {
                 Layout.fillWidth: true
                 text: card.title
-                color: theme.ink1
+                color: AppTheme.ink1
                 font.pixelSize: 14
                 font.weight: Font.DemiBold
                 elide: Text.ElideRight
@@ -57,7 +60,7 @@ Rectangle {
             Layout.fillWidth: true
             Layout.topMargin: card.title !== "" ? -6 : 0
             text: card.description
-            color: theme.ink3
+            color: AppTheme.ink3
             font.pixelSize: 12
             wrapMode: Text.Wrap
             lineHeight: 1.35

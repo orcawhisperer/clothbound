@@ -1,5 +1,8 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
+import ClothboundCore
 import "../components"
 
 import "../components/Icons.js" as Icons
@@ -28,36 +31,38 @@ Rectangle {
     signal defineHere()
     signal moreInCompanion()
     property bool defining: false
+
+    Accessible.role: Accessible.ToolBar
+    Accessible.name: qsTr("Selection actions")
+
     onVisibleChanged: {
-        if (!visible) {
-            defining = false
+        if (!bar.visible) {
+            bar.defining = false
         } else {
-            if (anchorRect && anchorArea)
-                place(anchorRect, anchorArea)
-            if (!theme.reducedMotion) {
+            if (bar.anchorRect && bar.anchorArea)
+                bar.place(bar.anchorRect, bar.anchorArea)
+            if (!AppTheme.reducedMotion) {
                 appearAnim.restart()
             } else {
-                opacity = 1
-                scale = 1
+                bar.opacity = 1
+                bar.scale = 1
             }
         }
     }
-    onTargetChanged: defining = false
+    onTargetChanged: bar.defining = false
 
     readonly property var colors: ["yellow", "green", "blue", "pink"]
     readonly property var swatches: Themes.swatches
     readonly property string selectedWords: (target && (target.text || target.quote) ? String(target.text || target.quote) : "").trim()
-    readonly property bool defineMatchesSelection: companion.feature === "define"
-        && (companion.subject.trim().toLowerCase() === selectedWords.toLowerCase() || selectedWords === "")
-    readonly property bool isLocalDefine: companion["whereLocal"] !== undefined
-                                        ? Boolean(companion["whereLocal"])
-                                        : (ai.routeFor("define") === "local" && ai.localIsLoopback)
+    readonly property bool defineMatchesSelection: AppCompanion.feature === "define"
+        && (AppCompanion.subject.trim().toLowerCase() === selectedWords.toLowerCase() || selectedWords === "")
+    readonly property bool isLocalDefine: AppCompanion.whereLocal
 
     property var anchorRect: null
     property var anchorArea: null
 
     function parseDefinition(raw) {
-        const cleaned = companion.sanitizeMarkdown(raw || "").trim()
+        const cleaned = AppCompanion.sanitizeMarkdown(raw || "").trim()
         if (!cleaned)
             return { pos: "", body: "", sourceNote: "" }
         let lines = cleaned.split(/\r?\n/).map(l => l.trim()).filter(l => l.length > 0)
@@ -104,7 +109,7 @@ Rectangle {
     }
 
     readonly property var parsedDefine: defineMatchesSelection
-        ? parseDefinition(companion.answer) : ({ pos: "", body: "", sourceNote: "" })
+        ? parseDefinition(AppCompanion.answer) : ({ pos: "", body: "", sourceNote: "" })
 
     readonly property real maxPopoverWidth: anchorArea && anchorArea.width > 0
         ? Math.max(220, anchorArea.width - 20) : 520
@@ -116,28 +121,29 @@ Rectangle {
     // the selection"), flipping above only when there is no room below, and
     // strictly clamped inside viewport bounds even on narrow or resized windows.
     function place(rect, area) {
-        anchorRect = rect
-        anchorArea = area
+        bar.anchorRect = rect
+        bar.anchorArea = area
         if (!rect || !area)
             return
         const margin = 10
         const w = bar.width
         const h = bar.height
         const maxX = Math.max(margin, area.width - w - margin)
-        x = Math.max(margin, Math.min(maxX, rect.x + rect.width / 2 - w / 2))
+        bar.x = Math.max(margin, Math.min(maxX, rect.x + rect.width / 2 - w / 2))
         const below = rect.y + rect.height + 12
         const above = rect.y - h - 12
         const maxY = Math.max(margin, area.height - h - margin)
         if (below + h <= area.height - margin)
-            y = Math.max(margin, below)
+            bar.y = Math.max(margin, below)
         else if (above >= margin)
-            y = Math.min(maxY, above)
+            bar.y = Math.min(maxY, above)
         else
-            y = Math.max(margin, Math.min(maxY, below))
+            bar.y = Math.max(margin, Math.min(maxY, below))
     }
 
     Connections {
         target: bar.anchorArea
+        enabled: bar.anchorArea !== null
         function onWidthChanged() {
             if (bar.visible && bar.anchorRect && bar.anchorArea)
                 bar.place(bar.anchorRect, bar.anchorArea)
@@ -148,8 +154,8 @@ Rectangle {
         }
     }
 
-    onWidthChanged: if (visible && anchorRect && anchorArea) place(anchorRect, anchorArea)
-    onHeightChanged: if (visible && anchorRect && anchorArea) place(anchorRect, anchorArea)
+    onWidthChanged: if (bar.visible && bar.anchorRect && bar.anchorArea) bar.place(bar.anchorRect, bar.anchorArea)
+    onHeightChanged: if (bar.visible && bar.anchorRect && bar.anchorArea) bar.place(bar.anchorRect, bar.anchorArea)
 
     ParallelAnimation {
         id: appearAnim
@@ -158,12 +164,12 @@ Rectangle {
     }
 
     transformOrigin: Item.Top
-    width: Math.min(desiredWidth, maxPopoverWidth)
-    height: defining ? 40 + definition.implicitHeight + 14 : 40
-    radius: Ui.radius(12, theme.radius)
-    color: look.popover
+    width: Math.min(bar.desiredWidth, bar.maxPopoverWidth)
+    height: bar.defining ? 40 + definition.implicitHeight + 14 : 40
+    radius: Ui.radius(12, AppTheme.radius)
+    color: bar.look ? bar.look.popover : AppTheme.overlay
     border.width: 1
-    border.color: look.dark ? Qt.rgba(1, 1, 1, 0.09) : look.line
+    border.color: (bar.look && bar.look.dark) ? Qt.rgba(1, 1, 1, 0.09) : (bar.look ? bar.look.line : AppTheme.separator)
 
     Keys.onEscapePressed: bar.visible = false
 
@@ -171,7 +177,7 @@ Rectangle {
     MouseArea {
         anchors.fill: parent
         acceptedButtons: Qt.AllButtons
-        onWheel: (wheel) => wheel.accepted = true
+        onWheel: (wheel) => { wheel.accepted = true }
     }
 
     // Soft layered elevation shadow (04_companion: 0 20px 50px rgba(0,0,0,0.5)).
@@ -182,18 +188,18 @@ Rectangle {
         anchors.rightMargin: -4
         anchors.topMargin: 8
         anchors.bottomMargin: -14
-        radius: parent.radius > 0 ? parent.radius + 4 : 0
+        radius: bar.radius > 0 ? bar.radius + 4 : 0
         color: "black"
-        opacity: bar.look.dark ? 0.34 : 0.10
+        opacity: (bar.look && bar.look.dark) ? 0.34 : 0.10
     }
     Rectangle {
         z: -1
         anchors.fill: parent
         anchors.topMargin: 3
         anchors.bottomMargin: -5
-        radius: parent.radius
+        radius: bar.radius
         color: "black"
-        opacity: bar.look.dark ? 0.28 : 0.08
+        opacity: (bar.look && bar.look.dark) ? 0.28 : 0.08
     }
 
     // A word button on the popover: Note, Define, Explain, Translate.
@@ -205,18 +211,20 @@ Rectangle {
         implicitWidth: wordLabel.implicitWidth + 14
         hoverEnabled: true
         focusPolicy: Qt.NoFocus
+        Accessible.role: Accessible.Button
+        Accessible.name: word.text
         HoverHandler { cursorShape: Qt.PointingHandCursor }
         background: Rectangle {
-            radius: Ui.radius(7, theme.radius)
-            color: word.on ? Ui.tint(bar.look.fg, 0.10)
-                 : word.pressed ? Ui.tint(bar.look.fg, 0.14)
-                 : word.hovered ? Ui.tint(bar.look.fg, 0.07) : "transparent"
-            Behavior on color { enabled: !theme.reducedMotion; ColorAnimation { duration: 90 } }
+            radius: Ui.radius(7, AppTheme.radius)
+            color: word.on ? Ui.tint(bar.look ? bar.look.fg : AppTheme.ink1, 0.10)
+                 : word.pressed ? Ui.tint(bar.look ? bar.look.fg : AppTheme.ink1, 0.14)
+                 : word.hovered ? Ui.tint(bar.look ? bar.look.fg : AppTheme.ink1, 0.07) : "transparent"
+            Behavior on color { enabled: !AppTheme.reducedMotion; ColorAnimation { duration: 90 } }
         }
         contentItem: Label {
             id: wordLabel
             text: word.text
-            color: bar.look.fg
+            color: bar.look ? bar.look.fg : AppTheme.ink1
             font.pixelSize: 13
             font.weight: Font.Medium
             horizontalAlignment: Text.AlignHCenter
@@ -249,17 +257,19 @@ Rectangle {
                 delegate: AbstractButton {
                     id: swatch
                     required property string modelData
-                    readonly property bool current: bar.forMark && bar.target.color === modelData
+                    readonly property bool current: bar.forMark && bar.target.color === swatch.modelData
                     anchors.verticalCenter: parent.verticalCenter
                     implicitWidth: 28
                     implicitHeight: 28
                     hoverEnabled: true
                     focusPolicy: Qt.NoFocus
                     HoverHandler { cursorShape: Qt.PointingHandCursor }
-                    Accessible.name: qsTr("Highlight %1").arg(modelData)
+                    Accessible.role: Accessible.Button
+                    Accessible.name: qsTr("Highlight %1").arg(swatch.modelData)
+                    Accessible.checked: swatch.current
                     background: Rectangle {
-                        radius: Ui.radius(7, theme.radius)
-                        color: swatch.hovered ? Ui.tint(bar.look.fg, 0.07) : "transparent"
+                        radius: Ui.radius(7, AppTheme.radius)
+                        color: swatch.hovered ? Ui.tint(bar.look ? bar.look.fg : AppTheme.ink1, 0.07) : "transparent"
                     }
                     contentItem: Item {
                         Rectangle {
@@ -269,15 +279,15 @@ Rectangle {
                             radius: width / 2
                             color: bar.swatches[swatch.modelData]
                             border.width: swatch.current ? 2 : 0
-                            border.color: bar.look.fg
+                            border.color: bar.look ? bar.look.fg : AppTheme.ink1
                             Behavior on width {
-                                enabled: !theme.reducedMotion
+                                enabled: !AppTheme.reducedMotion
                                 NumberAnimation { duration: 90 }
                             }
                         }
                     }
-                    onClicked: bar.highlight(modelData)
-                    ToolTip.visible: hovered
+                    onClicked: bar.highlight(swatch.modelData)
+                    ToolTip.visible: swatch.hovered
                     ToolTip.delay: 600
                     ToolTip.text: bar.forMark ? qsTr("Change the color") : qsTr("Highlight")
                 }
@@ -291,12 +301,12 @@ Rectangle {
                     anchors.centerIn: parent
                     width: 1
                     height: 18
-                    color: bar.look.dark ? Qt.rgba(1, 1, 1, 0.10) : bar.look.line
+                    color: (bar.look && bar.look.dark) ? Qt.rgba(1, 1, 1, 0.10) : (bar.look ? bar.look.line : AppTheme.separator)
                 }
             }
 
             Word {
-                on: bar.forMark && (bar.target.note || "") !== ""
+                on: bar.forMark && String(bar.target.note || "") !== ""
                 text: qsTr("Note")
                 onClicked: bar.note()
             }
@@ -305,7 +315,7 @@ Rectangle {
                 on: bar.defining
                 text: qsTr("Define")
                 onClicked: {
-                    if (bar.defining && bar.defineMatchesSelection && !companion.busy) {
+                    if (bar.defining && bar.defineMatchesSelection && !AppCompanion.busy) {
                         bar.defining = false
                     } else {
                         bar.defining = true
@@ -323,7 +333,7 @@ Rectangle {
                 tabFocusable: false
                 glyph: Icons.copy
                 look: bar.look
-                tone: bar.look.inkSoft || bar.look.fg
+                tone: bar.look ? (bar.look.inkSoft || bar.look.fg) : AppTheme.ink1
                 tip: qsTr("Copy")
                 onClicked: bar.copy()
             }
@@ -335,7 +345,7 @@ Rectangle {
                 visible: !bar.forMark
                 glyph: Icons.headphones
                 look: bar.look
-                tone: bar.look.inkSoft || bar.look.fg
+                tone: bar.look ? (bar.look.inkSoft || bar.look.fg) : AppTheme.ink1
                 tip: qsTr("Listen from here")
                 onClicked: bar.listen()
             }
@@ -347,7 +357,7 @@ Rectangle {
                 visible: bar.forMark
                 glyph: Icons.trash
                 look: bar.look
-                tone: bar.look.inkSoft || bar.look.fg
+                tone: bar.look ? (bar.look.inkSoft || bar.look.fg) : AppTheme.ink1
                 tip: qsTr("Remove the highlight")
                 onClicked: bar.remove()
             }
@@ -366,7 +376,7 @@ Rectangle {
         Rectangle {
             width: parent.width
             height: 1
-            color: bar.look.dark ? Qt.rgba(1, 1, 1, 0.07) : bar.look.line
+            color: (bar.look && bar.look.dark) ? Qt.rgba(1, 1, 1, 0.07) : (bar.look ? bar.look.line : AppTheme.separator)
         }
 
         Column {
@@ -383,7 +393,7 @@ Rectangle {
                 Label {
                     anchors.baseline: posLabel.visible ? posLabel.baseline : undefined
                     text: bar.selectedWords
-                    color: bar.look.fg
+                    color: bar.look ? bar.look.fg : AppTheme.ink1
                     font.family: "Literata"
                     font.pixelSize: 17
                     font.weight: Font.DemiBold
@@ -394,32 +404,32 @@ Rectangle {
                     id: posLabel
                     visible: bar.parsedDefine.pos !== ""
                     text: bar.parsedDefine.pos
-                    color: bar.look.muted
+                    color: bar.look ? bar.look.muted : AppTheme.ink3
                     font.pixelSize: 13
                     font.italic: true
                 }
             }
 
             Row {
-                visible: companion.busy && bar.defineMatchesSelection && bar.parsedDefine.body === ""
+                visible: AppCompanion.busy && bar.defineMatchesSelection && bar.parsedDefine.body === ""
                 spacing: 8
                 BusyIndicator { width: 16; height: 16; padding: 0; running: parent.visible }
                 Label {
                     anchors.verticalCenter: parent.verticalCenter
-                    text: companion.status !== "" ? companion.status : qsTr("Looking it up…")
-                    color: bar.look.muted
+                    text: AppCompanion.status !== "" ? AppCompanion.status : qsTr("Looking it up…")
+                    color: bar.look ? bar.look.muted : AppTheme.ink3
                     font.pixelSize: 12
                 }
             }
 
             Column {
                 width: parent.width
-                visible: bar.defineMatchesSelection && !companion.busy && companion.problem !== ""
+                visible: bar.defineMatchesSelection && !AppCompanion.busy && AppCompanion.problem !== ""
                 spacing: 8
                 Label {
                     width: parent.width
-                    text: companion.problem
-                    color: bar.look.muted
+                    text: AppCompanion.problem
+                    color: bar.look ? bar.look.muted : AppTheme.ink3
                     font.pixelSize: 12
                     wrapMode: Text.Wrap
                     lineHeight: 1.4
@@ -428,17 +438,21 @@ Rectangle {
                     spacing: 12
                     Label {
                         text: qsTr("Try again")
-                        color: bar.look.accentInk || bar.look.link
+                        color: bar.look ? (bar.look.accentInk || bar.look.link) : AppTheme.accentInk
                         font.pixelSize: 12
                         font.weight: Font.Medium
+                        Accessible.role: Accessible.Button
+                        Accessible.name: text
                         TapHandler { onTapped: bar.defineHere() }
                         HoverHandler { cursorShape: Qt.PointingHandCursor }
                     }
                     Label {
                         text: qsTr("Open Companion")
-                        color: bar.look.accentInk || bar.look.link
+                        color: bar.look ? (bar.look.accentInk || bar.look.link) : AppTheme.accentInk
                         font.pixelSize: 12
                         font.weight: Font.Medium
+                        Accessible.role: Accessible.Button
+                        Accessible.name: text
                         TapHandler { onTapped: bar.moreInCompanion() }
                         HoverHandler { cursorShape: Qt.PointingHandCursor }
                     }
@@ -465,8 +479,8 @@ Rectangle {
                     wrapMode: Text.Wrap
                     textFormat: TextEdit.MarkdownText
                     text: bar.parsedDefine.body
-                    color: bar.look.fg
-                    selectionColor: Ui.tint(bar.look.link, 0.35)
+                    color: bar.look ? bar.look.fg : AppTheme.ink1
+                    selectionColor: Ui.tint(bar.look ? bar.look.link : AppTheme.accentInk, 0.35)
                     font.pixelSize: 13
                     Keys.onEscapePressed: bar.visible = false
                 }
@@ -475,7 +489,7 @@ Rectangle {
             Row {
                 width: parent.width
                 topPadding: 4
-                visible: bar.defineMatchesSelection && !companion.busy && bar.parsedDefine.body !== ""
+                visible: bar.defineMatchesSelection && !AppCompanion.busy && bar.parsedDefine.body !== ""
                 spacing: 6
                 Glyph {
                     anchors.verticalCenter: parent.verticalCenter
@@ -483,15 +497,15 @@ Rectangle {
                     height: 12
                     stroke: 2
                     path: bar.isLocalDefine ? Icons.computer : Icons.cloud
-                    color: bar.look.muted
+                    color: bar.look ? bar.look.muted : AppTheme.ink3
                 }
                 Label {
                     anchors.verticalCenter: parent.verticalCenter
                     width: Math.max(40, parent.width - 12 - moreLink.implicitWidth - 18)
                     text: bar.parsedDefine.sourceNote !== ""
-                          ? (companion.where ? companion.where + " · " + bar.parsedDefine.sourceNote : bar.parsedDefine.sourceNote)
-                          : companion.where
-                    color: bar.look.muted
+                          ? (AppCompanion.where ? AppCompanion.where + " · " + bar.parsedDefine.sourceNote : bar.parsedDefine.sourceNote)
+                          : AppCompanion.where
+                    color: bar.look ? bar.look.muted : AppTheme.ink3
                     font.pixelSize: 11
                     elide: Text.ElideRight
                 }
@@ -499,9 +513,11 @@ Rectangle {
                     id: moreLink
                     anchors.verticalCenter: parent.verticalCenter
                     text: qsTr("Ask Companion")
-                    color: bar.look.accentInk || bar.look.link
+                    color: bar.look ? (bar.look.accentInk || bar.look.link) : AppTheme.accentInk
                     font.pixelSize: 11
                     font.weight: Font.Medium
+                    Accessible.role: Accessible.Button
+                    Accessible.name: text
                     TapHandler { onTapped: bar.moreInCompanion() }
                     HoverHandler { cursorShape: Qt.PointingHandCursor }
                 }

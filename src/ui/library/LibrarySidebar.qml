@@ -1,3 +1,6 @@
+pragma ComponentBehavior: Bound
+
+import ClothboundCore
 import QtCore
 import QtQml
 import QtQuick
@@ -17,11 +20,12 @@ Rectangle {
     id: side
 
     property bool collapsed: false
+    property var toastHost: null
     readonly property real defaultExpandedWidth: 232
     readonly property real minExpandedWidth: 184
-    readonly property real maxExpandedWidth: Math.min(380, parent && parent.width > 0 ? Math.max(240, Math.floor(parent.width * 0.42)) : 380)
-    property real preferredExpandedWidth: defaultExpandedWidth
-    readonly property real expandedWidth: Math.max(minExpandedWidth, Math.min(maxExpandedWidth, Math.round(preferredExpandedWidth)))
+    readonly property real maxExpandedWidth: Math.min(380, side.parent && side.parent.width > 0 ? Math.max(240, Math.floor(side.parent.width * 0.42)) : 380)
+    property real preferredExpandedWidth: side.defaultExpandedWidth
+    readonly property real expandedWidth: Math.max(side.minExpandedWidth, Math.min(side.maxExpandedWidth, Math.round(side.preferredExpandedWidth)))
     readonly property real railWidth: 60
     readonly property bool resizing: resizeHandle.active
     property bool widthAnimReady: false
@@ -38,25 +42,25 @@ Rectangle {
     signal addUrlRequested()
 
     function loadPersistedWidth() {
-        if (!persistedSettings)
+        if (!side.persistedSettings)
             return
-        const raw = persistedSettings.value("sidebarWidth", defaultExpandedWidth)
+        const raw = side.persistedSettings.value("sidebarWidth", side.defaultExpandedWidth)
         const saved = Number(raw)
         if (isFinite(saved) && saved > 0)
-            preferredExpandedWidth = Math.max(minExpandedWidth, Math.min(380, Math.round(saved)))
+            side.preferredExpandedWidth = Math.max(side.minExpandedWidth, Math.min(380, Math.round(saved)))
     }
     function persistWidth(w) {
-        if (!persistedSettings)
+        if (!side.persistedSettings)
             return
-        persistedSettings.setValue("sidebarWidth", Math.round(w))
-        persistedSettings.sync()
+        side.persistedSettings.setValue("sidebarWidth", Math.round(w))
+        side.persistedSettings.sync()
     }
 
     Instantiator {
-        active: typeof settingsUrl !== "undefined" && String(settingsUrl) !== ""
+        active: AppRuntime.settingsUrl.toString() !== ""
         delegate: Settings {
             id: sidebarSettings
-            location: settingsUrl
+            location: AppRuntime.settingsUrl
             category: "library"
             Component.onCompleted: {
                 side.persistedSettings = sidebarSettings
@@ -71,34 +75,34 @@ Rectangle {
 
     Component.onCompleted: Qt.callLater(() => { side.widthAnimReady = true })
     onCollapsedChanged: {
-        if (collapsed) {
+        if (side.collapsed) {
             resizeHandle.active = false
             resizeHandle.moved = false
         }
     }
 
-    readonly property var works: library.works
-    readonly property var counts: library.shelfCounts
-    readonly property bool emptyLibrary: library.bookCount === 0
-    readonly property bool onShelf: works.collectionId === 0 && works.formatFilter === "" && works.seriesFilter === ""
-    readonly property bool onFormatShelf: works.collectionId === 0 && works.statusFilter === "" && works.seriesFilter === ""
-    readonly property bool showListeningSection: (counts.downloaded || 0) > 0 || (counts.audiobooks || 0) > 0
-                                                 || works.statusFilter === "downloaded" || works.statusFilter === "audiobooks"
+    readonly property var works: AppLibrary.works
+    readonly property var counts: AppLibrary.shelfCounts
+    readonly property bool emptyLibrary: AppLibrary.bookCount === 0
+    readonly property bool onShelf: side.works.collectionId === 0 && side.works.formatFilter === "" && side.works.seriesFilter === ""
+    readonly property bool onFormatShelf: side.works.collectionId === 0 && side.works.statusFilter === "" && side.works.seriesFilter === ""
+    readonly property bool showListeningSection: (side.counts.downloaded || 0) > 0 || (side.counts.audiobooks || 0) > 0
+                                                 || side.works.statusFilter === "downloaded" || side.works.statusFilter === "audiobooks"
 
     function showShelf(status) {
-        filterNavigated()
-        works.clearFilters()
-        works.statusFilter = status
+        side.filterNavigated()
+        side.works.clearFilters()
+        side.works.statusFilter = status
     }
     function showFormat(format) {
-        filterNavigated()
-        works.clearFilters()
-        works.formatFilter = format
+        side.filterNavigated()
+        side.works.clearFilters()
+        side.works.formatFilter = format
     }
     function showCollection(id) {
-        filterNavigated()
-        works.clearFilters()
-        works.collectionId = id
+        side.filterNavigated()
+        side.works.clearFilters()
+        side.works.collectionId = id
     }
     function shortFolder(path) {
         if (!path)
@@ -108,9 +112,9 @@ Rectangle {
     function deleteCollectionItem(col) {
         if (!col)
             return
-        library.deleteCollection(col.id)
-        if (typeof toast !== "undefined" && toast)
-            toast.show(qsTr("Deleted “%1”").arg(col.name))
+        AppLibrary.deleteCollection(col.id)
+        if (side.toastHost)
+            side.toastHost.show(qsTr("Deleted “%1”").arg(col.name))
     }
     function openCollectionMenu(col, anchorItem) {
         if (!col)
@@ -122,18 +126,18 @@ Rectangle {
             collectionMenu.popup()
     }
 
-    width: collapsed ? railWidth : expandedWidth
+    width: side.collapsed ? side.railWidth : side.expandedWidth
     Behavior on width {
-        enabled: side.widthAnimReady && !side.resizing && !theme.reducedMotion
+        enabled: side.widthAnimReady && !side.resizing && !AppTheme.reducedMotion
         NumberAnimation { duration: 350; easing.type: Easing.OutQuart }
     }
-    color: theme.sidebar
+    color: AppTheme.sidebar
 
     Rectangle {
         anchors.right: parent.right
         width: 1
         height: parent.height
-        color: theme.hairline
+        color: AppTheme.hairline
     }
 
     // Subtle 8 px drag-resize sash straddling the right divider border; invisible
@@ -160,44 +164,44 @@ Rectangle {
         onPressed: (mouse) => {
             if (!side.parent || side.collapsed)
                 return
-            const pt = mapToItem(side.parent, mouse.x, mouse.y)
-            startParentX = pt.x
-            startWidth = Math.max(side.minExpandedWidth, Math.min(side.maxExpandedWidth, side.width))
-            moved = false
-            active = true
+            const pt = resizeHandle.mapToItem(side.parent, mouse.x, mouse.y)
+            resizeHandle.startParentX = pt.x
+            resizeHandle.startWidth = Math.max(side.minExpandedWidth, Math.min(side.maxExpandedWidth, side.width))
+            resizeHandle.moved = false
+            resizeHandle.active = true
         }
         onPositionChanged: (mouse) => {
-            if (!active || !pressed || !side.parent || side.collapsed)
+            if (!resizeHandle.active || !resizeHandle.pressed || !side.parent || side.collapsed)
                 return
-            const pt = mapToItem(side.parent, mouse.x, mouse.y)
-            const delta = side.LayoutMirroring.enabled ? (startParentX - pt.x) : (pt.x - startParentX)
-            if (!moved && Math.abs(delta) < 1)
+            const pt = resizeHandle.mapToItem(side.parent, mouse.x, mouse.y)
+            const delta = side.LayoutMirroring.enabled ? (resizeHandle.startParentX - pt.x) : (pt.x - resizeHandle.startParentX)
+            if (!resizeHandle.moved && Math.abs(delta) < 1)
                 return
-            moved = true
-            const clamped = Math.max(side.minExpandedWidth, Math.min(side.maxExpandedWidth, Math.round(startWidth + delta)))
+            resizeHandle.moved = true
+            const clamped = Math.max(side.minExpandedWidth, Math.min(side.maxExpandedWidth, Math.round(resizeHandle.startWidth + delta)))
             side.preferredExpandedWidth = clamped
         }
         onReleased: {
-            if (!active)
+            if (!resizeHandle.active)
                 return
-            const didMove = moved
-            active = false
-            moved = false
+            const didMove = resizeHandle.moved
+            resizeHandle.active = false
+            resizeHandle.moved = false
             if (didMove)
                 side.persistWidth(side.expandedWidth)
         }
         onCanceled: {
-            if (!active)
+            if (!resizeHandle.active)
                 return
-            const didMove = moved
-            active = false
-            moved = false
+            const didMove = resizeHandle.moved
+            resizeHandle.active = false
+            resizeHandle.moved = false
             if (didMove)
                 side.persistWidth(side.expandedWidth)
         }
         onDoubleClicked: {
-            active = false
-            moved = false
+            resizeHandle.active = false
+            resizeHandle.moved = false
             const target = Math.max(side.minExpandedWidth, Math.min(side.maxExpandedWidth, side.defaultExpandedWidth))
             side.preferredExpandedWidth = target
             side.persistWidth(target)
@@ -208,10 +212,10 @@ Rectangle {
             y: 0
             width: 2
             height: parent.height
-            color: theme.accent
+            color: AppTheme.accent
             opacity: resizeHandle.active ? 0.8 : (resizeHandle.containsMouse ? 0.45 : 0)
             Behavior on opacity {
-                enabled: !theme.reducedMotion
+                enabled: !AppTheme.reducedMotion
                 NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
             }
         }
@@ -236,17 +240,17 @@ Rectangle {
         hoverEnabled: true
         focusPolicy: Qt.TabFocus
         Accessible.role: Accessible.ListItem
-        Accessible.name: text
-        Accessible.selected: current
+        Accessible.name: row.text
+        Accessible.selected: row.current
 
         background: Rectangle {
-            radius: Ui.radius(7, theme.radius)
-            color: row.dropTarget ? theme.accentSoft
-                 : row.current ? theme.accentSoft
-                 : row.pressed ? theme.fillPressed
-                 : row.hovered ? theme.fill : "transparent"
+            radius: Ui.radius(7, AppTheme.radius)
+            color: row.dropTarget ? AppTheme.accentSoft
+                 : row.current ? AppTheme.accentSoft
+                 : row.pressed ? AppTheme.fillPressed
+                 : row.hovered ? AppTheme.fill : "transparent"
             border.width: row.visualFocus ? 2 : (row.dropTarget ? 1.5 : 0)
-            border.color: theme.accent
+            border.color: AppTheme.accent
         }
         contentItem: Item {
             Glyph {
@@ -259,7 +263,7 @@ Rectangle {
                 height: 16
                 stroke: 1.7
                 path: row.glyph
-                color: row.current ? theme.accentInk : (row.muted ? theme.ink4 : theme.ink3)
+                color: row.current ? AppTheme.accentInk : (row.muted ? AppTheme.ink4 : AppTheme.ink3)
             }
             Rectangle {
                 id: swatch
@@ -269,7 +273,7 @@ Rectangle {
                 anchors.verticalCenter: parent.verticalCenter
                 width: 10
                 height: 10
-                radius: Ui.radius(3, theme.radius)
+                radius: Ui.radius(3, AppTheme.radius)
                 color: row.swatchColor
             }
             Label {
@@ -280,7 +284,7 @@ Rectangle {
                 anchors.verticalCenter: parent.verticalCenter
                 visible: !side.collapsed
                 text: row.text
-                color: row.current ? theme.ink1 : (row.muted ? theme.ink4 : theme.ink2)
+                color: row.current ? AppTheme.ink1 : (row.muted ? AppTheme.ink4 : AppTheme.ink2)
                 font.pixelSize: 13
                 font.weight: row.current ? Font.Medium : Font.Normal
                 elide: Text.ElideRight
@@ -292,7 +296,7 @@ Rectangle {
                 anchors.verticalCenter: parent.verticalCenter
                 visible: !side.collapsed && row.count >= 0 && !row.reserveActionSlot
                 text: row.count >= 0 ? row.count.toLocaleString(Qt.locale(), "f", 0) : ""
-                color: row.current ? theme.ink3 : theme.ink4
+                color: row.current ? AppTheme.ink3 : AppTheme.ink4
                 font.pixelSize: 13
                 font.features: ({ "tnum": 1 })
             }
@@ -301,17 +305,18 @@ Rectangle {
             acceptedButtons: Qt.RightButton
             onTapped: row.contextRequested()
         }
-        ToolTip.visible: side.collapsed && hovered
+        ToolTip.visible: side.collapsed && row.hovered
         ToolTip.text: row.count >= 0 ? qsTr("%1 · %2").arg(row.text).arg(row.count) : row.text
         ToolTip.delay: 300
     }
 
     // Sentence-case section label (11/600, +0.02em) — collapses to a subtle rule.
     component GroupLabel: Item {
+        id: groupLbl
         property alias text: label.text
         property bool compact: false
         width: side.width
-        height: side.collapsed ? (compact ? 6 : 18) : (compact ? 24 : 38)
+        height: side.collapsed ? (groupLbl.compact ? 6 : 18) : (groupLbl.compact ? 24 : 38)
         Label {
             id: label
             anchors.left: parent.left
@@ -321,18 +326,18 @@ Rectangle {
             anchors.bottom: parent.bottom
             anchors.bottomMargin: 6
             visible: !side.collapsed
-            color: theme.ink4
+            color: AppTheme.ink4
             font.pixelSize: 11
             font.weight: Font.DemiBold
             font.letterSpacing: 0.22
             elide: Text.ElideRight
         }
         Rectangle {
-            visible: side.collapsed && !parent.compact
+            visible: side.collapsed && !groupLbl.compact
             anchors.centerIn: parent
             width: 20
             height: 1
-            color: theme.hairline
+            color: AppTheme.hairline
         }
     }
 
@@ -359,7 +364,7 @@ Rectangle {
                 anchors.verticalCenter: parent.verticalCenter
                 width: Math.min(implicitWidth, Math.max(0, header.width - 18 - 20 - 9 - 28 - 18))
                 text: "Clothbound"
-                color: theme.ink1
+                color: AppTheme.ink1
                 font.pixelSize: 14
                 font.weight: Font.DemiBold
                 font.letterSpacing: -0.14
@@ -374,7 +379,7 @@ Rectangle {
             width: 28
             height: 28
             glyph: Icons.sidebar
-            tone: theme.ink3
+            tone: AppTheme.ink3
             tip: side.collapsed ? qsTr("Show sidebar (Ctrl+B)") : qsTr("Hide sidebar (Ctrl+B)")
             onClicked: side.toggleRequested()
         }
@@ -398,7 +403,7 @@ Rectangle {
 
         Column {
             id: column
-            width: parent.width
+            width: scroller.width
             spacing: 1
 
             GroupLabel {
@@ -493,22 +498,22 @@ Rectangle {
 
             // Collections section: color swatches, drag-drop targets, + New collection.
             GroupLabel {
-                visible: !side.emptyLibrary || library.collections.length > 0
+                visible: !side.emptyLibrary || AppLibrary.collections.length > 0
                 text: qsTr("Collections")
             }
             Repeater {
-                model: library.collections
+                model: AppLibrary.collections
                 delegate: ShelfRow {
                     id: colRow
                     required property var modelData
-                    text: modelData.name
-                    swatchColor: Ui.collectionColor(modelData.name)
-                    count: modelData.count
-                    current: side.works.collectionId === modelData.id
+                    text: colRow.modelData.name
+                    swatchColor: Ui.collectionColor(colRow.modelData.name)
+                    count: colRow.modelData.count
+                    current: side.works.collectionId === colRow.modelData.id
                     dropTarget: colDrop.containsDrag
                     reserveActionSlot: colMoreBtn.visible
-                    onClicked: side.showCollection(modelData.id)
-                    onContextRequested: side.openCollectionMenu(modelData, colRow)
+                    onClicked: side.showCollection(colRow.modelData.id)
+                    onContextRequested: side.openCollectionMenu(colRow.modelData, colRow)
                     Keys.onPressed: (event) => {
                         if (event.key === Qt.Key_F2) {
                             side.renameCollection(colRow.modelData.id, colRow.modelData.name)
@@ -532,7 +537,7 @@ Rectangle {
                         height: 24
                         tabFocusable: true
                         glyph: Icons.more
-                        tone: theme.ink3
+                        tone: AppTheme.ink3
                         tip: qsTr("Collection actions (F2 rename · Del delete)")
                         Accessible.name: qsTr("Actions for %1").arg(colRow.modelData.name)
                         onClicked: side.openCollectionMenu(colRow.modelData, colMoreBtn)
@@ -543,7 +548,7 @@ Rectangle {
                         keys: ["clothbound/book", "text/uri-list"]
                         onDropped: (drop) => {
                             if (drop.hasUrls && drop.urls.length > 0) {
-                                library.addUrlsToCollection(drop.urls, colRow.modelData.id)
+                                AppLibrary.addUrlsToCollection(drop.urls, colRow.modelData.id)
                                 drop.acceptProposedAction()
                             } else if (drop.keys.indexOf("clothbound/book") >= 0) {
                                 side.bookDroppedOnCollection(colRow.modelData.id, colRow.modelData.name)
@@ -554,7 +559,7 @@ Rectangle {
                 }
             }
             ShelfRow {
-                visible: !side.emptyLibrary || library.collections.length > 0 || side.collapsed
+                visible: !side.emptyLibrary || AppLibrary.collections.length > 0 || side.collapsed
                 text: qsTr("New collection")
                 glyph: Icons.plus
                 muted: true
@@ -607,13 +612,13 @@ Rectangle {
 
         // J2 transient watching card while books arrive.
         Rectangle {
-            visible: !side.collapsed && library.scanning && library.folders.length > 0
-            width: parent.width
+            visible: !side.collapsed && AppLibrary.scanning && AppLibrary.folders.length > 0
+            width: footerCol.width
             height: watchCol.implicitHeight + 20
-            radius: Ui.radius(10, theme.radius)
-            color: Ui.tint(theme.ink1, 0.04)
+            radius: Ui.radius(10, AppTheme.radius)
+            color: Ui.tint(AppTheme.ink1, 0.04)
             border.width: 1
-            border.color: Ui.tint(theme.ink1, 0.06)
+            border.color: Ui.tint(AppTheme.ink1, 0.06)
 
             Column {
                 id: watchCol
@@ -626,10 +631,10 @@ Rectangle {
 
                 Label {
                     width: parent.width
-                    text: library.folders.length > 0
-                          ? qsTr("Watching %1").arg(side.shortFolder(library.folders[0])) : ""
+                    text: AppLibrary.folders.length > 0
+                          ? qsTr("Watching %1").arg(side.shortFolder(AppLibrary.folders[0])) : ""
                     textFormat: Text.PlainText
-                    color: theme.ink1
+                    color: AppTheme.ink1
                     font.pixelSize: 12
                     font.weight: Font.Medium
                     elide: Text.ElideMiddle
@@ -637,7 +642,7 @@ Rectangle {
                 Label {
                     width: parent.width
                     text: qsTr("New books there are added by themselves.")
-                    color: theme.ink3
+                    color: AppTheme.ink3
                     font.pixelSize: 11
                     wrapMode: Text.Wrap
                     lineHeight: 1.35
@@ -647,42 +652,43 @@ Rectangle {
 
         AbstractButton {
             id: footer
-            visible: !(side.emptyLibrary && library.scanning)
-            width: parent.width
+            visible: !(side.emptyLibrary && AppLibrary.scanning)
+            width: footerCol.width
             height: side.collapsed ? 40 : 52
             hoverEnabled: true
             focusPolicy: Qt.TabFocus
 
-            readonly property bool setUp: ai.hasKey || ai.hasLocal
-            readonly property string where: !setUp ? "none"
-                                           : ai.preset === "local" ? "local"
-                                           : ai.preset === "cloud" ? "cloud" : "hybrid"
+            readonly property bool setUp: AppAi.hasKey || AppAi.hasLocal
+            readonly property string where: !footer.setUp ? "none"
+                                           : AppAi.preset === "local" ? "local"
+                                           : AppAi.preset === "cloud" ? "cloud" : "hybrid"
             readonly property string title: qsTr("Settings")
             readonly property string detail: {
-                if (!setUp)
+                if (!footer.setUp)
                     return qsTr("Reading, voices, AI")
-                if (where === "hybrid")
-                    return qsTr("Hybrid · Gemini + local")
-                if (where === "cloud") {
-                    const spent = Number(ai.spentThisMonth).toLocaleCurrencyString(Qt.locale("en_US"), "$")
-                    return ai.unlimitedBudget || ai.budget <= 0
-                        ? qsTr("Gemini · %1").arg(spent)
-                        : qsTr("Gemini · %1 / %2").arg(spent)
-                              .arg(Number(ai.budget).toLocaleCurrencyString(Qt.locale("en_US"), "$"))
+                if (footer.where === "hybrid")
+                    return qsTr("Hybrid · %1 + local").arg(AppAi.providerName)
+                if (footer.where === "cloud") {
+                    const spent = Number(AppAi.spentThisMonth).toLocaleCurrencyString(Qt.locale("en_US"), "$")
+                    return AppAi.unlimitedBudget || AppAi.budget <= 0
+                        ? qsTr("%1 · %2").arg(AppAi.providerName).arg(spent)
+                        : qsTr("%1 · %2 / %3").arg(AppAi.providerName).arg(spent)
+                              .arg(Number(AppAi.budget).toLocaleCurrencyString(Qt.locale("en_US"), "$"))
                 }
-                return ai.localTextModel !== ""
-                    ? qsTr("Local · %1").arg(ai.localTextModel)
+                return AppAi.localTextModel !== ""
+                    ? qsTr("Local · %1").arg(AppAi.localTextModel)
                     : qsTr("On this computer")
             }
-            Accessible.name: title + ", " + detail
+            Accessible.role: Accessible.Button
+            Accessible.name: footer.title + ", " + footer.detail
 
             background: Rectangle {
-                radius: Ui.radius(10, theme.radius)
-                color: footer.pressed ? theme.fillPressed
-                     : footer.hovered ? theme.fillHover
-                     : side.collapsed ? "transparent" : Ui.tint(theme.ink1, 0.04)
+                radius: Ui.radius(10, AppTheme.radius)
+                color: footer.pressed ? AppTheme.fillPressed
+                     : footer.hovered ? AppTheme.fillHover
+                     : side.collapsed ? "transparent" : Ui.tint(AppTheme.ink1, 0.04)
                 border.width: footer.visualFocus ? 2 : (side.collapsed ? 0 : 1)
-                border.color: footer.visualFocus ? theme.accent : Ui.tint(theme.ink1, 0.06)
+                border.color: footer.visualFocus ? AppTheme.accent : Ui.tint(AppTheme.ink1, 0.06)
             }
             contentItem: Item {
                 Glyph {
@@ -694,7 +700,7 @@ Rectangle {
                     height: 16
                     stroke: 1.7
                     path: Icons.gear
-                    color: footer.hovered ? theme.ink1 : theme.ink2
+                    color: footer.hovered ? AppTheme.ink1 : AppTheme.ink2
                 }
                 Column {
                     visible: !side.collapsed
@@ -707,7 +713,7 @@ Rectangle {
                     Label {
                         width: parent.width
                         text: footer.title
-                        color: theme.ink1
+                        color: AppTheme.ink1
                         font.pixelSize: 12
                         font.weight: Font.Medium
                         elide: Text.ElideRight
@@ -715,7 +721,7 @@ Rectangle {
                     Label {
                         width: parent.width
                         text: footer.detail
-                        color: theme.ink3
+                        color: AppTheme.ink3
                         font.pixelSize: 11
                         elide: Text.ElideRight
                     }
@@ -729,22 +735,22 @@ Rectangle {
                     width: 7
                     height: 7
                     radius: 3.5
-                    color: footer.where === "cloud" ? theme.cloud : theme.positive
+                    color: footer.where === "cloud" ? AppTheme.cloud : AppTheme.positive
                     Accessible.name: qsTr("Connected")
                 }
             }
             onClicked: side.settingsRequested()
-            ToolTip.visible: hovered && (side.collapsed || (footer.setUp && ai.hasKey))
+            ToolTip.visible: footer.hovered && (side.collapsed || (footer.setUp && AppAi.hasKey))
             ToolTip.text: {
                 if (!footer.setUp)
                     return qsTr("Settings (Ctrl+,)") + " · " + footer.detail
-                if (ai.hasKey && footer.where !== "local") {
-                    const spent = Number(ai.spentThisMonth).toLocaleCurrencyString(Qt.locale("en_US"), "$")
-                    const budgetStr = ai.unlimitedBudget || ai.budget <= 0
+                if (AppAi.hasKey && footer.where !== "local") {
+                    const spent = Number(AppAi.spentThisMonth).toLocaleCurrencyString(Qt.locale("en_US"), "$")
+                    const budgetStr = AppAi.unlimitedBudget || AppAi.budget <= 0
                         ? qsTr("%1 this month").arg(spent)
                         : qsTr("%1 of %2 this month").arg(spent)
-                              .arg(Number(ai.budget).toLocaleCurrencyString(Qt.locale("en_US"), "$"))
-                    return qsTr("Settings (Ctrl+,)") + " · Gemini · " + budgetStr
+                              .arg(Number(AppAi.budget).toLocaleCurrencyString(Qt.locale("en_US"), "$"))
+                    return qsTr("Settings (Ctrl+,)") + " · " + AppAi.providerName + " · " + budgetStr
                 }
                 return qsTr("Settings (Ctrl+,)") + " · " + footer.detail
             }
