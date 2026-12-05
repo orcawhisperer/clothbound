@@ -1,5 +1,8 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
+import ClothboundCore
 import "../components"
 
 import "../components/Ui.js" as Ui
@@ -10,22 +13,25 @@ FocusScope {
 
     property bool open: false
     property var look
-    property string problem
+    property string problem: ""
 
     signal go(var target)
     signal closed()
 
+    Accessible.role: Accessible.Dialog
+    Accessible.name: AppReader.hasPageList ? qsTr("Go to a page or a percentage") : qsTr("Go to a percentage")
+
     function show() {
-        open = true
-        problem = ""
+        box.open = true
+        box.problem = ""
         input.text = ""
         input.forceActiveFocus()
     }
     function close() {
-        if (!open)
+        if (!box.open)
             return
-        open = false
-        closed()
+        box.open = false
+        box.closed()
     }
     function submit() {
         const text = input.text.trim()
@@ -34,24 +40,24 @@ FocusScope {
         const percent = text.match(/^(\d+(?:[.,]\d+)?)\s*%$/)
         let target = null
         if (percent) {
-            target = reader.targetForFraction(Number(percent[1].replace(",", ".")) / 100)
-        } else if (reader.hasPageList) {
-            target = reader.targetForPageLabel(text.replace(/^p(age)?\.?\s*/i, ""))
-            if (!target.chapter && target.chapter !== 0)
+            target = AppReader.targetForFraction(Number(percent[1].replace(",", ".")) / 100)
+        } else if (AppReader.hasPageList) {
+            target = AppReader.targetForPageLabel(text.replace(/^p(age)?\.?\s*/i, ""))
+            if (!target || (!target.chapter && target.chapter !== 0))
                 target = null
         } else if (/^\d+(?:[.,]\d+)?$/.test(text) && Number(text.replace(",", ".")) <= 100) {
-            target = reader.targetForFraction(Number(text.replace(",", ".")) / 100)
+            target = AppReader.targetForFraction(Number(text.replace(",", ".")) / 100)
         }
         if (!target) {
-            problem = reader.hasPageList ? qsTr("No page “%1” in this book").arg(text)
-                                         : qsTr("Type a percentage, like 40%")
+            box.problem = AppReader.hasPageList ? qsTr("No page “%1” in this book").arg(text)
+                                                : qsTr("Type a percentage, like 40%")
             return
         }
-        close()
-        go(target)
+        box.close()
+        box.go(target)
     }
 
-    visible: open
+    visible: box.open
     width: Math.min(parent ? parent.width - 48 : 420, 420)
     height: column.implicitHeight + 36
 
@@ -65,7 +71,7 @@ FocusScope {
         anchors.bottomMargin: -14
         radius: cardBg.radius > 0 ? cardBg.radius + 4 : 0
         color: "black"
-        opacity: box.look.dark ? 0.36 : 0.12
+        opacity: (box.look && box.look.dark) ? 0.36 : 0.12
     }
     Rectangle {
         z: -1
@@ -74,21 +80,21 @@ FocusScope {
         anchors.bottomMargin: -5
         radius: cardBg.radius
         color: "black"
-        opacity: box.look.dark ? 0.28 : 0.08
+        opacity: (box.look && box.look.dark) ? 0.28 : 0.08
     }
 
     Rectangle {
         id: cardBg
         anchors.fill: parent
-        radius: Ui.radius(12, theme.radius)
-        color: box.look.popover
+        radius: Ui.radius(12, AppTheme.radius)
+        color: box.look ? box.look.popover : AppTheme.overlay
         border.width: 1
-        border.color: box.look.line
+        border.color: box.look ? box.look.line : AppTheme.separator
         // Keep clicks and wheel inside the box from falling through to the scrim.
         MouseArea {
             anchors.fill: parent
             acceptedButtons: Qt.AllButtons
-            onWheel: (wheel) => wheel.accepted = true
+            onWheel: (wheel) => { wheel.accepted = true }
         }
     }
 
@@ -100,18 +106,18 @@ FocusScope {
         spacing: 10
 
         Label {
-            text: reader.hasPageList ? qsTr("Go to a page or a percentage") : qsTr("Go to a percentage")
-            color: box.look.fg
+            text: AppReader.hasPageList ? qsTr("Go to a page or a percentage") : qsTr("Go to a percentage")
+            color: box.look ? box.look.fg : AppTheme.ink1
             font.pixelSize: 15
             font.weight: Font.DemiBold
         }
         Rectangle {
             width: parent.width
             height: 36
-            radius: Ui.radius(7, theme.radius)
-            color: Ui.tint(box.look.fg, 0.06)
+            radius: Ui.radius(7, AppTheme.radius)
+            color: Ui.tint(box.look ? box.look.fg : AppTheme.ink1, 0.06)
             border.width: 1.5
-            border.color: box.look.link
+            border.color: box.look ? box.look.link : AppTheme.accentInk
             TextInput {
                 id: input
                 anchors.left: parent.left
@@ -121,12 +127,14 @@ FocusScope {
                 anchors.leftMargin: 12
                 anchors.rightMargin: 8
                 verticalAlignment: TextInput.AlignVCenter
-                color: box.look.fg
-                selectionColor: Ui.tint(box.look.link, 0.35)
-                selectedTextColor: box.look.fg
+                color: box.look ? box.look.fg : AppTheme.ink1
+                selectionColor: Ui.tint(box.look ? box.look.link : AppTheme.accentInk, 0.35)
+                selectedTextColor: box.look ? box.look.fg : AppTheme.ink1
                 font.pixelSize: 13
                 font.features: ({ "tnum": 1 })
                 selectByMouse: true
+                Accessible.role: Accessible.EditableText
+                Accessible.name: AppReader.hasPageList ? qsTr("Page number or percentage") : qsTr("Percentage")
                 Keys.onReturnPressed: box.submit()
                 Keys.onEnterPressed: box.submit()
                 Keys.onEscapePressed: box.close()
@@ -134,8 +142,8 @@ FocusScope {
                     anchors.fill: parent
                     verticalAlignment: Text.AlignVCenter
                     visible: input.text === ""
-                    text: reader.hasPageList ? qsTr("87, or 40%") : qsTr("40%")
-                    color: box.look.muted
+                    text: AppReader.hasPageList ? qsTr("87, or 40%") : qsTr("40%")
+                    color: box.look ? box.look.muted : AppTheme.ink3
                     font: input.font
                 }
             }
@@ -151,7 +159,7 @@ FocusScope {
         Label {
             visible: box.problem !== ""
             text: box.problem
-            color: theme.danger
+            color: AppTheme.danger
             font.pixelSize: 12
         }
     }

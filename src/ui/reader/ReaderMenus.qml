@@ -1,5 +1,9 @@
+pragma ComponentBehavior: Bound
+
+import QtCore
 import QtQuick
 import QtQuick.Controls
+import ClothboundCore
 
 import "../components/Ui.js" as Ui
 
@@ -25,6 +29,7 @@ Item {
     readonly property alias citeMenu: citeMenuPopup
     readonly property alias readerMore: readerMorePopup
     readonly property bool anyOpened: pageMenuPopup.opened || citeMenuPopup.opened || readerMorePopup.opened
+    readonly property bool illustrateVisible: AppIllustrator.available && (labsSettings.pictures || AppIllustrator.pictures.length > 0)
 
     signal listenFromPlace(int chapter, real offset)
     signal highlightSelection()
@@ -41,6 +46,13 @@ Item {
     signal showGoTo()
     signal toggleFullScreen()
     signal toastMessage(string message)
+
+    Settings {
+        id: labsSettings
+        location: AppRuntime.settingsUrl
+        category: "labs"
+        property bool pictures: false
+    }
 
     function closeAll() {
         if (pageMenuPopup.opened)
@@ -71,7 +83,7 @@ Item {
         palette.shadow: menus.menuShadow
         background: Rectangle {
             implicitWidth: 248
-            radius: Math.min(10, theme.radius)
+            radius: Math.min(10, AppTheme.radius)
             color: menus.menuBg
             border.color: menus.menuLine
             Rectangle {
@@ -92,37 +104,37 @@ Item {
             text: qsTr("Copy APA")
             onTriggered: menus.copyCitation("apa")
         }
-        MenuSeparator { visible: reader.detectedDoi !== "" || reader.detectedArxiv !== "" }
+        MenuSeparator { visible: AppReader.detectedDoi !== "" || AppReader.detectedArxiv !== "" }
         MenuItem {
-            visible: reader.detectedDoi !== ""
+            visible: AppReader.detectedDoi !== ""
             height: visible ? implicitHeight : 0
             text: qsTr("Copy DOI")
             onTriggered: {
-                reader.copyText(reader.detectedDoi)
+                AppReader.copyText(AppReader.detectedDoi)
                 menus.toastMessage(qsTr("Copied DOI"))
             }
         }
         MenuItem {
-            visible: reader.detectedArxiv !== ""
+            visible: AppReader.detectedArxiv !== ""
             height: visible ? implicitHeight : 0
-            text: qsTr("Copy %1").arg(reader.detectedArxiv)
+            text: qsTr("Copy %1").arg(AppReader.detectedArxiv)
             onTriggered: {
-                reader.copyText(reader.detectedArxiv)
+                AppReader.copyText(AppReader.detectedArxiv)
                 menus.toastMessage(qsTr("Copied arXiv ID"))
             }
         }
-        MenuSeparator { visible: reader.detectedDoi !== "" || reader.detectedArxiv !== "" }
+        MenuSeparator { visible: AppReader.detectedDoi !== "" || AppReader.detectedArxiv !== "" }
         MenuItem {
-            visible: reader.detectedDoi !== ""
+            visible: AppReader.detectedDoi !== ""
             height: visible ? implicitHeight : 0
             text: qsTr("Open on doi.org")
-            onTriggered: reader.openExternal("https://doi.org/" + reader.detectedDoi)
+            onTriggered: AppReader.openExternal("https://doi.org/" + AppReader.detectedDoi)
         }
         MenuItem {
-            visible: reader.detectedArxiv !== ""
+            visible: AppReader.detectedArxiv !== ""
             height: visible ? implicitHeight : 0
             text: qsTr("Open on arXiv")
-            onTriggered: reader.openExternal("https://arxiv.org/abs/" + reader.detectedArxiv.replace(/^arXiv:/i, ""))
+            onTriggered: AppReader.openExternal("https://arxiv.org/abs/" + AppReader.detectedArxiv.replace(/^arXiv:/i, ""))
         }
     }
 
@@ -168,7 +180,7 @@ Item {
         palette.shadow: menus.menuShadow
         background: Rectangle {
             implicitWidth: 230
-            radius: Math.min(10, theme.radius)
+            radius: Math.min(10, AppTheme.radius)
             color: menus.menuBg
             border.color: menus.menuLine
             Rectangle {
@@ -183,7 +195,7 @@ Item {
         }
 
         MenuItem {
-            text: narration.active ? qsTr("Listen from here instead") : qsTr("Listen from here")
+            text: AppNarration.active ? qsTr("Listen from here instead") : qsTr("Listen from here")
             onTriggered: menus.listenFromPlace(pageMenuPopup.place.chapter || 0, pageMenuPopup.place.offset || 0)
         }
         MenuSeparator { visible: pageMenuPopup.hasSelection }
@@ -225,7 +237,7 @@ Item {
             onTriggered: menus.askCompanion("translate", menus.selection)
         }
         MenuItem {
-            visible: illustrator.available
+            visible: menus.illustrateVisible
             height: visible ? implicitHeight : 0
             text: pageMenuPopup.hasSelection ? qsTr("Illustrate these words") : qsTr("Illustrate this moment")
             onTriggered: menus.illustrateRequested(pageMenuPopup.hasSelection, pageMenuPopup.place)

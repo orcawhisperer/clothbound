@@ -1,7 +1,10 @@
+pragma ComponentBehavior: Bound
+
 import QtCore
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import ClothboundCore
 import "../audio"
 import "../components"
 
@@ -53,6 +56,15 @@ Item {
     readonly property bool keysStripWanted: keysStrip.wanted
     readonly property bool listenOfferOpen: listenOfferLoader.open
 
+    readonly property color bgColor: root.look ? root.look.bg : AppTheme.ground
+    readonly property color fgColor: root.look ? root.look.fg : AppTheme.ink1
+    readonly property color inkSoftColor: root.look ? (root.look.inkSoft || root.look.fg) : AppTheme.ink2
+    readonly property color mutedColor: root.look ? root.look.muted : AppTheme.ink3
+    readonly property color lineColor: root.look ? root.look.line : AppTheme.separator
+    readonly property color linkColor: root.look ? root.look.link : AppTheme.accentInk
+    readonly property color popoverColor: root.look ? root.look.popover : AppTheme.overlay
+    readonly property bool darkLook: !!(root.look && root.look.dark)
+
     signal closeRequested()
     signal toggleContents()
     signal citeMenuRequested(Item anchor, real x, real y)
@@ -69,45 +81,45 @@ Item {
 
     Settings {
         id: folioSettings
-        location: settingsUrl
+        location: AppRuntime.settingsUrl
         category: "typography"
         // 0: time left in chapter, 1: time left in book, 2: % · time left
         property int folioMode: 0
     }
 
     function folioTimeText() {
-        if (reader.atEnd)
+        if (AppReader.atEnd)
             return qsTr("Finished")
         const mode = ((folioSettings.folioMode % 3) + 3) % 3
         const loc = Qt.locale()
-        const percent = qsTr("%1%").arg(Math.round(reader.progress * 100).toLocaleString(loc, 'f', 0))
+        const percent = qsTr("%1%").arg(Math.round(AppReader.progress * 100).toLocaleString(loc, 'f', 0))
         if (mode === 0) {
-            if (!root.pdf && reader.minutesLeftInChapter > 0)
-                return qsTr("%1 left in chapter").arg(Format.duration(reader.minutesLeftInChapter))
-            if (reader.minutesLeftInBook > 0)
-                return qsTr("%1 left").arg(Format.duration(reader.minutesLeftInBook))
+            if (!root.pdf && AppReader.minutesLeftInChapter > 0)
+                return qsTr("%1 left in chapter").arg(Format.duration(AppReader.minutesLeftInChapter))
+            if (AppReader.minutesLeftInBook > 0)
+                return qsTr("%1 left").arg(Format.duration(AppReader.minutesLeftInBook))
             return percent
         }
         if (mode === 1) {
-            if (reader.minutesLeftInBook > 0)
-                return qsTr("%1 left in book").arg(Format.duration(reader.minutesLeftInBook))
+            if (AppReader.minutesLeftInBook > 0)
+                return qsTr("%1 left in book").arg(Format.duration(AppReader.minutesLeftInBook))
             return percent
         }
-        if (reader.minutesLeftInBook > 0)
-            return qsTr("%1 · %2 left").arg(percent).arg(Format.duration(reader.minutesLeftInBook))
+        if (AppReader.minutesLeftInBook > 0)
+            return qsTr("%1 · %2 left").arg(percent).arg(Format.duration(AppReader.minutesLeftInBook))
         return percent
     }
 
     function folioPagesText() {
         const loc = Qt.locale()
-        const start = Math.max(1, reader.bookPageStart).toLocaleString(loc, 'f', 0)
-        const end = Math.max(1, reader.bookPageEnd).toLocaleString(loc, 'f', 0)
-        const total = Math.max(1, reader.bookPages).toLocaleString(loc, 'f', 0)
-        const spreadText = reader.bookPageEnd > reader.bookPageStart
+        const start = Math.max(1, AppReader.bookPageStart).toLocaleString(loc, 'f', 0)
+        const end = Math.max(1, AppReader.bookPageEnd).toLocaleString(loc, 'f', 0)
+        const total = Math.max(1, AppReader.bookPages).toLocaleString(loc, 'f', 0)
+        const spreadText = AppReader.bookPageEnd > AppReader.bookPageStart
             ? qsTr("Pages %1–%2 of %3").arg(start).arg(end).arg(total)
             : qsTr("Page %1 of %2").arg(start).arg(total)
-        if (!root.pdf && reader.pageLabel !== "")
-            return qsTr("%1 · p. %2").arg(spreadText).arg(reader.pageLabel)
+        if (!root.pdf && AppReader.pageLabel !== "")
+            return qsTr("%1 · p. %2").arg(spreadText).arg(AppReader.pageLabel)
         return spreadText
     }
 
@@ -122,16 +134,16 @@ Item {
         opacity: root.scrollLayout ? 1 : chrome.chromeProgress
         visible: opacity > 0.01
         gradient: Gradient {
-            GradientStop { position: 0.0; color: root.look.bg }
-            GradientStop { position: 0.68; color: Ui.tint(root.look.bg, 0.95) }
-            GradientStop { position: 1.0; color: Ui.tint(root.look.bg, 0) }
+            GradientStop { position: 0.0; color: root.bgColor }
+            GradientStop { position: 0.68; color: Ui.tint(root.bgColor, 0.95) }
+            GradientStop { position: 1.0; color: Ui.tint(root.bgColor, 0) }
         }
         Rectangle {
             anchors.left: parent.left
             anchors.right: parent.right
             y: 48
             height: 1
-            color: root.look.line
+            color: root.lineColor
             opacity: root.pdfZoomedIn || root.scrollLayout ? chrome.chromeProgress * 0.75 : 0
         }
     }
@@ -141,14 +153,14 @@ Item {
         anchors.bottom: parent.bottom
         anchors.left: parent.left
         anchors.right: parent.right
-        height: narration.active ? 84 : 108
+        height: AppNarration.active ? 84 : 108
         opacity: root.scrollLayout ? 1
-               : narration.active ? 0.96 : bottomFooter.footerProgress
+               : AppNarration.active ? 0.96 : bottomFooter.footerProgress
         visible: opacity > 0.01
         gradient: Gradient {
-            GradientStop { position: 0.0; color: Ui.tint(root.look.bg, 0) }
-            GradientStop { position: 0.28; color: root.look.bg }
-            GradientStop { position: 1.0; color: root.look.bg }
+            GradientStop { position: 0.0; color: Ui.tint(root.bgColor, 0) }
+            GradientStop { position: 0.28; color: root.bgColor }
+            GradientStop { position: 1.0; color: root.bgColor }
         }
     }
 
@@ -159,17 +171,19 @@ Item {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
-        anchors.topMargin: theme.reducedMotion ? 0 : Math.round((1 - chromeProgress) * -6)
+        anchors.topMargin: AppTheme.reducedMotion ? 0 : Math.round((1 - chrome.chromeProgress) * -6)
         height: 48
         property real chromeProgress: root.chromeShown ? 1 : 0
         Behavior on chromeProgress {
             NumberAnimation {
-                duration: theme.reducedMotion ? 80 : (root.chromeShown ? 200 : 160)
+                duration: AppTheme.reducedMotion ? 80 : (root.chromeShown ? 200 : 160)
                 easing.type: root.chromeShown ? Easing.OutCubic : Easing.OutQuad
             }
         }
-        opacity: chromeProgress
-        visible: chromeProgress > 0.01
+        opacity: chrome.chromeProgress
+        visible: chrome.chromeProgress > 0.01
+        Accessible.role: Accessible.ToolBar
+        Accessible.name: qsTr("Reader toolbar")
         HoverHandler { id: chromeHover }
 
         Row {
@@ -187,14 +201,15 @@ Item {
                 width: backRow.implicitWidth + 16
                 hoverEnabled: true
                 focusPolicy: root.chromeShown ? Qt.TabFocus : Qt.NoFocus
-                Accessible.name: qsTr("Library")
+                Accessible.role: Accessible.Button
+                Accessible.name: qsTr("Back to library")
                 onClicked: root.closeRequested()
                 background: Rectangle {
-                    radius: Ui.radius(7, theme.radius)
-                    color: backButton.pressed ? Ui.tint(root.look.fg, 0.12)
-                         : backButton.hovered ? Ui.tint(root.look.fg, 0.07) : "transparent"
+                    radius: Ui.radius(7, AppTheme.radius)
+                    color: backButton.pressed ? Ui.tint(root.fgColor, 0.12)
+                         : backButton.hovered ? Ui.tint(root.fgColor, 0.07) : "transparent"
                     border.width: backButton.visualFocus ? 2 : 0
-                    border.color: root.look.link
+                    border.color: root.linkColor
                 }
                 contentItem: Item {
                     Row {
@@ -208,18 +223,18 @@ Item {
                             height: 16
                             stroke: 2
                             path: Icons.chevronLeft
-                            color: root.look.inkSoft || root.look.fg
+                            color: root.inkSoftColor
                         }
                         Label {
                             anchors.verticalCenter: parent.verticalCenter
                             text: qsTr("Library")
-                            color: root.look.inkSoft || root.look.fg
+                            color: root.inkSoftColor
                             font.pixelSize: 13
                             font.weight: Font.Medium
                         }
                     }
                 }
-                ToolTip.visible: hovered
+                ToolTip.visible: backButton.hovered
                 ToolTip.text: qsTr("Library (Esc)")
                 ToolTip.delay: 600
             }
@@ -239,21 +254,22 @@ Item {
             // Quiet detected DOI / arXiv pill for academic PDFs: one click copies BibTeX / APA.
             AbstractButton {
                 id: citeBadge
-                visible: reader.open && (reader.detectedDoi !== "" || reader.detectedArxiv !== "")
+                visible: AppReader.open && (AppReader.detectedDoi !== "" || AppReader.detectedArxiv !== "")
                 anchors.verticalCenter: parent.verticalCenter
                 implicitHeight: 26
                 implicitWidth: Math.min(180, citeBadgeRow.implicitWidth + 16)
                 hoverEnabled: true
                 focusPolicy: root.chromeShown ? Qt.TabFocus : Qt.NoFocus
+                Accessible.role: Accessible.Button
                 Accessible.name: qsTr("Copy citation")
                 onClicked: root.citeMenuRequested(citeBadge, 0, citeBadge.height + 6)
                 background: Rectangle {
-                    radius: Ui.radius(13, theme.radius)
-                    color: citeBadge.pressed || root.citeMenuOpened ? Ui.tint(root.look.link, 0.16)
-                         : citeBadge.hovered ? Ui.tint(root.look.fg, 0.09) : Ui.tint(root.look.fg, 0.05)
+                    radius: Ui.radius(13, AppTheme.radius)
+                    color: citeBadge.pressed || root.citeMenuOpened ? Ui.tint(root.linkColor, 0.16)
+                         : citeBadge.hovered ? Ui.tint(root.fgColor, 0.09) : Ui.tint(root.fgColor, 0.05)
                     border.width: citeBadge.visualFocus ? 2 : 1
-                    border.color: citeBadge.visualFocus ? root.look.link
-                                : root.citeMenuOpened ? Ui.tint(root.look.link, 0.45) : root.look.line
+                    border.color: citeBadge.visualFocus ? root.linkColor
+                                : root.citeMenuOpened ? Ui.tint(root.linkColor, 0.45) : root.lineColor
                 }
                 contentItem: Item {
                     Row {
@@ -266,13 +282,13 @@ Item {
                             height: 12
                             stroke: 1.9
                             path: Icons.copy
-                            color: root.citeMenuOpened ? root.look.link : root.look.muted
+                            color: root.citeMenuOpened ? root.linkColor : root.mutedColor
                         }
                         Label {
                             anchors.verticalCenter: parent.verticalCenter
-                            text: reader.detectedArxiv !== "" ? reader.detectedArxiv : ("DOI " + reader.detectedDoi)
+                            text: AppReader.detectedArxiv !== "" ? AppReader.detectedArxiv : ("DOI " + AppReader.detectedDoi)
                             textFormat: Text.PlainText
-                            color: root.look.inkSoft || root.look.fg
+                            color: root.inkSoftColor
                             font.pixelSize: 12
                             font.weight: Font.Medium
                             font.features: ({ "tnum": 1 })
@@ -282,7 +298,7 @@ Item {
                     }
                 }
                 HoverHandler { cursorShape: Qt.PointingHandCursor }
-                ToolTip.visible: hovered && !root.citeMenuOpened
+                ToolTip.visible: citeBadge.hovered && !root.citeMenuOpened
                 ToolTip.text: qsTr("Copy citation (BibTeX / APA)")
                 ToolTip.delay: 500
             }
@@ -293,19 +309,19 @@ Item {
             id: heading
             anchors.centerIn: parent
             readonly property real sideReserve: Math.max(leftTools.width + 24, root.rightToolsWidth + root.rightToolsMargin + 14)
-            readonly property real room: Math.max(0, parent.width - 2 * sideReserve)
-            readonly property bool showChapter: reader.chapterTitle !== "" && reader.chapterTitle !== reader.title
-            TextMetrics { id: titleMetrics; text: reader.title; font: titleLabel.font }
-            TextMetrics { id: chapterMetrics; text: " — " + reader.chapterTitle; font: chapterLabel.font }
+            readonly property real room: Math.max(0, chrome.width - 2 * sideReserve)
+            readonly property bool showChapter: AppReader.chapterTitle !== "" && AppReader.chapterTitle !== AppReader.title
+            TextMetrics { id: titleMetrics; text: AppReader.title; font: titleLabel.font }
+            TextMetrics { id: chapterMetrics; text: " — " + AppReader.chapterTitle; font: chapterLabel.font }
             readonly property real chapterRoom: showChapter ? Math.min(chapterMetrics.advanceWidth + 2, room * 0.45) : 0
             width: titleLabel.width + chapterLabel.width
-            height: parent.height
+            height: chrome.height
             Label {
                 id: titleLabel
                 anchors.verticalCenter: parent.verticalCenter
                 width: Math.min(titleMetrics.advanceWidth + 2, heading.room - heading.chapterRoom)
-                text: reader.title
-                color: root.look.inkSoft || root.look.fg
+                text: AppReader.title
+                color: root.inkSoftColor
                 font.pixelSize: 12
                 font.weight: Font.Medium
                 font.letterSpacing: 0.12
@@ -317,8 +333,8 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
                 visible: heading.showChapter
                 width: visible ? Math.min(chapterMetrics.advanceWidth + 2, heading.room - titleLabel.width) : 0
-                text: " — " + reader.chapterTitle
-                color: root.look.inkSoft || root.look.fg
+                text: " — " + AppReader.chapterTitle
+                color: root.inkSoftColor
                 opacity: 0.55
                 font.pixelSize: 12
                 font.weight: Font.Medium
@@ -338,29 +354,30 @@ Item {
         id: followVoicePill
         z: 3
         anchors.top: parent.top
-        anchors.topMargin: 24 - (theme.reducedMotion ? 0 : Math.round((1 - opacity) * 6))
+        anchors.topMargin: 24 - (AppTheme.reducedMotion ? 0 : Math.round((1 - opacity) * 6))
         anchors.horizontalCenter: parent.horizontalCenter
-        readonly property bool shown: narration.active && !root.chromeShown
+        readonly property bool shown: AppNarration.active && !root.chromeShown
         opacity: shown ? 1 : 0
         visible: opacity > 0.01
         Behavior on opacity {
-            NumberAnimation { duration: theme.reducedMotion ? 80 : 180; easing.type: Easing.OutCubic }
+            NumberAnimation { duration: AppTheme.reducedMotion ? 80 : 180; easing.type: Easing.OutCubic }
         }
         implicitHeight: 30
         implicitWidth: followPillRow.implicitWidth + 22
         hoverEnabled: true
         focusPolicy: enabled ? Qt.TabFocus : Qt.NoFocus
-        enabled: shown && !narration.following
-        Accessible.name: narration.following ? qsTr("Pages follow the voice") : qsTr("Back to the voice")
-        onClicked: if (!narration.following) narration.following = true
+        enabled: shown && !AppNarration.following
+        Accessible.role: Accessible.Button
+        Accessible.name: AppNarration.following ? qsTr("Pages follow the voice") : qsTr("Back to the voice")
+        onClicked: if (!AppNarration.following) AppNarration.following = true
         background: Rectangle {
-            radius: Ui.radius(15, theme.radius)
-            color: !narration.following
-                 ? (followVoicePill.hovered ? Ui.tint(root.look.link, 0.22) : Ui.tint(root.look.link, 0.14))
-                 : Ui.tint(root.look.fg, 0.06)
+            radius: Ui.radius(15, AppTheme.radius)
+            color: !AppNarration.following
+                 ? (followVoicePill.hovered ? Ui.tint(root.linkColor, 0.22) : Ui.tint(root.linkColor, 0.14))
+                 : Ui.tint(root.fgColor, 0.06)
             border.width: followVoicePill.visualFocus ? 2 : 1
-            border.color: followVoicePill.visualFocus ? root.look.link
-                        : !narration.following ? Ui.tint(root.look.link, 0.35) : Ui.tint(root.look.fg, 0.10)
+            border.color: followVoicePill.visualFocus ? root.linkColor
+                        : !AppNarration.following ? Ui.tint(root.linkColor, 0.35) : Ui.tint(root.fgColor, 0.10)
         }
         contentItem: Item {
             Row {
@@ -373,18 +390,18 @@ Item {
                     height: 13
                     stroke: 2
                     path: Icons.waveform
-                    color: !narration.following ? root.look.link : (root.look.inkSoft || root.look.fg)
+                    color: !AppNarration.following ? root.linkColor : root.inkSoftColor
                 }
                 Label {
                     anchors.verticalCenter: parent.verticalCenter
-                    text: narration.following ? qsTr("Pages follow the voice") : qsTr("Back to the voice")
-                    color: !narration.following ? root.look.link : (root.look.inkSoft || root.look.fg)
+                    text: AppNarration.following ? qsTr("Pages follow the voice") : qsTr("Back to the voice")
+                    color: !AppNarration.following ? root.linkColor : root.inkSoftColor
                     font.pixelSize: 12
                     font.weight: Font.Medium
                 }
             }
         }
-        HoverHandler { cursorShape: !narration.following ? Qt.PointingHandCursor : Qt.ArrowCursor }
+        HoverHandler { cursorShape: !AppNarration.following ? Qt.PointingHandCursor : Qt.ArrowCursor }
     }
 
     // --- Unified Inset Bottom Footer (02_reading.html:576-595) -----------
@@ -396,18 +413,20 @@ Item {
         anchors.bottom: parent.bottom
         anchors.leftMargin: root.footerInset
         anchors.rightMargin: root.footerInset
-        anchors.bottomMargin: 24 - (theme.reducedMotion ? 0 : Math.round((1 - footerProgress) * 8))
+        anchors.bottomMargin: 24 - (AppTheme.reducedMotion ? 0 : Math.round((1 - bottomFooter.footerProgress) * 8))
         height: footerCol.implicitHeight
-        readonly property bool shown: root.chromeShown && !narration.active && !keysStrip.wanted
+        readonly property bool shown: root.chromeShown && !AppNarration.active && !keysStrip.wanted
         property real footerProgress: shown ? 1 : 0
         Behavior on footerProgress {
             NumberAnimation {
-                duration: theme.reducedMotion ? 80 : (bottomFooter.shown ? 200 : 160)
+                duration: AppTheme.reducedMotion ? 80 : (bottomFooter.shown ? 200 : 160)
                 easing.type: bottomFooter.shown ? Easing.OutCubic : Easing.OutQuad
             }
         }
-        opacity: footerProgress
-        visible: footerProgress > 0.01
+        opacity: bottomFooter.footerProgress
+        visible: bottomFooter.footerProgress > 0.01
+        Accessible.role: Accessible.Grouping
+        Accessible.name: qsTr("Reading progress footer")
         HoverHandler { id: scrubberHover }
 
         Column {
@@ -434,15 +453,16 @@ Item {
                     enabled: bottomFooter.shown
                     hoverEnabled: true
                     focusPolicy: bottomFooter.shown ? Qt.TabFocus : Qt.NoFocus
+                    Accessible.role: Accessible.Button
                     Accessible.name: folioLeftLabel.text
                     implicitWidth: folioLeftLabel.implicitWidth + 12
                     implicitHeight: 24
                     onClicked: folioSettings.folioMode = (folioSettings.folioMode + 1) % 3
                     background: Rectangle {
-                        radius: Ui.radius(6, theme.radius)
-                        color: folioLeftButton.hovered ? Ui.tint(root.look.fg, 0.06) : "transparent"
+                        radius: Ui.radius(6, AppTheme.radius)
+                        color: folioLeftButton.hovered ? Ui.tint(root.fgColor, 0.06) : "transparent"
                         border.width: folioLeftButton.visualFocus ? 2 : 0
-                        border.color: root.look.link
+                        border.color: root.linkColor
                     }
                     contentItem: Label {
                         id: folioLeftLabel
@@ -452,16 +472,16 @@ Item {
                         rightPadding: 4
                         text: {
                             void(folioSettings.folioMode)
-                            void(reader.progress); void(reader.minutesLeftInChapter); void(reader.minutesLeftInBook)
-                            void(reader.atEnd); void(translator.language)
+                            void(AppReader.progress); void(AppReader.minutesLeftInChapter); void(AppReader.minutesLeftInBook)
+                            void(AppReader.atEnd); void(AppTranslator.language)
                             return root.folioTimeText()
                         }
-                        color: root.look.muted
+                        color: root.mutedColor
                         font.pixelSize: 12
                         font.features: ({ "tnum": 1 })
                     }
                     HoverHandler { cursorShape: Qt.PointingHandCursor }
-                    ToolTip.visible: hovered
+                    ToolTip.visible: folioLeftButton.hovered
                     ToolTip.delay: 700
                     ToolTip.text: qsTr("Click to switch time remaining")
                 }
@@ -481,12 +501,12 @@ Item {
                         implicitWidth: 26
                         implicitHeight: 24
                         tabFocusable: bottomFooter.shown
-                        enabled: bottomFooter.shown && (reader.rtl ? !reader.atEnd : !reader.atStart)
+                        enabled: bottomFooter.shown && (AppReader.rtl ? !AppReader.atEnd : !AppReader.atStart)
                         look: root.look
-                        tone: root.look.muted
+                        tone: root.mutedColor
                         glyph: Icons.chevronLeft
-                        tip: reader.rtl ? qsTr("Next page") : qsTr("Previous page")
-                        onClicked: reader.rtl ? root.nextPageRequested() : root.prevPageRequested()
+                        tip: AppReader.rtl ? qsTr("Next page") : qsTr("Previous page")
+                        onClicked: AppReader.rtl ? root.nextPageRequested() : root.prevPageRequested()
                     }
 
                     AbstractButton {
@@ -495,15 +515,16 @@ Item {
                         enabled: bottomFooter.shown
                         hoverEnabled: true
                         focusPolicy: bottomFooter.shown ? Qt.TabFocus : Qt.NoFocus
+                        Accessible.role: Accessible.Button
                         Accessible.name: folioRightLabel.text
                         implicitWidth: folioRightLabel.implicitWidth + 12
                         implicitHeight: 24
                         onClicked: root.showGoTo()
                         background: Rectangle {
-                            radius: Ui.radius(6, theme.radius)
-                            color: folioRightButton.hovered ? Ui.tint(root.look.fg, 0.06) : "transparent"
+                            radius: Ui.radius(6, AppTheme.radius)
+                            color: folioRightButton.hovered ? Ui.tint(root.fgColor, 0.06) : "transparent"
                             border.width: folioRightButton.visualFocus ? 2 : 0
-                            border.color: root.look.link
+                            border.color: root.linkColor
                         }
                         contentItem: Label {
                             id: folioRightLabel
@@ -512,16 +533,16 @@ Item {
                             leftPadding: 4
                             rightPadding: 4
                             text: {
-                                void(reader.bookPageStart); void(reader.bookPageEnd); void(reader.bookPages)
-                                void(reader.pageLabel); void(translator.language)
+                                void(AppReader.bookPageStart); void(AppReader.bookPageEnd); void(AppReader.bookPages)
+                                void(AppReader.pageLabel); void(AppTranslator.language)
                                 return root.folioPagesText()
                             }
-                            color: root.look.muted
+                            color: root.mutedColor
                             font.pixelSize: 12
                             font.features: ({ "tnum": 1 })
                         }
                         HoverHandler { cursorShape: Qt.PointingHandCursor }
-                        ToolTip.visible: hovered
+                        ToolTip.visible: folioRightButton.hovered
                         ToolTip.delay: 700
                         ToolTip.text: qsTr("Go to a page (G)")
                     }
@@ -533,12 +554,12 @@ Item {
                         implicitWidth: 26
                         implicitHeight: 24
                         tabFocusable: bottomFooter.shown
-                        enabled: bottomFooter.shown && (reader.rtl ? !reader.atStart : !reader.atEnd)
+                        enabled: bottomFooter.shown && (AppReader.rtl ? !AppReader.atStart : !AppReader.atEnd)
                         look: root.look
-                        tone: root.look.muted
+                        tone: root.mutedColor
                         glyph: Icons.chevronRight
-                        tip: reader.rtl ? qsTr("Previous page") : qsTr("Next page")
-                        onClicked: reader.rtl ? root.prevPageRequested() : root.nextPageRequested()
+                        tip: AppReader.rtl ? qsTr("Previous page") : qsTr("Next page")
+                        onClicked: AppReader.rtl ? root.prevPageRequested() : root.nextPageRequested()
                     }
                 }
             }
@@ -553,18 +574,20 @@ Item {
         anchors.horizontalCenter: parent.horizontalCenter
         y: wanted ? parent.height - height - 40 : parent.height + 16
         Behavior on y {
-            enabled: !theme.reducedMotion
+            enabled: !AppTheme.reducedMotion
             NumberAnimation { duration: 280; easing.type: Easing.OutQuart }
         }
         opacity: wanted ? 1 : 0
-        Behavior on opacity { NumberAnimation { duration: theme.reducedMotion ? 0 : 180 } }
+        Behavior on opacity { NumberAnimation { duration: AppTheme.reducedMotion ? 0 : 180 } }
         visible: opacity > 0.01 && y < parent.height
         width: Math.min(parent.width - 48, 760)
         height: 62
-        radius: Ui.radius(14, theme.radius)
+        radius: Ui.radius(14, AppTheme.radius)
         color: Qt.rgba(28 / 255, 27 / 255, 25 / 255, 0.95)
-        border.width: root.look.dark ? 1 : 0
+        border.width: root.darkLook ? 1 : 0
         border.color: Qt.rgba(1, 1, 1, 0.08)
+        Accessible.role: Accessible.Grouping
+        Accessible.name: qsTr("Reading shortcuts")
 
         Rectangle {
             z: -2
@@ -573,8 +596,8 @@ Item {
             anchors.rightMargin: -4
             anchors.topMargin: 10
             anchors.bottomMargin: -16
-            radius: parent.radius > 0 ? parent.radius + 4 : 0
-            color: root.look.dark ? "#000000" : "#281E0A"
+            radius: keysStrip.radius > 0 ? keysStrip.radius + 4 : 0
+            color: root.darkLook ? "#000000" : "#281E0A"
             opacity: 0.24
         }
         Rectangle {
@@ -582,7 +605,7 @@ Item {
             anchors.fill: parent
             anchors.topMargin: 4
             anchors.bottomMargin: -6
-            radius: parent.radius
+            radius: keysStrip.radius
             color: "#000000"
             opacity: 0.20
         }
@@ -595,18 +618,19 @@ Item {
             Repeater {
                 model: root.firstBookTipsModel
                 delegate: Row {
+                    id: tipItem
                     required property var modelData
                     Layout.alignment: Qt.AlignVCenter
                     spacing: 7
                     KeyHint {
                         anchors.verticalCenter: parent.verticalCenter
-                        text: modelData.key
+                        text: String(tipItem.modelData.key || "")
                         keycap: true
                         onDark: true
                     }
                     Label {
                         anchors.verticalCenter: parent.verticalCenter
-                        text: modelData.what
+                        text: String(tipItem.modelData.what || "")
                         color: "#CFC9BE"
                         font.pixelSize: 13
                     }
@@ -620,14 +644,15 @@ Item {
                 implicitWidth: gotItLabel.implicitWidth + 28
                 hoverEnabled: true
                 focusPolicy: keysStrip.wanted ? Qt.TabFocus : Qt.NoFocus
-                Accessible.name: qsTr("Got it")
+                Accessible.role: Accessible.Button
+                Accessible.name: qsTr("Dismiss reading tips")
                 onClicked: root.dismissFirstBookTips()
                 background: Rectangle {
-                    radius: Ui.radius(7, theme.radius)
+                    radius: Ui.radius(7, AppTheme.radius)
                     color: gotItBtn.pressed ? Qt.rgba(1, 1, 1, 0.20)
                          : gotItBtn.hovered ? Qt.rgba(1, 1, 1, 0.16) : Qt.rgba(1, 1, 1, 0.10)
                     border.width: gotItBtn.visualFocus ? 2 : 0
-                    border.color: theme.accent
+                    border.color: AppTheme.accent
                 }
                 contentItem: Label {
                     id: gotItLabel
@@ -649,33 +674,33 @@ Item {
         anchors.left: parent.left
         anchors.leftMargin: 24 + (root.contentsOpen ? root.contentsWidth : 0)
         Behavior on anchors.leftMargin {
-            enabled: !theme.reducedMotion && !root.contentsResizing
+            enabled: !AppTheme.reducedMotion && !root.contentsResizing
             NumberAnimation { duration: 220; easing.type: Easing.OutCubic }
         }
-        readonly property bool shown: root.jumpPillVisible && reader.canGoBack && root.jumpPillLabel !== ""
-        y: shown ? parent.height - height - (narration.active ? (root.listenBarHeight + 28) : bottomFooter.shown ? 86 : 36) : parent.height + 16
+        readonly property bool shown: root.jumpPillVisible && AppReader.canGoBack && root.jumpPillLabel !== ""
+        y: shown ? parent.height - height - (AppNarration.active ? (root.listenBarHeight + 28) : bottomFooter.shown ? 86 : 36) : parent.height + 16
         Behavior on y {
-            enabled: !theme.reducedMotion
+            enabled: !AppTheme.reducedMotion
             NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
         }
         opacity: shown ? 1 : 0
-        Behavior on opacity { NumberAnimation { duration: theme.reducedMotion ? 0 : 150 } }
+        Behavior on opacity { NumberAnimation { duration: AppTheme.reducedMotion ? 0 : 150 } }
         visible: opacity > 0.01
         width: jumpPillRow.implicitWidth + 16
         height: 36
-        radius: Ui.radius(18, theme.radius)
-        color: root.look.popover
+        radius: Ui.radius(18, AppTheme.radius)
+        color: root.popoverColor
         border.width: 1
-        border.color: root.look.line
+        border.color: root.lineColor
 
         Rectangle {
             z: -1
             anchors.fill: parent
             anchors.topMargin: 3
             anchors.bottomMargin: -3
-            radius: parent.radius
+            radius: jumpPill.radius
             color: "black"
-            opacity: root.look.dark ? 0.35 : 0.12
+            opacity: root.darkLook ? 0.35 : 0.12
         }
 
         Row {
@@ -690,13 +715,14 @@ Item {
                 implicitWidth: jumpActionRow.implicitWidth + 12
                 hoverEnabled: true
                 focusPolicy: jumpPill.shown ? Qt.TabFocus : Qt.NoFocus
+                Accessible.role: Accessible.Button
                 Accessible.name: qsTr("Return to %1").arg(root.jumpPillLabel)
                 onClicked: root.jumpBack()
                 background: Rectangle {
-                    radius: Ui.radius(15, theme.radius)
-                    color: jumpPillAction.hovered ? Ui.tint(root.look.link, 0.14) : "transparent"
+                    radius: Ui.radius(15, AppTheme.radius)
+                    color: jumpPillAction.hovered ? Ui.tint(root.linkColor, 0.14) : "transparent"
                     border.width: jumpPillAction.visualFocus ? 2 : 0
-                    border.color: root.look.link
+                    border.color: root.linkColor
                 }
                 contentItem: Row {
                     id: jumpActionRow
@@ -708,19 +734,19 @@ Item {
                         width: 14
                         height: 14
                         path: Icons.back
-                        color: root.look.link
+                        color: root.linkColor
                     }
                     Label {
                         anchors.verticalCenter: parent.verticalCenter
                         text: qsTr("Return to %1").arg(root.jumpPillLabel)
-                        color: root.look.fg
+                        color: root.fgColor
                         font.pixelSize: 13
                         elide: Text.ElideRight
                         width: Math.min(implicitWidth, 240)
                     }
                 }
                 HoverHandler { cursorShape: Qt.PointingHandCursor }
-                ToolTip.visible: hovered
+                ToolTip.visible: jumpPillAction.hovered
                 ToolTip.delay: 600
                 ToolTip.text: qsTr("Return (Alt+←)")
             }
@@ -732,7 +758,7 @@ Item {
                 tabFocusable: jumpPill.shown
                 glyph: Icons.close
                 look: root.look
-                tone: root.look.muted
+                tone: root.mutedColor
                 tip: qsTr("Dismiss")
                 onClicked: root.dismissJumpPill()
             }
@@ -754,17 +780,25 @@ Item {
     // First-listen popover anchored beneath the top-right Listen button (13_j4_first_listen).
     Loader {
         id: listenOfferLoader
-        active: false
-        readonly property var loaded: item
-        readonly property bool open: loaded ? !!loaded.open : false
+        property bool wantOpen: false
+        property int openGen: 0
+        active: wantOpen || (loaded !== null && loaded.visible)
+        readonly property ListenOffer loaded: item as ListenOffer
+        readonly property bool open: loaded ? loaded.open : false
         function show() {
-            active = true
+            openGen++
+            wantOpen = true
             if (loaded)
                 loaded.show()
         }
         function close() {
+            const gen = openGen
             if (loaded)
                 loaded.close()
+            Qt.callLater(() => {
+                if (listenOfferLoader.openGen === gen && (!listenOfferLoader.loaded || !listenOfferLoader.loaded.open))
+                    listenOfferLoader.wantOpen = false
+            })
         }
         sourceComponent: ListenOffer {
             id: listenOfferInner
@@ -775,14 +809,16 @@ Item {
             anchors.topMargin: chrome.height + 6
             anchors.right: parent.right
             anchors.rightMargin: 22
+            caretRightOffset: Math.max(24, Math.min(Math.max(24, listenOfferInner.width - 24),
+                                                    (root.width - 22) - root.listenButtonCenterX))
             onMoreVoices: root.showVoices()
-            onClosed: root.focusPageRequested()
-            Binding {
-                target: listenOfferInner
-                property: "caretRightOffset"
-                value: Math.max(24, Math.min(Math.max(24, listenOfferInner.width - 24),
-                                (root.width - 22) - root.listenButtonCenterX))
-                when: listenOfferInner.hasOwnProperty("caretRightOffset")
+            onClosed: {
+                const gen = listenOfferLoader.openGen
+                Qt.callLater(() => {
+                    if (listenOfferLoader.openGen === gen && (!listenOfferLoader.loaded || !listenOfferLoader.loaded.open))
+                        listenOfferLoader.wantOpen = false
+                })
+                root.focusPageRequested()
             }
         }
     }

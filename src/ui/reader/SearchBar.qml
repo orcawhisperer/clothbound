@@ -1,6 +1,9 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import ClothboundCore
 import "../components"
 
 import "../components/Icons.js" as Icons
@@ -24,34 +27,37 @@ FocusScope {
 
     readonly property bool editing: open && expanded
 
+    Accessible.role: Accessible.Dialog
+    Accessible.name: qsTr("Search in book")
+
     function show() {
-        open = true
-        expanded = true
-        pendingJump = false
+        bar.open = true
+        bar.expanded = true
+        bar.pendingJump = false
         input.forceActiveFocus()
         input.selectAll()
     }
     function close() {
-        if (!open)
+        if (!bar.open)
             return
-        open = false
-        expanded = false
-        pendingJump = false
+        bar.open = false
+        bar.expanded = false
+        bar.pendingJump = false
         typing.stop()
-        bookSearch.clear()
-        closed()
+        AppBookSearch.clear()
+        bar.closed()
     }
     function fold() {
-        expanded = false
+        bar.expanded = false
         input.focus = false
     }
     function jump(index) {
-        if (bookSearch.count === 0)
+        if (AppBookSearch.count === 0)
             return
-        bookSearch.current = index
-        const hit = bookSearch.results[bookSearch.current]
+        AppBookSearch.current = index
+        const hit = AppBookSearch.results[AppBookSearch.current]
         if (hit)
-            jumped(hit)
+            bar.jumped(hit)
     }
     function submit(backwards) {
         typing.stop()
@@ -60,28 +66,28 @@ FocusScope {
             return
         // If results for this exact query are already ready, step right to them;
         // otherwise start the search and wait (never folding before async results arrive).
-        if (wanted === bookSearch.query && !bookSearch.searching && bookSearch.count > 0) {
+        if (wanted === AppBookSearch.query && !AppBookSearch.searching && AppBookSearch.count > 0) {
             if (backwards)
-                previous()
+                bar.previous()
             else
-                next()
-            fold()
+                bar.next()
+            bar.fold()
             return
         }
-        pendingBackwards = !!backwards
-        pendingJump = !bookSearch.byMeaning
+        bar.pendingBackwards = !!backwards
+        bar.pendingJump = !AppBookSearch.byMeaning
         bar.expanded = true
-        bookSearch.find(input.text)
+        AppBookSearch.find(input.text)
     }
-    function next() { jump(bookSearch.current + 1) }
-    function previous() { jump(bookSearch.current < 0 ? bookSearch.count - 1 : bookSearch.current - 1) }
+    function next() { bar.jump(AppBookSearch.current + 1) }
+    function previous() { bar.jump(AppBookSearch.current < 0 ? AppBookSearch.count - 1 : AppBookSearch.current - 1) }
 
     Connections {
-        target: bookSearch
+        target: AppBookSearch
         function onChanged() {
-            if (bar.pendingJump && !bookSearch.searching) {
+            if (bar.pendingJump && !AppBookSearch.searching) {
                 bar.pendingJump = false
-                if (bookSearch.count > 0) {
+                if (AppBookSearch.count > 0) {
                     if (bar.pendingBackwards)
                         bar.previous()
                     else
@@ -93,17 +99,17 @@ FocusScope {
     }
 
     function escaped(text) {
-        return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+        return String(text || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
     }
 
-    visible: open
-    width: Math.min(parent.width - 48, 660)
+    visible: bar.open
+    width: Math.min((parent ? parent.width : 720) - 48, 660)
     height: card.height
 
     Timer {
         id: typing
         interval: 220
-        onTriggered: if (!bookSearch.byMeaning) bookSearch.find(input.text)
+        onTriggered: if (!AppBookSearch.byMeaning) AppBookSearch.find(input.text)
     }
 
     // Soft elevation shadow.
@@ -116,7 +122,7 @@ FocusScope {
         anchors.bottomMargin: -14
         radius: card.radius > 0 ? card.radius + 4 : 0
         color: "black"
-        opacity: bar.look.dark ? 0.34 : 0.11
+        opacity: (bar.look && bar.look.dark) ? 0.34 : 0.11
     }
     Rectangle {
         z: -1
@@ -125,7 +131,7 @@ FocusScope {
         anchors.bottomMargin: -5
         radius: card.radius
         color: "black"
-        opacity: bar.look.dark ? 0.28 : 0.08
+        opacity: (bar.look && bar.look.dark) ? 0.28 : 0.08
     }
 
     Rectangle {
@@ -133,17 +139,17 @@ FocusScope {
         width: parent.width
         height: searchHeader.height + (bar.expanded && list.count > 0 ? list.height + 10 : 0)
                 + (bar.expanded && note.visible ? note.height + 8 : 0)
-        radius: Ui.radius(12, theme.radius)
-        color: bar.look.popover
+        radius: Ui.radius(12, AppTheme.radius)
+        color: bar.look ? bar.look.popover : AppTheme.overlay
         border.width: 1
-        border.color: bar.look.line
+        border.color: bar.look ? bar.look.line : AppTheme.separator
         clip: true
 
         // Keep clicks and wheel inside the card from dismissing it via the scrim.
         MouseArea {
             anchors.fill: parent
             acceptedButtons: Qt.AllButtons
-            onWheel: (wheel) => wheel.accepted = true
+            onWheel: (wheel) => { wheel.accepted = true }
         }
 
         RowLayout {
@@ -157,39 +163,42 @@ FocusScope {
                 Layout.preferredWidth: 16
                 Layout.preferredHeight: 16
                 path: Icons.search
-                color: bar.look.muted
+                color: bar.look ? bar.look.muted : AppTheme.ink3
             }
             TextInput {
                 id: input
                 Layout.fillWidth: true
                 Layout.minimumWidth: 140
                 Layout.leftMargin: 4
-                color: bar.look.fg
-                selectionColor: Ui.tint(bar.look.link, 0.4)
-                selectedTextColor: bar.look.fg
+                color: bar.look ? bar.look.fg : AppTheme.ink1
+                selectionColor: Ui.tint(bar.look ? bar.look.link : AppTheme.accentInk, 0.4)
+                selectedTextColor: bar.look ? bar.look.fg : AppTheme.ink1
                 font.pixelSize: 13
                 clip: true
+                Accessible.role: Accessible.EditableText
+                Accessible.name: placeholderLabel.text
                 onTextEdited: {
                     bar.expanded = true
                     bar.pendingJump = false
-                    if (!bookSearch.byMeaning)
+                    if (!AppBookSearch.byMeaning)
                         typing.restart()
                 }
                 onActiveFocusChanged: if (activeFocus) bar.expanded = true
-                Keys.onReturnPressed: (event) => bar.submit(event.modifiers & Qt.ShiftModifier)
-                Keys.onEnterPressed: (event) => bar.submit(event.modifiers & Qt.ShiftModifier)
+                Keys.onReturnPressed: (event) => bar.submit((event.modifiers & Qt.ShiftModifier) !== 0)
+                Keys.onEnterPressed: (event) => bar.submit((event.modifiers & Qt.ShiftModifier) !== 0)
                 Keys.onEscapePressed: bar.close()
                 Keys.onDownPressed: list.forceActiveFocus()
 
                 Label {
+                    id: placeholderLabel
                     anchors.verticalCenter: parent.verticalCenter
                     width: parent.width
-                    visible: !parent.text
-                    text: bookSearch.byMeaning
-                          ? (bookSearch.spoilerFree ? qsTr("Describe what you're looking for (up to here)")
-                                                    : qsTr("Describe what you're looking for"))
+                    visible: !input.text
+                    text: AppBookSearch.byMeaning
+                          ? (AppBookSearch.spoilerFree ? qsTr("Describe what you're looking for (up to here)")
+                                                       : qsTr("Describe what you're looking for"))
                           : qsTr("Search in the book")
-                    color: bar.look.muted
+                    color: bar.look ? bar.look.muted : AppTheme.ink3
                     font.pixelSize: 13
                     elide: Text.ElideRight
                 }
@@ -197,34 +206,40 @@ FocusScope {
             // Words, or meaning (26 px pill).
             AbstractButton {
                 id: meaning
-                visible: bookSearch.canSearchByMeaning
+                visible: AppBookSearch.canSearchByMeaning
                 implicitHeight: 26
                 implicitWidth: meaningLabel.implicitWidth + 18
                 hoverEnabled: true
                 focusPolicy: Qt.TabFocus
+                Accessible.role: Accessible.CheckBox
+                Accessible.name: qsTr("Search by meaning")
+                Accessible.checked: AppBookSearch.byMeaning
                 onClicked: {
                     typing.stop()
                     bar.pendingJump = false
-                    const turningOn = !bookSearch.byMeaning
-                    bookSearch.byMeaning = turningOn
+                    const turningOn = !AppBookSearch.byMeaning
+                    AppBookSearch.byMeaning = turningOn
                     if (!turningOn && input.text.trim().length >= 2)
-                        bookSearch.find(input.text)
+                        AppBookSearch.find(input.text)
                     input.forceActiveFocus()
                 }
-                ToolTip.visible: hovered
+                ToolTip.visible: meaning.hovered
                 ToolTip.delay: 500
-                ToolTip.text: qsTr("Find passages by what they're about, not their words. %1.").arg(bookSearch.where)
+                ToolTip.text: qsTr("Find passages by what they're about, not their words. %1.").arg(AppBookSearch.where)
                 background: Rectangle {
-                    radius: Ui.radius(7, theme.radius)
-                    color: bookSearch.byMeaning ? Ui.tint(bar.look.link, 0.20)
-                         : meaning.hovered ? Ui.tint(bar.look.fg, 0.08) : Ui.tint(bar.look.fg, 0.04)
-                    border.width: bookSearch.byMeaning ? 1 : 0
-                    border.color: bar.look.link
+                    radius: Ui.radius(7, AppTheme.radius)
+                    color: AppBookSearch.byMeaning ? Ui.tint(bar.look ? bar.look.link : AppTheme.accentInk, 0.20)
+                         : meaning.hovered ? Ui.tint(bar.look ? bar.look.fg : AppTheme.ink1, 0.08)
+                         : Ui.tint(bar.look ? bar.look.fg : AppTheme.ink1, 0.04)
+                    border.width: AppBookSearch.byMeaning ? 1 : 0
+                    border.color: bar.look ? bar.look.link : AppTheme.accentInk
                 }
                 contentItem: Label {
                     id: meaningLabel
                     text: qsTr("By meaning")
-                    color: bookSearch.byMeaning ? bar.look.fg : bar.look.muted
+                    color: AppBookSearch.byMeaning
+                           ? (bar.look ? bar.look.fg : AppTheme.ink1)
+                           : (bar.look ? bar.look.muted : AppTheme.ink3)
                     font.pixelSize: 12
                     font.weight: Font.Medium
                     horizontalAlignment: Text.AlignHCenter
@@ -234,26 +249,30 @@ FocusScope {
             // Optional spoiler shield for semantic search (26 px pill).
             AbstractButton {
                 id: spoilerShield
-                visible: bookSearch.canSearchByMeaning && bookSearch.byMeaning
+                visible: AppBookSearch.canSearchByMeaning && AppBookSearch.byMeaning
                 implicitHeight: 26
                 implicitWidth: shieldRow.implicitWidth + 16
                 hoverEnabled: true
                 focusPolicy: Qt.TabFocus
+                Accessible.role: Accessible.CheckBox
+                Accessible.name: qsTr("Spoiler shield: search only up to current page")
+                Accessible.checked: AppBookSearch.spoilerFree
                 onClicked: {
-                    bookSearch.spoilerFree = !bookSearch.spoilerFree
+                    AppBookSearch.spoilerFree = !AppBookSearch.spoilerFree
                     input.forceActiveFocus()
                 }
-                ToolTip.visible: hovered
+                ToolTip.visible: spoilerShield.hovered
                 ToolTip.delay: 500
-                ToolTip.text: bookSearch.spoilerFree
+                ToolTip.text: AppBookSearch.spoilerFree
                               ? qsTr("Spoiler shield on: searching only up to your current page.")
                               : qsTr("Limit semantic search to chapters up to your current page so nothing ahead is spoiled.")
                 background: Rectangle {
-                    radius: Ui.radius(7, theme.radius)
-                    color: bookSearch.spoilerFree ? Ui.tint(bar.look.link, 0.20)
-                         : spoilerShield.hovered ? Ui.tint(bar.look.fg, 0.08) : Ui.tint(bar.look.fg, 0.04)
-                    border.width: bookSearch.spoilerFree ? 1 : 0
-                    border.color: bar.look.link
+                    radius: Ui.radius(7, AppTheme.radius)
+                    color: AppBookSearch.spoilerFree ? Ui.tint(bar.look ? bar.look.link : AppTheme.accentInk, 0.20)
+                         : spoilerShield.hovered ? Ui.tint(bar.look ? bar.look.fg : AppTheme.ink1, 0.08)
+                         : Ui.tint(bar.look ? bar.look.fg : AppTheme.ink1, 0.04)
+                    border.width: AppBookSearch.spoilerFree ? 1 : 0
+                    border.color: bar.look ? bar.look.link : AppTheme.accentInk
                 }
                 contentItem: Item {
                     Row {
@@ -265,12 +284,16 @@ FocusScope {
                             width: 12
                             height: 12
                             path: Icons.shieldCheck
-                            color: bookSearch.spoilerFree ? bar.look.link : bar.look.muted
+                            color: AppBookSearch.spoilerFree
+                                   ? (bar.look ? bar.look.link : AppTheme.accentInk)
+                                   : (bar.look ? bar.look.muted : AppTheme.ink3)
                         }
                         Label {
                             anchors.verticalCenter: parent.verticalCenter
                             text: qsTr("Up to here")
-                            color: bookSearch.spoilerFree ? bar.look.fg : bar.look.muted
+                            color: AppBookSearch.spoilerFree
+                                   ? (bar.look ? bar.look.fg : AppTheme.ink1)
+                                   : (bar.look ? bar.look.muted : AppTheme.ink3)
                             font.pixelSize: 12
                             font.weight: Font.Medium
                         }
@@ -280,15 +303,15 @@ FocusScope {
             Label {
                 Layout.maximumWidth: 180
                 elide: Text.ElideRight
-                text: bookSearch.preparing !== "" ? bookSearch.preparing
-                    : bookSearch.searching ? qsTr("Searching…")
-                    : bookSearch.query.length < 2 ? ""
-                    : bookSearch.count === 0 ? (bookSearch.byMeaning && bookSearch.query.length < 3 ? "" : qsTr("Not found"))
-                    : bookSearch.current >= 0 && translator.language !== ""
-                      ? qsTr("%1 of %2").arg(Number(bookSearch.current + 1).toLocaleString(Qt.locale(), 'f', 0))
-                                        .arg(Number(bookSearch.count).toLocaleString(Qt.locale(), 'f', 0) + (bookSearch.capped ? "+" : ""))
-                    : qsTr("%Ln found", "", bookSearch.count) + (bookSearch.capped ? "+" : "")
-                color: bar.look.muted
+                text: AppBookSearch.preparing !== "" ? AppBookSearch.preparing
+                    : AppBookSearch.searching ? qsTr("Searching…")
+                    : AppBookSearch.query.length < 2 ? ""
+                    : AppBookSearch.count === 0 ? (AppBookSearch.byMeaning && AppBookSearch.query.length < 3 ? "" : qsTr("Not found"))
+                    : AppBookSearch.current >= 0 && AppTranslator.language !== ""
+                      ? qsTr("%1 of %2").arg(Number(AppBookSearch.current + 1).toLocaleString(Qt.locale(), 'f', 0))
+                                        .arg(Number(AppBookSearch.count).toLocaleString(Qt.locale(), 'f', 0) + (AppBookSearch.capped ? "+" : ""))
+                    : qsTr("%Ln found", "", AppBookSearch.count) + (AppBookSearch.capped ? "+" : "")
+                color: bar.look ? bar.look.muted : AppTheme.ink3
                 font.pixelSize: 12
                 font.features: ({ "tnum": 1 })
             }
@@ -296,7 +319,7 @@ FocusScope {
                 glyph: Icons.chevronLeft
                 rotation: 90
                 look: bar.look
-                enabled: bookSearch.count > 0
+                enabled: AppBookSearch.count > 0
                 tip: qsTr("Previous (⇧N)")
                 onClicked: bar.previous()
             }
@@ -304,7 +327,7 @@ FocusScope {
                 glyph: Icons.chevronRight
                 rotation: 90
                 look: bar.look
-                enabled: bookSearch.count > 0
+                enabled: AppBookSearch.count > 0
                 tip: qsTr("Next (N)")
                 onClicked: bar.next()
             }
@@ -312,7 +335,7 @@ FocusScope {
                 Layout.rightMargin: 8
                 glyph: Icons.close
                 look: bar.look
-                tone: bar.look.muted
+                tone: bar.look ? bar.look.muted : AppTheme.ink3
                 tip: qsTr("Close (Esc)")
                 onClicked: bar.close()
             }
@@ -323,9 +346,9 @@ FocusScope {
             anchors.top: searchHeader.bottom
             x: 16
             width: parent.width - 32
-            visible: bar.expanded && bookSearch.capped && !bookSearch.searching
-            text: qsTr("Showing the first %Ln. A few more words will narrow it down.", "", bookSearch.count)
-            color: bar.look.muted
+            visible: bar.expanded && AppBookSearch.capped && !AppBookSearch.searching
+            text: qsTr("Showing the first %Ln. A few more words will narrow it down.", "", AppBookSearch.count)
+            color: bar.look ? bar.look.muted : AppTheme.ink3
             font.pixelSize: 12
             wrapMode: Text.Wrap
         }
@@ -339,23 +362,27 @@ FocusScope {
             height: Math.min(contentHeight, bar.parent ? bar.parent.height * 0.55 : 400)
             visible: bar.expanded
             clip: true
-            model: bookSearch.results
-            currentIndex: bookSearch.current
+            model: AppBookSearch.results
+            currentIndex: AppBookSearch.current
             boundsBehavior: Flickable.StopAtBounds
             ScrollBar.vertical: ScrollBar {}
             keyNavigationEnabled: true
-            Keys.onReturnPressed: { bar.jump(currentIndex); bar.fold() }
-            Keys.onEnterPressed: { bar.jump(currentIndex); bar.fold() }
+
+            Accessible.role: Accessible.List
+            Accessible.name: qsTr("Search results")
+
+            Keys.onReturnPressed: { bar.jump(list.currentIndex); bar.fold() }
+            Keys.onEnterPressed: { bar.jump(list.currentIndex); bar.fold() }
             Keys.onEscapePressed: bar.close()
-            Keys.onUpPressed: currentIndex <= 0 ? input.forceActiveFocus() : decrementCurrentIndex()
+            Keys.onUpPressed: list.currentIndex <= 0 ? input.forceActiveFocus() : list.decrementCurrentIndex()
 
             delegate: Column {
                 id: row
                 required property var modelData
                 required property int index
-                readonly property bool firstInChapter: index === 0
-                    || bookSearch.results[index - 1].chapter !== modelData.chapter
-                width: ListView.view.width
+                readonly property bool firstInChapter: row.index === 0
+                    || (AppBookSearch.results[row.index - 1] && AppBookSearch.results[row.index - 1].chapter !== row.modelData.chapter)
+                width: ListView.view ? ListView.view.width : list.width
 
                 Label {
                     visible: row.firstInChapter
@@ -363,11 +390,11 @@ FocusScope {
                     topPadding: row.index === 0 ? 4 : 12
                     bottomPadding: 4
                     leftPadding: 12
-                    text: reader.titleOfChapter(row.modelData.chapter)
-                          || (reader.format === "pdf"
-                              ? qsTr("p. %1").arg(reader.pdfPageLabel(row.modelData.chapter) || (row.modelData.chapter + 1))
+                    text: AppReader.titleOfChapter(row.modelData.chapter)
+                          || (AppReader.format === "pdf"
+                              ? qsTr("p. %1").arg(AppReader.pdfPageLabel(row.modelData.chapter) || (row.modelData.chapter + 1))
                               : qsTr("Chapter %1").arg(row.modelData.chapter + 1))
-                    color: bar.look.muted
+                    color: bar.look ? bar.look.muted : AppTheme.ink3
                     font.pixelSize: 11
                     font.weight: Font.DemiBold
                     font.letterSpacing: 0.22
@@ -379,11 +406,14 @@ FocusScope {
                     implicitHeight: hitContent.implicitHeight + 14
                     hoverEnabled: true
                     focusPolicy: Qt.NoFocus
+                    Accessible.role: Accessible.ListItem
+                    Accessible.name: String(row.modelData.before || "") + String(row.modelData.match || "") + String(row.modelData.after || "")
                     onClicked: { bar.jump(row.index); bar.fold() }
                     background: Rectangle {
-                        radius: Ui.radius(7, theme.radius)
-                        color: row.index === bookSearch.current || row.ListView.isCurrentItem && list.activeFocus
-                               ? Ui.tint(bar.look.link, 0.16) : hitButton.hovered ? Ui.tint(bar.look.fg, 0.06) : "transparent"
+                        radius: Ui.radius(7, AppTheme.radius)
+                        color: row.index === AppBookSearch.current || (row.ListView.isCurrentItem && list.activeFocus)
+                               ? Ui.tint(bar.look ? bar.look.link : AppTheme.accentInk, 0.16)
+                               : hitButton.hovered ? Ui.tint(bar.look ? bar.look.fg : AppTheme.ink1, 0.06) : "transparent"
                     }
                     contentItem: RowLayout {
                         id: hitContent
@@ -396,7 +426,7 @@ FocusScope {
                             textFormat: Text.StyledText
                             text: bar.escaped(row.modelData.before) + "<b>" + bar.escaped(row.modelData.match) + "</b>"
                                   + bar.escaped(row.modelData.after)
-                            color: bar.look.fg
+                            color: bar.look ? bar.look.fg : AppTheme.ink1
                             font.pixelSize: 13
                             font.family: "Literata"
                             wrapMode: Text.Wrap
@@ -405,7 +435,7 @@ FocusScope {
                         }
                         Row {
                             id: badgeRow
-                            visible: bookSearch.byMeaning && !!row.modelData.matchKind
+                            visible: AppBookSearch.byMeaning && !!row.modelData.matchKind
                             Layout.alignment: Qt.AlignTop
                             Layout.rightMargin: 10
                             Layout.topMargin: 2
@@ -414,32 +444,34 @@ FocusScope {
                                 visible: !!row.modelData.matchKind
                                 height: 18
                                 width: modeBadge.implicitWidth + 10
-                                radius: Ui.radius(9, theme.radius)
+                                radius: Ui.radius(9, AppTheme.radius)
                                 color: row.modelData.matchKind === "hybrid"
-                                       ? Ui.tint(bar.look.link, 0.18)
-                                       : Ui.tint(bar.look.fg, 0.07)
+                                       ? Ui.tint(bar.look ? bar.look.link : AppTheme.accentInk, 0.18)
+                                       : Ui.tint(bar.look ? bar.look.fg : AppTheme.ink1, 0.07)
                                 Label {
                                     id: modeBadge
                                     anchors.centerIn: parent
                                     text: row.modelData.matchKind === "hybrid" ? qsTr("Match")
                                         : row.modelData.matchKind === "semantic" ? qsTr("Meaning")
                                         : qsTr("Words")
-                                    color: row.modelData.matchKind === "hybrid" ? bar.look.link : bar.look.muted
+                                    color: row.modelData.matchKind === "hybrid"
+                                           ? (bar.look ? bar.look.link : AppTheme.accentInk)
+                                           : (bar.look ? bar.look.muted : AppTheme.ink3)
                                     font.pixelSize: 10
                                     font.weight: Font.Medium
                                 }
                             }
                             Rectangle {
-                                visible: row.modelData.score > 0 && row.modelData.score <= 1.0
+                                visible: Number(row.modelData.score) > 0 && Number(row.modelData.score) <= 1.0
                                 height: 18
                                 width: scoreBadge.implicitWidth + 10
-                                radius: Ui.radius(9, theme.radius)
-                                color: Ui.tint(bar.look.fg, 0.06)
+                                radius: Ui.radius(9, AppTheme.radius)
+                                color: Ui.tint(bar.look ? bar.look.fg : AppTheme.ink1, 0.06)
                                 Label {
                                     id: scoreBadge
                                     anchors.centerIn: parent
-                                    text: qsTr("%1%").arg(Math.round((row.modelData.score || 0) * 100))
-                                    color: bar.look.muted
+                                    text: qsTr("%1%").arg(Math.round((Number(row.modelData.score) || 0) * 100))
+                                    color: bar.look ? bar.look.muted : AppTheme.ink3
                                     font.pixelSize: 10
                                     font.features: ({ "tnum": 1 })
                                 }

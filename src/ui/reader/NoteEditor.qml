@@ -1,6 +1,9 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import ClothboundCore
 import "../components"
 
 import "../components/Ui.js" as Ui
@@ -17,30 +20,33 @@ FocusScope {
 
     signal closed()
 
+    Accessible.role: Accessible.Dialog
+    Accessible.name: qsTr("Note editor")
+
     function show(id) {
-        const mark = marks.mark(id)
-        if (!mark.id)
+        const mark = AppMarks.mark(id)
+        if (!mark || !mark.id)
             return
-        markId = id
-        quote = mark.text
-        input.text = mark.note
+        editor.markId = id
+        editor.quote = String(mark.text || "")
+        input.text = String(mark.note || "")
         inputScroll.contentY = 0
-        open = true
+        editor.open = true
         input.forceActiveFocus()
         input.cursorPosition = input.length
     }
     function save() {
-        marks.setNote(markId, input.text)
-        close()
+        AppMarks.setNote(editor.markId, input.text)
+        editor.close()
     }
     function close() {
-        if (!open)
+        if (!editor.open)
             return
-        open = false
-        closed()
+        editor.open = false
+        editor.closed()
     }
 
-    visible: open
+    visible: editor.open
     width: Math.min(parent ? parent.width - 48 : 520, 520)
     height: Math.min(parent ? Math.max(220, parent.height - 48) : 520, column.implicitHeight + 36)
 
@@ -54,7 +60,7 @@ FocusScope {
         anchors.bottomMargin: -16
         radius: cardBg.radius > 0 ? cardBg.radius + 4 : 0
         color: "black"
-        opacity: editor.look.dark ? 0.42 : 0.14
+        opacity: (editor.look && editor.look.dark) ? 0.42 : 0.14
     }
     Rectangle {
         z: -1
@@ -63,20 +69,20 @@ FocusScope {
         anchors.bottomMargin: -6
         radius: cardBg.radius
         color: "black"
-        opacity: editor.look.dark ? 0.30 : 0.08
+        opacity: (editor.look && editor.look.dark) ? 0.30 : 0.08
     }
 
     Rectangle {
         id: cardBg
         anchors.fill: parent
-        radius: Ui.radius(12, theme.radius)
-        color: editor.look.popover
+        radius: Ui.radius(12, AppTheme.radius)
+        color: editor.look ? editor.look.popover : AppTheme.overlay
         border.width: 1
-        border.color: editor.look.line
+        border.color: editor.look ? editor.look.line : AppTheme.separator
         MouseArea {
             anchors.fill: parent
             acceptedButtons: Qt.AllButtons
-            onWheel: (wheel) => wheel.accepted = true
+            onWheel: (wheel) => { wheel.accepted = true }
         }
     }
 
@@ -90,7 +96,7 @@ FocusScope {
         Label {
             Layout.fillWidth: true
             text: "“" + editor.quote + "”"
-            color: editor.look.muted
+            color: editor.look ? editor.look.muted : AppTheme.ink3
             font.family: "Literata"
             font.italic: true
             font.pixelSize: 14
@@ -102,10 +108,12 @@ FocusScope {
             Layout.fillWidth: true
             readonly property real maxEditorHeight: Math.max(120, Math.min(320, (editor.parent ? editor.parent.height : 640) - 240))
             implicitHeight: Math.min(maxEditorHeight, Math.max(108, input.implicitHeight + 20))
-            radius: Ui.radius(7, theme.radius)
-            color: Ui.tint(editor.look.fg, 0.05)
+            radius: Ui.radius(7, AppTheme.radius)
+            color: Ui.tint(editor.look ? editor.look.fg : AppTheme.ink1, 0.05)
             border.width: input.activeFocus ? 1.5 : 1
-            border.color: input.activeFocus ? editor.look.link : editor.look.line
+            border.color: input.activeFocus
+                          ? (editor.look ? editor.look.link : AppTheme.accentInk)
+                          : (editor.look ? editor.look.line : AppTheme.separator)
             clip: true
 
             Flickable {
@@ -122,11 +130,13 @@ FocusScope {
                     id: input
                     width: inputScroll.width
                     height: Math.max(inputScroll.height, implicitHeight)
-                    color: editor.look.fg
-                    selectionColor: Ui.tint(editor.look.link, 0.4)
-                    selectedTextColor: editor.look.fg
+                    color: editor.look ? editor.look.fg : AppTheme.ink1
+                    selectionColor: Ui.tint(editor.look ? editor.look.link : AppTheme.accentInk, 0.4)
+                    selectedTextColor: editor.look ? editor.look.fg : AppTheme.ink1
                     font.pixelSize: 13
                     wrapMode: TextEdit.Wrap
+                    Accessible.role: Accessible.EditableText
+                    Accessible.name: qsTr("Note text")
                     onCursorRectangleChanged: {
                         if (cursorRectangle.y < inputScroll.contentY)
                             inputScroll.contentY = cursorRectangle.y
@@ -143,9 +153,9 @@ FocusScope {
                         }
                     }
                     Label {
-                        visible: !parent.text
+                        visible: !input.text
                         text: qsTr("What you thought…")
-                        color: editor.look.muted
+                        color: editor.look ? editor.look.muted : AppTheme.ink3
                         font.pixelSize: 13
                     }
                 }
@@ -165,7 +175,7 @@ FocusScope {
                 Label {
                     anchors.verticalCenter: parent.verticalCenter
                     text: qsTr("to keep it")
-                    color: editor.look.muted
+                    color: editor.look ? editor.look.muted : AppTheme.ink3
                     font.pixelSize: 12
                 }
             }
@@ -173,12 +183,16 @@ FocusScope {
                 ghost: true
                 look: editor.look
                 text: qsTr("Cancel")
+                Accessible.role: Accessible.Button
+                Accessible.name: qsTr("Cancel note")
                 onClicked: editor.close()
             }
             TextButton {
                 primary: true
                 look: editor.look
                 text: qsTr("Keep")
+                Accessible.role: Accessible.Button
+                Accessible.name: qsTr("Save note")
                 onClicked: editor.save()
             }
         }
