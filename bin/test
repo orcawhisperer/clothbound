@@ -1,37 +1,133 @@
 #!/bin/sh
+# Build and run Clothbound's test, sanitizer, and libFuzzer suites.
+#
+# Usage:
+#   bin/test [--asan | --tsan | --fuzz] [--allow-skip] [--only <suite>[,...]] [--] [args...]
+#
+# Modes:
+#   (default)      Build and run all 7 test suites (Release + QT_FORCE_ASSERTS)
+#   --asan         Build and run all 7 suites under ASan + UBSan (LSan enabled on pure
+#                  headless binaries: tst_w8_passage_quant, tst_w8_mcp_cli, tst_scanner_flatpak)
+#   --tsan         Build and run all 6 non-WebEngine suites under TSan (empty tests/tsan.supp)
+#   --fuzz         Build and run all 8 Clang libFuzzer harnesses (ASan + UBSan) seeded from
+#                  tests/fuzz/corpus/<target>; crash reproducers are saved to build/fuzz-artifacts/
+#
+# Options:
+#   --only <name>  Run only the named test/fuzz binary (repeatable or comma-separated)
+#   --allow-skip   With --fuzz, exit 0 if clang++ or libclang_rt.fuzzer is absent (default: fail)
+#   -h, --help     Show this help message
+#
+# Filtering:
+#   - Pass QtTest slot/filter args after options (e.g. `bin/test testParseOpds` runs that slot
+#     on clothbound_tests; `bin/test --only tst_w8_mcp_cli testFoo` filters tst_w8_mcp_cli).
+#   - With --fuzz, extra args are forwarded to libFuzzer (e.g. `bin/test --fuzz -runs=500`).
+#   - Override parallelism with CLOTHBOUND_JOBS or CMAKE_BUILD_PARALLEL_LEVEL; otherwise
+#     jobs are RAM-capped (Release: min(nproc, mem_gib/3); ASan/TSan/Fuzz: min(nproc, mem_gib/4)).
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 
+usage() {
+    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+}
+
 SANITIZER=""
 FUZZ_MODE=0
-case "${1:-}" in
-    --asan)
-        SANITIZER="asan"
-        shift
-        ;;
-    --tsan)
-        SANITIZER="tsan"
-        shift
-        ;;
-    --fuzz)
-        FUZZ_MODE=1
-        shift
-        ;;
-esac
+ALLOW_SKIP=0
+SELECTED=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --asan)
+            SANITIZER="asan"
+            shift
+            ;;
+        --tsan)
+            SANITIZER="tsan"
+            shift
+            ;;
+        --fuzz)
+            FUZZ_MODE=1
+            shift
+            ;;
+        --allow-skip)
+            ALLOW_SKIP=1
+            shift
+            ;;
+        --only|--suite)
+            [ $# -ge 2 ] || { echo "bin/test: $1 requires a target name" >&2; exit 2; }
+            items="$(printf '%s' "$2" | tr ',' ' ')"
+            for item in $items; do
+                SELECTED="${SELECTED:+$SELECTED }$item"
+            done
+            shift 2
+            ;;
+        --only=*|--suite=*)
+            items="$(printf '%s' "${1#*=}" | tr ',' ' ')"
+            for item in $items; do
+                SELECTED="${SELECTED:+$SELECTED }$item"
+            done
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+# RAM-aware parallel job cap to prevent C++/Qt compile OOMs on medium-RAM machines.
+compute_jobs() {
+    gib_per_job="$1"
+    if [ -n "${CLOTHBOUND_JOBS:-}" ]; then
+        printf '%s\n' "$CLOTHBOUND_JOBS"
+        return
+    fi
+    if [ -n "${CMAKE_BUILD_PARALLEL_LEVEL:-}" ]; then
+        printf '%s\n' "$CMAKE_BUILD_PARALLEL_LEVEL"
+        return
+    fi
+    cpus="$(nproc 2>/dev/null || echo 1)"
+    jobs="$cpus"
+    if [ -r /proc/meminfo ]; then
+        mem_kib="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo)"
+        if [ -n "$mem_kib" ] && [ "$mem_kib" -gt 0 ] 2>/dev/null; then
+            mem_gib=$((mem_kib / 1048576))
+            ram_jobs=$((mem_gib / gib_per_job))
+            if [ "$ram_jobs" -lt 1 ]; then
+                ram_jobs=1
+            fi
+            if [ "$ram_jobs" -lt "$jobs" ]; then
+                jobs="$ram_jobs"
+            fi
+        fi
+    fi
+    printf '%s\n' "$jobs"
+}
 
 if [ "$FUZZ_MODE" -eq 1 ]; then
     BUILD_DIR="$ROOT/build/tests-fuzz"
+    JOBS="$(compute_jobs 4)"
 else
     case "$SANITIZER" in
         asan)
             BUILD_DIR="$ROOT/build/tests-asan"
+            JOBS="$(compute_jobs 4)"
             ;;
         tsan)
             BUILD_DIR="$ROOT/build/tests-tsan"
+            JOBS="$(compute_jobs 4)"
             ;;
         *)
             BUILD_DIR="$ROOT/build/tests"
+            JOBS="$(compute_jobs 3)"
             ;;
     esac
 fi
@@ -40,6 +136,11 @@ if command -v ninja >/dev/null 2>&1; then
     GENERATOR="Ninja"
 else
     GENERATOR="Unix Makefiles"
+fi
+
+CCACHE_FLAG=""
+if [ -z "${CMAKE_CXX_COMPILER_LAUNCHER+x}" ] && command -v ccache >/dev/null 2>&1; then
+    CCACHE_FLAG="-DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
 fi
 
 # Clear stale qmake files or mismatched CMake generator caches.
@@ -59,8 +160,12 @@ if [ "$FUZZ_MODE" -eq 1 ]; then
     trap 'rm -rf "$TEST_HOME"' EXIT INT TERM
 
     if ! command -v clang++ >/dev/null 2>&1; then
-        echo "Skipping --fuzz: clang++ is not installed." >&2
-        exit 0
+        if [ "$ALLOW_SKIP" -eq 1 ]; then
+            echo "Skipping --fuzz: clang++ is not installed (--allow-skip)." >&2
+            exit 0
+        fi
+        echo "ERROR: --fuzz requires clang++ (install clang + compiler-rt, or pass --allow-skip)." >&2
+        exit 1
     fi
 
     cat > "$TEST_HOME/probe.cpp" <<'EOF'
@@ -69,20 +174,36 @@ if [ "$FUZZ_MODE" -eq 1 ]; then
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *, size_t) { return 0; }
 EOF
     if ! clang++ -fsanitize=fuzzer,address,undefined "$TEST_HOME/probe.cpp" -o "$TEST_HOME/probe" >/dev/null 2>&1; then
-        echo "Skipping --fuzz: Clang libFuzzer runtime (libclang_rt.fuzzer) is not installed." >&2
-        exit 0
+        if [ "$ALLOW_SKIP" -eq 1 ]; then
+            echo "Skipping --fuzz: Clang libFuzzer runtime (libclang_rt.fuzzer) is not installed (--allow-skip)." >&2
+            exit 0
+        fi
+        echo "ERROR: --fuzz requires Clang libFuzzer runtime (libclang_rt.fuzzer; install compiler-rt or pass --allow-skip)." >&2
+        exit 1
+    fi
+
+    ALL_FUZZ_TARGETS="fuzz_ziparchive fuzz_htmltokenizer fuzz_opdsparser fuzz_articleextractor fuzz_mathformatter fuzz_sseparser fuzz_urlguard_http fuzz_epubwriter_svg"
+    if [ -n "$SELECTED" ]; then
+        TARGETS="$SELECTED"
+        BUILD_TARGETS="$SELECTED"
+    else
+        TARGETS="$ALL_FUZZ_TARGETS"
+        BUILD_TARGETS="clothbound_fuzzers"
     fi
 
     cmake -S "$ROOT" -B "$BUILD_DIR" \
         -G "$GENERATOR" \
         -DCMAKE_CXX_COMPILER=clang++ \
         -DCMAKE_BUILD_TYPE=Release \
-        -DCLOTHBOUND_BUILD_TESTS=ON \
+        -DCLOTHBOUND_BUILD_TESTS=OFF \
+        -DCLOTHBOUND_BUILD_BENCH=OFF \
         -DCLOTHBOUND_BUILD_FUZZERS=ON \
         -DCLOTHBOUND_FORCE_ASSERTS=ON \
-        -DCLOTHBOUND_SANITIZER=asan
+        -DCLOTHBOUND_SANITIZER=asan \
+        ${CCACHE_FLAG:+"$CCACHE_FLAG"}
 
-    cmake --build "$BUILD_DIR" --parallel "$(nproc)" --target clothbound_fuzzers
+    # shellcheck disable=SC2086
+    cmake --build "$BUILD_DIR" --parallel "$JOBS" --target $BUILD_TARGETS
 
     export QT_QPA_PLATFORM=offscreen
     export QT_QPA_PLATFORMTHEME=generic
@@ -90,16 +211,21 @@ EOF
     export UBSAN_OPTIONS="${UBSAN_OPTIONS:-print_stacktrace=1:halt_on_error=1}"
 
     FUZZ_SECONDS="${CLOTHBOUND_FUZZ_SECONDS:-2}"
-    mkdir -p "$TEST_HOME/artifacts" "$TEST_HOME/corpus"
+    ARTIFACTS_DIR="$ROOT/build/fuzz-artifacts"
+    mkdir -p "$ARTIFACTS_DIR" "$TEST_HOME/corpus"
 
-    TARGETS="fuzz_ziparchive fuzz_htmltokenizer fuzz_opdsparser fuzz_articleextractor fuzz_mathformatter fuzz_sseparser"
     for target in $TARGETS; do
-        mkdir -p "$TEST_HOME/corpus/$target"
-        echo "=== Running $target (-max_total_time=$FUZZ_SECONDS) ==="
+        work_corpus="$TEST_HOME/corpus/$target"
+        seed_corpus="$ROOT/tests/fuzz/corpus/$target"
+        mkdir -p "$work_corpus"
+        if [ -d "$seed_corpus" ]; then
+            cp -R "$seed_corpus/." "$work_corpus/"
+        fi
+        echo "=== Running $target (-max_total_time=$FUZZ_SECONDS, artifacts=$ARTIFACTS_DIR) ==="
         "$BUILD_DIR/fuzz/$target" \
-            "$TEST_HOME/corpus/$target" \
+            "$work_corpus" \
             -max_total_time="$FUZZ_SECONDS" \
-            -artifact_prefix="$TEST_HOME/artifacts/${target}-" \
+            -artifact_prefix="$ARTIFACTS_DIR/${target}-" \
             "$@"
     done
     exit 0
@@ -110,16 +236,30 @@ cmake -S "$ROOT" -B "$BUILD_DIR" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCLOTHBOUND_BUILD_TESTS=ON \
     -DCLOTHBOUND_FORCE_ASSERTS=ON \
-    -DCLOTHBOUND_SANITIZER="$SANITIZER"
+    -DCLOTHBOUND_SANITIZER="$SANITIZER" \
+    ${CCACHE_FLAG:+"$CCACHE_FLAG"}
 
-if [ "$SANITIZER" = "tsan" ]; then
-    cmake --build "$BUILD_DIR" --parallel "$(nproc)" --target tst_concurrency tst_w8_storage_palette
+TSAN_SUITES="clothbound_tests tst_concurrency tst_w8_storage_palette tst_w8_passage_quant tst_w8_mcp_cli tst_scanner_flatpak"
+ALL_SUITES="clothbound_tests tst_concurrency tst_webengine_e2e tst_w8_storage_palette tst_w8_passage_quant tst_w8_mcp_cli tst_scanner_flatpak"
+
+if [ -n "$SELECTED" ]; then
+    SUITES="$SELECTED"
+    BUILD_TARGETS="$SELECTED"
+    case " $SELECTED " in
+        *" tst_w8_mcp_cli "*)
+            BUILD_TARGETS="$BUILD_TARGETS clothbound-mcp"
+            ;;
+    esac
+elif [ "$SANITIZER" = "tsan" ]; then
+    SUITES="$TSAN_SUITES"
+    BUILD_TARGETS="$TSAN_SUITES clothbound-mcp"
 else
-    cmake --build "$BUILD_DIR" --parallel "$(nproc)" --target \
-        clothbound_tests tst_concurrency tst_webengine_e2e \
-        tst_w8_storage_palette tst_w8_passage_quant tst_w8_mcp_cli \
-        tst_scanner_flatpak clothbound-mcp
+    SUITES="$ALL_SUITES"
+    BUILD_TARGETS="$ALL_SUITES clothbound-mcp"
 fi
+
+# shellcheck disable=SC2086
+cmake --build "$BUILD_DIR" --parallel "$JOBS" --target $BUILD_TARGETS
 
 TEST_HOME="$(mktemp -d "${TMPDIR:-/tmp}/clothbound-test.XXXXXX")"
 trap 'rm -rf "$TEST_HOME"' EXIT INT TERM
@@ -133,8 +273,14 @@ export QT_QPA_PLATFORMTHEME=generic
 export QTWEBENGINE_CHROMIUM_FLAGS="${QTWEBENGINE_CHROMIUM_FLAGS:---no-sandbox --disable-gpu --disable-dev-shm-usage}"
 export CLOTHBOUND_MCP_BIN="$BUILD_DIR/clothbound-mcp"
 
+HAS_USER_ASAN_OPTIONS=0
+USER_ASAN_OPTIONS=""
+if [ -n "${ASAN_OPTIONS+x}" ]; then
+    HAS_USER_ASAN_OPTIONS=1
+    USER_ASAN_OPTIONS="$ASAN_OPTIONS"
+fi
+
 if [ "$SANITIZER" = "asan" ]; then
-    export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0}"
     export UBSAN_OPTIONS="${UBSAN_OPTIONS:-print_stacktrace=1:halt_on_error=1}"
 elif [ "$SANITIZER" = "tsan" ]; then
     export TSAN_OPTIONS="${TSAN_OPTIONS:-suppressions=$ROOT/tests/tsan.supp:ignore_noninstrumented_modules=1:report_thread_leaks=0:halt_on_error=1}"
@@ -156,22 +302,42 @@ run_tsan() {
     fi
 }
 
-cd "$BUILD_DIR"
-if [ "$SANITIZER" = "tsan" ]; then
-    if [ "$#" -gt 0 ]; then
-        run_tsan ./tst_concurrency "$@"
+run_suite() {
+    bin="$1"
+    shift
+    if [ "$SANITIZER" = "tsan" ]; then
+        run_tsan "./$bin" "$@"
+    elif [ "$SANITIZER" = "asan" ]; then
+        if [ "$HAS_USER_ASAN_OPTIONS" -eq 1 ]; then
+            (export ASAN_OPTIONS="$USER_ASAN_OPTIONS"; run_in_session "./$bin" "$@")
+        else
+            case "$bin" in
+                tst_w8_passage_quant|tst_w8_mcp_cli|tst_scanner_flatpak)
+                    (export ASAN_OPTIONS="detect_leaks=1:halt_on_error=1"; run_in_session "./$bin" "$@")
+                    ;;
+                *)
+                    (export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1"; run_in_session "./$bin" "$@")
+                    ;;
+            esac
+        fi
     else
-        run_tsan ./tst_concurrency
-        run_tsan ./tst_w8_storage_palette
+        run_in_session "./$bin" "$@"
     fi
+}
+
+cd "$BUILD_DIR"
+if [ -n "$SELECTED" ]; then
+    for suite in $SUITES; do
+        run_suite "$suite" "$@"
+    done
 elif [ "$#" -gt 0 ]; then
-    run_in_session ./clothbound_tests "$@"
+    if [ "$SANITIZER" = "tsan" ]; then
+        run_suite tst_concurrency "$@"
+    else
+        run_suite clothbound_tests "$@"
+    fi
 else
-    run_in_session ./clothbound_tests
-    run_in_session ./tst_concurrency
-    run_in_session ./tst_webengine_e2e
-    run_in_session ./tst_w8_storage_palette
-    run_in_session ./tst_w8_passage_quant
-    run_in_session ./tst_w8_mcp_cli
-    run_in_session ./tst_scanner_flatpak
+    for suite in $SUITES; do
+        run_suite "$suite"
+    done
 fi

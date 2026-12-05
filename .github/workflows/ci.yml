@@ -179,14 +179,14 @@ jobs:
           restore-keys: |
             ccache-arch-asan-${{ runner.arch }}-
 
-      - name: Run full test suite under ASan + UBSan
+      - name: Run full test suite under ASan + UBSan (LSan on headless suites)
         run: |
           ccache --zero-stats
           ./bin/test --asan
           ccache --show-stats
 
   arch-tsan:
-    name: Arch Linux TSan Concurrency
+    name: Arch Linux TSan (6 Non-WebEngine Suites)
     runs-on: ubuntu-latest
     container:
       image: archlinux:base-devel
@@ -217,7 +217,8 @@ jobs:
             dbus \
             zlib \
             tar \
-            bzip2
+            bzip2 \
+            nodejs
 
       - name: Checkout
         uses: actions/checkout@v7
@@ -230,11 +231,63 @@ jobs:
           restore-keys: |
             ccache-arch-tsan-${{ runner.arch }}-
 
-      - name: Run concurrency and async palette stress suites under TSan (strict halt_on_error=1)
+      - name: Run all 6 non-WebEngine test suites under TSan (strict halt_on_error=1)
         run: |
           ccache --zero-stats
           ./bin/test --tsan
           ccache --show-stats
+
+  arch-fuzz:
+    name: Arch Linux libFuzzer (8 Harnesses)
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    env:
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_MAXSIZE: 1G
+      CCACHE_COMPRESS: "true"
+      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime
+    steps:
+      - name: Install minimal fuzzing dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            git \
+            cmake \
+            ninja \
+            ccache \
+            clang \
+            compiler-rt \
+            qt6-base \
+            zlib
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Restore ccache (fuzz)
+        uses: actions/cache@v6
+        with:
+          path: .ccache
+          key: ccache-arch-fuzz-${{ runner.arch }}-${{ hashFiles('CMakeLists.txt', 'tests/CMakeLists.txt', 'src/formats/ziparchive.*', 'src/formats/htmltokenizer.*', 'src/online/opdsparser.*', 'src/online/articleextractor.*', 'src/online/epubwriter.*', 'src/online/urlguard.*', 'src/ai/mathformatter.*', 'src/ai/sseparser.*', 'tests/fuzz/**') }}
+          restore-keys: |
+            ccache-arch-fuzz-${{ runner.arch }}-
+
+      - name: Run all 8 libFuzzer harnesses (ASan + UBSan)
+        env:
+          CLOTHBOUND_FUZZ_SECONDS: "10"
+        run: |
+          ccache --zero-stats
+          ./bin/test --fuzz
+          ccache --show-stats
+
+      - name: Upload fuzz crash reproducers on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: clothbound-fuzz-artifacts
+          path: build/fuzz-artifacts/
+          if-no-files-found: ignore
 
   flatpak:
     name: Flatpak Build & AppStream Lint

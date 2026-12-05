@@ -1,0 +1,6 @@
+﻿: keepalive
+event: content_block_delta
+id: evt-1
+retry: 3000
+data: {"type":"content_block_delta","delta":{"text":"Hi"}}
+

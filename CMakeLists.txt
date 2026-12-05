@@ -24,10 +24,20 @@ include(GNUInstallDirs)
 
 option(CLOTHBOUND_BUILD_TESTS "Build the Clothbound unit and QML smoke test suite" OFF)
 option(CLOTHBOUND_BUILD_BENCH "Build the Clothbound C++ micro-benchmark suite" OFF)
+option(CLOTHBOUND_BUILD_FUZZERS "Build standalone libFuzzer parser harnesses" OFF)
 option(CLOTHBOUND_FORCE_ASSERTS "Force Q_ASSERT checks on across Clothbound targets" OFF)
+option(CLOTHBOUND_STRIP_SOURCE_DIR "Omit embedding build-tree source paths in binaries for reproducible package builds" OFF)
 set(CLOTHBOUND_APP_ID "clothbound" CACHE STRING "Desktop entry and icon ID ('clothbound' for native Linux, 'app.clothbound.Reader' for Flatpak)")
 set(CLOTHBOUND_SANITIZER "" CACHE STRING "Optional sanitizer mode: empty, asan, or tsan")
 set_property(CACHE CLOTHBOUND_SANITIZER PROPERTY STRINGS "" asan tsan)
+
+# Standalone fuzzer builds (e.g. -DCLOTHBOUND_BUILD_FUZZERS=ON without tests or
+# benchmarks) only require Qt6::Core/Gui/Network and ZLIB so CI and local fuzz
+# setups do not need QtWebEngine, QML, Multimedia, or libsecret installed.
+set(_clothbound_fuzzers_only OFF)
+if(CLOTHBOUND_BUILD_FUZZERS AND NOT CLOTHBOUND_BUILD_TESTS AND NOT CLOTHBOUND_BUILD_BENCH)
+    set(_clothbound_fuzzers_only ON)
+endif()
 
 # ---------------------------------------------------------------------------
 # Compiler & linker hardening flags
@@ -39,7 +49,7 @@ if(UNIX AND NOT APPLE)
 
     set(_clothbound_existing_flags
         "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_RELEASE} ${CMAKE_CXX_FLAGS_RELWITHDEBINFO} $ENV{CXXFLAGS} $ENV{CPPFLAGS}")
-    if(NOT CLOTHBOUND_SANITIZER AND NOT _clothbound_existing_flags MATCHES "_FORTIFY_SOURCE")
+    if(NOT CLOTHBOUND_SANITIZER AND NOT _clothbound_fuzzers_only AND NOT _clothbound_existing_flags MATCHES "_FORTIFY_SOURCE")
         add_compile_options(
             $<$<NOT:$<CONFIG:Debug>>:-U_FORTIFY_SOURCE>
             $<$<NOT:$<CONFIG:Debug>>:-D_FORTIFY_SOURCE=2>
@@ -64,29 +74,34 @@ endif()
 # Dependencies
 # ---------------------------------------------------------------------------
 find_package(ZLIB REQUIRED)
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(LIBSECRET REQUIRED IMPORTED_TARGET libsecret-1)
 
-set(_qt6_components
-    Core
-    Gui
-    DBus
-    Sql
-    Concurrent
-    Network
-    Pdf
-    Qml
-    Quick
-    QuickControls2
-    Multimedia
-    WebEngineCore
-    WebEngineQuick
-    WebChannel
-)
-if(CLOTHBOUND_BUILD_TESTS)
-    list(APPEND _qt6_components Test)
+if(_clothbound_fuzzers_only)
+    find_package(Qt6 REQUIRED COMPONENTS Core Gui Network)
+else()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(LIBSECRET REQUIRED IMPORTED_TARGET libsecret-1)
+
+    set(_qt6_components
+        Core
+        Gui
+        DBus
+        Sql
+        Concurrent
+        Network
+        Pdf
+        Qml
+        Quick
+        QuickControls2
+        Multimedia
+        WebEngineCore
+        WebEngineQuick
+        WebChannel
+    )
+    if(CLOTHBOUND_BUILD_TESTS)
+        list(APPEND _qt6_components Test)
+    endif()
+    find_package(Qt6 REQUIRED COMPONENTS ${_qt6_components})
 endif()
-find_package(Qt6 REQUIRED COMPONENTS ${_qt6_components})
 
 if(COMMAND qt_policy)
     if(Qt6_VERSION VERSION_GREATER_EQUAL "6.5.0")
@@ -103,10 +118,11 @@ add_library(clothbound_common_config INTERFACE)
 target_include_directories(clothbound_common_config INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_definitions(clothbound_common_config INTERFACE
     CLOTHBOUND_VERSION="${PROJECT_VERSION}"
-    CLOTHBOUND_SOURCE_I18N_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src/i18n"
+    $<$<NOT:$<BOOL:${CLOTHBOUND_STRIP_SOURCE_DIR}>>:CLOTHBOUND_SOURCE_I18N_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src/i18n">
     $<$<BOOL:${CLOTHBOUND_FORCE_ASSERTS}>:QT_FORCE_ASSERTS>
 )
 
+if(NOT _clothbound_fuzzers_only)
 # ---------------------------------------------------------------------------
 # Layer 1: clothbound_headless (strictly ZERO WebEngine / Quick / Qml / Multimedia)
 # ---------------------------------------------------------------------------
@@ -138,14 +154,20 @@ add_library(clothbound_headless STATIC
     src/library/libraryindex.cpp
     src/library/librarymodel.h
     src/library/librarymodel.cpp
+    src/library/libraryreadstore.h
+    src/library/libraryreadstore.cpp
     src/library/libraryschema.h
     src/library/libraryschema.cpp
     src/library/marks.h
     src/library/marks.cpp
+    src/library/palettesearch.h
+    src/library/palettesearch.cpp
     src/library/readingtelemetry.h
     src/library/readingtelemetry.cpp
     src/library/scanner.h
     src/library/scanner.cpp
+    src/library/syncbridge.h
+    src/library/syncbridge.cpp
 
     # AI (headless)
     src/ai/ai.h
@@ -153,10 +175,16 @@ add_library(clothbound_headless STATIC
     src/ai/aiservices.cpp
     src/ai/aiusage.h
     src/ai/aiusage.cpp
+    src/ai/anthropicprovider.h
+    src/ai/anthropicprovider.cpp
     src/ai/keystore.h
     src/ai/keystore.cpp
     src/ai/localmodels.h
     src/ai/localmodels.cpp
+    src/ai/openaicompatprovider.h
+    src/ai/openaicompatprovider.cpp
+    src/ai/openaiwire.h
+    src/ai/openaiwire.cpp
     src/ai/passageindex.h
     src/ai/passageindex.cpp
     src/ai/sseparser.h
@@ -202,6 +230,8 @@ target_link_libraries(clothbound-mcp PRIVATE clothbound_mcp)
 # ---------------------------------------------------------------------------
 add_library(clothbound_app STATIC
     # App
+    src/app/appcontext.h
+    src/app/appcontext.cpp
     src/app/cli.h
     src/app/cli.cpp
     src/app/filepicker.h
@@ -463,20 +493,22 @@ target_link_libraries(clothbound
         clothbound_app
         $<LINK_LIBRARY:WHOLE_ARCHIVE,clothbound_style>
 )
+endif() # NOT _clothbound_fuzzers_only
 
 # ---------------------------------------------------------------------------
-# Unit & QML smoke test suite + C++ micro-benchmarks (tests/CMakeLists.txt)
+# Unit & QML smoke test suite, micro-benchmarks, and libFuzzer harnesses
 # ---------------------------------------------------------------------------
 if(CLOTHBOUND_BUILD_TESTS)
     enable_testing()
 endif()
-if(CLOTHBOUND_BUILD_TESTS OR CLOTHBOUND_BUILD_BENCH)
+if(CLOTHBOUND_BUILD_TESTS OR CLOTHBOUND_BUILD_BENCH OR CLOTHBOUND_BUILD_FUZZERS)
     add_subdirectory(tests)
 endif()
 
 # ---------------------------------------------------------------------------
 # Install rules
 # ---------------------------------------------------------------------------
+if(NOT _clothbound_fuzzers_only)
 install(TARGETS clothbound clothbound-mcp
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
 )
@@ -521,3 +553,4 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/src/fonts/Inter-OFL.txt"
     DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/clothbound"
     RENAME "OFL-Inter.txt"
 )
+endif() # NOT _clothbound_fuzzers_only

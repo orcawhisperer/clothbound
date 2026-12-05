@@ -2,6 +2,16 @@
 # Kept in tests/ so Qt6::Test sets QT_TESTCASE_SOURCEDIR to tests/ cleanly.
 
 if(CLOTHBOUND_BUILD_TESTS)
+    set(_tsan_test_env
+        "QT_QPA_PLATFORM=offscreen"
+        "QT_QPA_PLATFORMTHEME=generic"
+    )
+    if(CLOTHBOUND_SANITIZER STREQUAL "tsan")
+        list(APPEND _tsan_test_env
+            "TSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tsan.supp:ignore_noninstrumented_modules=1:report_thread_leaks=0:halt_on_error=1"
+        )
+    endif()
+
     add_executable(clothbound_tests
         clothbound_tests.h
         tst_test_main.cpp
@@ -31,6 +41,7 @@ if(CLOTHBOUND_BUILD_TESTS)
     target_compile_definitions(clothbound_tests PRIVATE
         CLOTHBOUND_UNIFIED_TESTS
         QT_FORCE_ASSERTS
+        $<$<BOOL:${CLOTHBOUND_STRIP_SOURCE_DIR}>:CLOTHBOUND_SOURCE_I18N_DIR="${CMAKE_SOURCE_DIR}/src/i18n">
     )
     target_link_libraries(clothbound_tests
         PRIVATE
@@ -40,7 +51,7 @@ if(CLOTHBOUND_BUILD_TESTS)
 
     add_test(NAME clothbound_tests COMMAND clothbound_tests)
     set_tests_properties(clothbound_tests PROPERTIES
-        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORMTHEME=generic"
+        ENVIRONMENT "${_tsan_test_env}"
         TIMEOUT 180
     )
 
@@ -61,15 +72,6 @@ if(CLOTHBOUND_BUILD_TESTS)
             Qt6::Test
     )
     add_test(NAME tst_concurrency COMMAND tst_concurrency)
-    set(_tsan_test_env
-        "QT_QPA_PLATFORM=offscreen"
-        "QT_QPA_PLATFORMTHEME=generic"
-    )
-    if(CLOTHBOUND_SANITIZER STREQUAL "tsan")
-        list(APPEND _tsan_test_env
-            "TSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tsan.supp:ignore_noninstrumented_modules=1:report_thread_leaks=0:halt_on_error=1"
-        )
-    endif()
     set_tests_properties(tst_concurrency PROPERTIES
         ENVIRONMENT "${_tsan_test_env}"
         TIMEOUT 180
@@ -134,7 +136,7 @@ if(CLOTHBOUND_BUILD_TESTS)
     )
     add_test(NAME tst_w8_passage_quant COMMAND tst_w8_passage_quant)
     set_tests_properties(tst_w8_passage_quant PROPERTIES
-        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORMTHEME=generic"
+        ENVIRONMENT "${_tsan_test_env}"
         TIMEOUT 180
     )
 
@@ -154,8 +156,9 @@ if(CLOTHBOUND_BUILD_TESTS)
     )
     add_dependencies(tst_w8_mcp_cli clothbound-mcp)
     add_test(NAME tst_w8_mcp_cli COMMAND tst_w8_mcp_cli)
+    set(_mcp_test_env ${_tsan_test_env} "CLOTHBOUND_MCP_BIN=$<TARGET_FILE:clothbound-mcp>")
     set_tests_properties(tst_w8_mcp_cli PROPERTIES
-        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORMTHEME=generic;CLOTHBOUND_MCP_BIN=$<TARGET_FILE:clothbound-mcp>"
+        ENVIRONMENT "${_mcp_test_env}"
         TIMEOUT 180
     )
 
@@ -175,7 +178,7 @@ if(CLOTHBOUND_BUILD_TESTS)
     )
     add_test(NAME tst_scanner_flatpak COMMAND tst_scanner_flatpak)
     set_tests_properties(tst_scanner_flatpak PROPERTIES
-        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORMTHEME=generic"
+        ENVIRONMENT "${_tsan_test_env}"
         TIMEOUT 180
     )
 endif()
@@ -209,8 +212,6 @@ if(CLOTHBOUND_BUILD_BENCH)
     )
 endif()
 
-option(CLOTHBOUND_BUILD_FUZZERS "Build standalone libFuzzer parser harnesses" OFF)
-
 if(CLOTHBOUND_BUILD_FUZZERS)
     if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         message(FATAL_ERROR
@@ -218,11 +219,15 @@ if(CLOTHBOUND_BUILD_FUZZERS)
     endif()
 
     function(clothbound_add_fuzzer target_name)
-        cmake_parse_arguments(FUZZ "" "" "SOURCES;LIBS" ${ARGN})
+        cmake_parse_arguments(FUZZ "AUTOMOC" "" "SOURCES;LIBS" ${ARGN})
         add_executable(${target_name} ${FUZZ_SOURCES})
+        set(_fuzz_automoc OFF)
+        if(FUZZ_AUTOMOC)
+            set(_fuzz_automoc ON)
+        endif()
         set_target_properties(${target_name} PROPERTIES
             RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/fuzz"
-            AUTOMOC OFF
+            AUTOMOC ${_fuzz_automoc}
             AUTORCC OFF
         )
         target_include_directories(${target_name} PRIVATE
@@ -239,7 +244,7 @@ if(CLOTHBOUND_BUILD_FUZZERS)
         target_link_options(${target_name} PRIVATE
             -fsanitize=fuzzer,address,undefined
         )
-        target_link_libraries(${target_name} PRIVATE ${FUZZ_LIBS})
+        target_link_libraries(${target_name} PRIVATE clothbound_common_config ${FUZZ_LIBS})
     endfunction()
 
     clothbound_add_fuzzer(fuzz_ziparchive
@@ -260,6 +265,7 @@ if(CLOTHBOUND_BUILD_FUZZERS)
         SOURCES
             fuzz/fuzz_opdsparser.cpp
             "${CMAKE_SOURCE_DIR}/src/online/opdsparser.cpp"
+            "${CMAKE_SOURCE_DIR}/src/formats/htmltokenizer.cpp"
         LIBS Qt6::Core
     )
 
@@ -286,6 +292,22 @@ if(CLOTHBOUND_BUILD_FUZZERS)
         LIBS Qt6::Core
     )
 
+    clothbound_add_fuzzer(fuzz_urlguard_http
+        AUTOMOC
+        SOURCES
+            fuzz/fuzz_urlguard_http.cpp
+            "${CMAKE_SOURCE_DIR}/src/online/urlguard.h"
+            "${CMAKE_SOURCE_DIR}/src/online/urlguard.cpp"
+        LIBS Qt6::Core Qt6::Network ZLIB::ZLIB
+    )
+
+    clothbound_add_fuzzer(fuzz_epubwriter_svg
+        SOURCES
+            fuzz/fuzz_epubwriter_svg.cpp
+            "${CMAKE_SOURCE_DIR}/src/online/epubwriter.cpp"
+        LIBS Qt6::Core ZLIB::ZLIB
+    )
+
     add_custom_target(clothbound_fuzzers
         DEPENDS
             fuzz_ziparchive
@@ -294,5 +316,7 @@ if(CLOTHBOUND_BUILD_FUZZERS)
             fuzz_articleextractor
             fuzz_mathformatter
             fuzz_sseparser
+            fuzz_urlguard_http
+            fuzz_epubwriter_svg
     )
 endif()

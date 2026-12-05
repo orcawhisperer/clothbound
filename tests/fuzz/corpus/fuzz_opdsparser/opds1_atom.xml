@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:dc="http://purl.org/dc/terms/">
+  <id>urn:uuid:1</id><title>Test Catalog</title>
+  <link rel="search" type="application/opensearchdescription+xml" href="/search.xml"/>
+  <entry>
+    <id>urn:book:1</id><title>Moby-Dick &amp; The Whale</title>
+    <author><name>Herman Melville</name></author>
+    <summary type="html">&lt;p&gt;A &lt;b&gt;classic&lt;/b&gt; sea novel.&lt;/p&gt;</summary>
+    <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/books/moby.epub"/>
+    <link rel="http://opds-spec.org/image/thumbnail" type="image/jpeg" href="/covers/moby.jpg"/>
+  </entry>
+</feed>

@@ -1,42 +1,114 @@
 #!/bin/sh
-# Every main screen of Clothbound, in a dark and a light Omarchy theme, one PNG
-# per board of the design canvas: bin/shots [prefix] [extra bin/shot options].
-# Compare build/shots/<prefix>-*.png against the canvas after each change.
+# Every main screen of Clothbound (plus the 4 differentiator showcase shots),
+# in dark and light themes:
+#   bin/shots [--showcase] [prefix] [extra bin/shot options]
+#
+# --showcase captures only the 4 differentiator showcase recipes:
+#   1. Academic PDF (theme-aware recoloring + automatic margin crop)
+#   2. PDF Snip + Study Companion (crosshair region snip beside docked Companion)
+#   3. Dark PDF library covers (Papers & PDFs grid with theme-adapted covers)
+#   4. Narrator Offline/M4B drawer (built-in offline voices + M4B export settings)
+#
+# Compare build/shots/<prefix>-*.png after each UI change.
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-prefix="${1:-now}"; [ $# -gt 0 ] && shift
 SHOT="$ROOT/bin/shot"
+THEMES="${OMARCHY_PATH:-/usr/share/omarchy}/themes"
 
-# A novel from the seeded library, opened in the reader.
-BOOK="library.allBooks().find(b => /Ann Veronica/.test(b.title)) || library.allBooks()[0]"
-OPEN="win.openBook(($BOOK).id)"
+SHOWCASE_ONLY=0
+if [ "${1:-}" = "--showcase" ]; then
+    SHOWCASE_ONLY=1
+    shift
+fi
+
+prefix="now"
+if [ $# -gt 0 ]; then
+    case "$1" in
+        -*)
+            ;;
+        *)
+            prefix="$1"
+            shift
+            ;;
+    esac
+fi
+
+# A novel (EPUB) and an academic paper (PDF) from the seeded library.
+BOOK="library.allBooks().find(b => /Ann Veronica/.test(b.title)) || library.allBooks().find(b => b.format === 'epub') || library.allBooks()[0]"
+OPEN="const _b = ($BOOK); if (_b) win.openBook(_b.id)"
 # Past the cover and front matter, to a page of text.
 TEXT="readerLoader.item.goTo({chapter: 6, instant: true})"
+
+PDF_BOOK="library.allBooks().find(b => b.format === 'pdf') || library.allBooks()[0]"
+OPEN_PDF="const _p = ($PDF_BOOK); if (_p) win.openBook(_p.id)"
+PDF_PAGE="if (reader.format === 'pdf' && reader.chapterCount > 1) readerLoader.item.goTo({chapter: 1, instant: true})"
+PDF_SNIP="if (readerLoader.item && readerLoader.item.pdfSurface) readerLoader.item.pdfSurface.snipMode = true"
+PDF_SHELF="library.works.clearFilters(); library.works.formatFilter = 'pdf'"
+NARRATOR_OFFLINE="if (readerLoader.item && readerLoader.item.voicePanel) { readerLoader.item.voicePanel.switchSource('builtin'); if (typeof readerLoader.item.voicePanel.showOffline === 'function') readerLoader.item.voicePanel.showOffline(); }"
 R="readerLoader.item"
 
 failed=0
 export CLOTHBOUND_SHOT_QUIET=1
 command -v xvfb-run >/dev/null 2>&1 || echo "bin/shots: no xvfb-run, so book pages render blank (install xorg-server-xvfb)" >&2
+
 shoot() {
     name="$1"; shift
     "$SHOT" "$prefix-$name" "$@" >/dev/null || { echo "FAILED: $prefix-$name (see build/shots/$prefix-$name.log)" >&2; failed=1; }
 }
 
-for mode in dark light; do
+shoot_themed() {
+    mode="$1"; name="$2"; shift 2
     if [ "$mode" = dark ]; then theme="tokyo-night"; else theme="catppuccin-latte"; fi
-    t="--theme $theme"
-    shoot "library-$mode" $t "$@"
-    shoot "empty-$mode" $t --empty "$@"
-    shoot "welcome-$mode" $t --empty --first-run "$@"
-    shoot "palette-$mode" $t "$@" -- --run "commandPalette.show()"
-    shoot "settings-$mode" $t "$@" -- --run "win.showAiSettings()"
-    shoot "settings-general-$mode" $t "$@" -- --run "settingsView.show('general')"
-    shoot "reader-$mode" $t "$@" -- --delay 2500 --step 2500 --run "$OPEN" --run "$TEXT" --run "$R.showChrome()"
-    shoot "companion-$mode" $t "$@" -- --delay 2500 --step 2500 --run "$OPEN" --run "$TEXT" --run "$R.showCompanion('ask')"
-    shoot "narrator-$mode" $t "$@" -- --delay 2500 --step 2500 --run "$OPEN" --run "$TEXT" --run "$R.showVoices()"
-    shoot "appearance-$mode" $t "$@" -- --delay 2500 --step 2500 --run "$OPEN" --run "$TEXT" --run "$R.showAppearance()"
-    shoot "help-$mode" $t "$@" -- --run "win.helpVisible = true"
+    if [ -f "$THEMES/$theme/colors.toml" ]; then
+        shoot "$name" --theme "$theme" "$@"
+    else
+        shoot "$name" --theme none --setting "appearance/mode=$mode" "$@"
+    fi
+}
+
+for mode in dark light; do
+    if [ "$mode" = dark ]; then read_theme="night"; else read_theme="paper"; fi
+
+    if [ "$SHOWCASE_ONLY" -eq 0 ]; then
+        shoot_themed "$mode" "library-$mode" "$@"
+        shoot_themed "$mode" "empty-$mode" --empty "$@"
+        shoot_themed "$mode" "welcome-$mode" --empty --first-run "$@"
+        shoot_themed "$mode" "palette-$mode" "$@" -- --run "commandPalette.show()"
+        shoot_themed "$mode" "settings-$mode" "$@" -- --run "win.showAiSettings()"
+        shoot_themed "$mode" "settings-general-$mode" "$@" -- --run "settingsView.show('general')"
+        shoot_themed "$mode" "reader-$mode" "$@" -- --delay 2500 --step 2500 --run "$OPEN" --run "$TEXT" --run "$R.showChrome()"
+        shoot_themed "$mode" "companion-$mode" "$@" -- --delay 2500 --step 2500 --run "$OPEN" --run "$TEXT" --run "$R.showCompanion('ask')"
+        shoot_themed "$mode" "narrator-$mode" "$@" -- --delay 2500 --step 2500 --run "$OPEN" --run "$TEXT" --run "$R.showVoices()"
+        shoot_themed "$mode" "appearance-$mode" "$@" -- --delay 2500 --step 2500 --run "$OPEN" --run "$TEXT" --run "$R.showAppearance()"
+        shoot_themed "$mode" "help-$mode" "$@" -- --run "win.helpVisible = true"
+    fi
+
+    # --- 4 differentiator showcase shots ---
+    # 1. Academic PDF with theme-aware luminance recoloring & automatic margin cropping.
+    shoot_themed "$mode" "showcase-pdf-academic-$mode" \
+        --setting "reading/theme=$read_theme" \
+        --setting "reading/pdfCrop=true" \
+        --setting "reading/pdfOriginalColors=false" \
+        "$@" -- --delay 2500 --step 2500 --run "$OPEN_PDF" --run "$PDF_PAGE" --run "$R.showChrome()"
+
+    # 2. PDF Snip region selector paired with docked Study Companion drawer.
+    shoot_themed "$mode" "showcase-pdf-snip-companion-$mode" \
+        --setting "reading/theme=$read_theme" \
+        --setting "reading/pdfCrop=true" \
+        --setting "reading/pdfOriginalColors=false" \
+        "$@" -- --delay 2500 --step 2500 --run "$OPEN_PDF" --run "$PDF_PAGE" --run "$R.showCompanion('ask')" --run "$PDF_SNIP"
+
+    # 3. Papers & PDFs library shelf showcasing dark-styled PDF cover cards.
+    shoot_themed "$mode" "showcase-library-pdf-$mode" \
+        "$@" -- --delay 2000 --step 1000 --run "$PDF_SHELF"
+
+    # 4. Narrator Offline/M4B drawer (built-in offline voices) & Listening/M4B export panel.
+    shoot_themed "$mode" "showcase-narrator-m4b-$mode" \
+        "$@" -- --delay 2500 --step 2500 --run "$OPEN" --run "$TEXT" --run "$R.showVoices()" --run "$NARRATOR_OFFLINE"
+    shoot_themed "$mode" "showcase-listening-m4b-$mode" \
+        "$@" -- --run "settingsView.show('listening')"
 done
+
 ls "$ROOT/build/shots/$prefix"-*.png
 exit "$failed"

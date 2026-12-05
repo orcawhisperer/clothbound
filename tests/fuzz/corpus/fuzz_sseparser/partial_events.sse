@@ -1,0 +1,7 @@
+event: pingdata: line1
+data: line2
+
+data:
+
+event: tail
+data: unterminated

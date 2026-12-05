@@ -4,7 +4,8 @@
     bin/translate extract            list the strings to translate (and how many each language lacks)
     bin/translate check [--strict]   validate all catalogs offline (report missing/orphan keys; --strict fails on drift)
     bin/translate prune [--dry-run]  losslessly remove orphan keys absent from extracted strings across all catalogs
-    bin/translate [code ...]         translate what's missing into these languages (all of Omarchy's by default)
+    bin/translate [code ...]         translate what's missing into these languages (all discovered locales by default)
+    bin/translate --help             show this usage message
 
 Strings come from qsTr() in the QML and JS, tr(), translate(), and QT_TR_NOOP()
 in the C++, and the .desktop entry. Each language's catalog is
@@ -280,13 +281,13 @@ def ask(prompt):
 
 def _build_batch_prompt(code, name, strings, forms, batch):
     listed = [{"i": i, "text": text, "counted": strings[text]} for i, text in enumerate(batch)]
-    return f"""Translate the interface text of Clothbound, an ebook reader and audiobook app for the Omarchy desktop, into {name} ({code}).
+    return f"""Translate the interface text of Clothbound, a Linux ebook reader and audiobook app, into {name} ({code}).
 
 Rules:
 - Natural, friendly, concise {name}, as a native speaker would write a well-made desktop app; keep the same tone (plain, warm, no jargon).
 - Use ONLY the native writing system of {name} (plus Latin only for brand/technical names, URLs, and keyboard shortcuts); NEVER mix characters from any other script.
 - Keep placeholders exactly: %1, %2, %n, %Ln, and keep HTML tags, URLs, and keyboard keys (P, ⇧, Ctrl, Esc, Super W) as they are.
-- Keep brand and product names as they are: Clothbound, Omarchy, Gemini, Google, Kokoro, Piper, Ollama, llama.cpp, LM Studio, MLX, vLLM, EPUB, PDF, M4B, MPRIS.
+- Keep brand and product names as they are: Clothbound, Omarchy, Gemini, Google, OpenAI, Anthropic, OpenRouter, Claude, Kokoro, Pocket TTS, Piper, Ollama, llama.cpp, LM Studio, vLLM, EPUB, PDF, M4B, MPRIS.
 - For an entry with "counted": true, give "forms": the plural forms {name} uses ({", ".join(forms)}), ALWAYS including "other", each containing %n (or %Ln) where the number goes. Otherwise give "translation".
 
 Answer with a JSON array: for each entry, its "i" and its translation.
@@ -507,35 +508,58 @@ def check(strings, strict=False):
     return 0
 
 
+def discover_locales():
+    """Load Omarchy's locale registry when present, and union with existing src/i18n/*.json catalogs."""
+    locales = json.loads(LOCALES.read_text(encoding="utf-8")) if LOCALES.exists() else {}
+    for path in sorted(I18N.glob("*.json")):
+        code = path.stem
+        if code not in locales:
+            locales[code] = {"englishName": code}
+    return locales
+
+
+def discover_catalog_codes():
+    """Return all non-English locale codes present in src/i18n/*.json."""
+    return sorted(path.stem for path in I18N.glob("*.json") if path.stem != "en")
+
+
 def register(codes):
     """Keep only the English fallback embedded in resources.qrc (non-English
     catalogs load lazily from disk), and update the translated launcher entry."""
     qrc = SRC / "resources.qrc"
-    text = qrc.read_text()
+    text = qrc.read_text(encoding="utf-8")
     en_line = '        <file alias="i18n/en.json">i18n/en.json</file>\n'
     text = re.sub(r'(        <file alias="i18n/[^"]+">[^<]+</file>\n)+', lambda _: en_line, text)
-    qrc.write_text(text)
+    qrc.write_text(text, encoding="utf-8")
+    # Always preserve every non-English catalog on disk so running off-Omarchy
+    # (when /usr/share/omarchy/default/i18n/locales.json is absent) never strips
+    # translations from pkgbuild/clothbound.desktop.
+    all_codes = sorted({code for code in codes if code != "en"} | set(discover_catalog_codes()))
     desktop = ROOT / "pkgbuild/clothbound.desktop"
-    entry = [line for line in desktop.read_text().splitlines() if not re.match(r"^(Name|Comment|GenericName)\[", line)]
+    entry = [line for line in desktop.read_text(encoding="utf-8").splitlines()
+             if not re.match(r"^(Name|Comment|GenericName)\[", line)]
     keys = {"Name": "Clothbound", "GenericName": "Ebook Reader", "Comment": "Read your EPUB and PDF books"}
     out = []
     for line in entry:
         out.append(line)
         key = line.split("=", 1)[0]
         if key in keys:
-            for code in sorted(codes):
+            for code in all_codes:
                 value = catalog(code).get(keys[key])
                 if isinstance(value, str) and value != keys[key]:
                     out.append(f"{key}[{code.replace('-', '_')}]={value}")
-    desktop.write_text("\n".join(out) + "\n")
+    desktop.write_text("\n".join(out) + "\n", encoding="utf-8")
 
 
 def main():
+    if sys.argv[1:2] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return
     strings = extract()
     # The launcher's words too.
     for text in ("Ebook Reader", "Read your EPUB and PDF books"):
         strings.setdefault(text, False)
-    locales = json.loads(LOCALES.read_text()) if LOCALES.exists() else {}
+    locales = discover_locales()
     if sys.argv[1:2] == ["extract"]:
         print(f"{len(strings)} strings, {sum(strings.values())} counted")
         for code in sorted(locales):
@@ -554,7 +578,7 @@ def main():
         if extra and extra != ["--dry-run"]:
             sys.exit("Usage: bin/translate prune [--dry-run]")
         sys.exit(prune(strings, dry_run=("--dry-run" in extra)))
-    codes = sys.argv[1:] or [code for code in locales if code != "en"]
+    codes = sys.argv[1:] or [code for code in sorted(locales) if code != "en"]
     english(strings)
     for code in codes:
         name = locales.get(code, {}).get("englishName", code)
@@ -562,7 +586,7 @@ def main():
         # Strings no longer in the app are dropped.
         save(code, {text: value for text, value in entries.items() if text == "_meta" or text in strings})
         print(f"{code}: {asked} translated")
-    register([code for code in locales if code != "en"])
+    register(sorted(({code for code in locales if code != "en"} | {code for code in codes if code != "en"})))
 
 
 if __name__ == "__main__":
