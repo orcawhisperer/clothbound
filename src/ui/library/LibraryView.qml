@@ -65,6 +65,8 @@ FocusScope {
     signal settingsRequested(string tab)
 
     function showToast(message) { if (view.toastHost) view.toastHost.show(message) }
+    function showBookRemovedToast(bookId, titleText) { if (view.toastHost) view.toastHost.show(qsTr("Removed “%1” from the library").arg(titleText), qsTr("Undo"), () => AppLibrary.setHidden(bookId, false)) }
+    function showFolderRemovedToast(removedPath, removedName) { if (view.toastHost) view.toastHost.show(qsTr("Removed %1").arg(removedName), () => AppLibrary.addFolder(removedPath)) }
     function toggleSidebar() { view.sidebarCollapsed = !view.sidebarCollapsed }
     function closeSheets() { foldersSheet.closeModal(); statsSheet.closeModal(); addUrlSheet.closeModal(); catalogsSheet.closeModal() }
 
@@ -639,6 +641,7 @@ FocusScope {
             onRead: (bookId) => { details.closeModal(); view.openBook(bookId) }
             onListen: (bookId) => { details.closeModal(); view.listenBook(bookId) }
             onOfflineExport: (bookId) => { details.closeModal(); view.offlineExportBook(bookId) }
+            onBookRemoved: (bookId, titleText) => view.showBookRemovedToast(bookId, titleText)
             onClosed: { details.markClosed(); view.focusGrid() }
         }
     }

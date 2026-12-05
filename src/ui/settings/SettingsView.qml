@@ -442,6 +442,7 @@ FocusScope {
                 visible: aboutLoader.active
                 Layout.fillWidth: true
                 sourceComponent: SettingsAbout {
+                    toastHost: settings.toastHost
                     onShowWelcomeRequested: (mode) => settings.showWelcomeRequested(mode)
                 }
                 onLoaded: if (settings.open && aboutLoader.instance) aboutLoader.instance.prepare()

@@ -33,6 +33,7 @@ FocusScope {
     signal read(int bookId)
     signal listen(int bookId)
     signal offlineExport(int bookId)
+    signal bookRemoved(int bookId, string titleText)
     signal closed()
 
     function showToast(message, actionLabel, callback) {
@@ -1181,9 +1182,8 @@ FocusScope {
                             const id = details.bookId
                             const titleText = details.book.title || ""
                             AppLibrary.setHidden(id, true)
+                            details.bookRemoved(id, titleText)
                             details.close()
-                            details.showToast(qsTr("Removed “%1” from the library").arg(titleText), qsTr("Undo"),
-                                              function() { AppLibrary.setHidden(id, false) })
                         }
                     }
                 }

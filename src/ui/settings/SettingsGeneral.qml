@@ -406,7 +406,10 @@ ColumnLayout {
                             const removedPath = folderRow.modelData.path
                             const removedName = folderRow.modelData.name
                             AppLibrary.removeFolder(removedPath)
-                            page.showToast(qsTr("Removed %1").arg(removedName), () => AppLibrary.addFolder(removedPath))
+                            if (page.libraryView && typeof page.libraryView.showFolderRemovedToast === "function")
+                                page.libraryView.showFolderRemovedToast(removedPath, removedName)
+                            else
+                                page.showToast(qsTr("Removed %1").arg(removedName))
                         }
                     }
                 }

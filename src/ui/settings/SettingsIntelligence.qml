@@ -621,8 +621,12 @@ ColumnLayout {
         }
         sourceComponent: SettingsBudgetSheet {
             id: budgetSheetItem; toastHost: page.toastHost
-            onClosed: { budgetLoader.animatingOut = budgetSheetItem.visible; budgetLoader.wantOpen = false }
-            onVisibleChanged: if (!budgetSheetItem.visible && !budgetLoader.wantOpen) Qt.callLater(function() { budgetLoader.animatingOut = false })
+            onClosed: {
+                budgetLoader.animatingOut = budgetSheetItem.visible
+                if (budgetLoader.animatingOut) budgetLoader.wantOpen = false
+                else Qt.callLater(() => { if (!budgetLoader.instance || !budgetLoader.instance.open) { budgetLoader.wantOpen = false; budgetLoader.animatingOut = false } })
+            }
+            onVisibleChanged: if (!budgetSheetItem.visible && !budgetLoader.wantOpen) Qt.callLater(() => { if (!budgetLoader.wantOpen) budgetLoader.animatingOut = false })
         }
         onLoaded: if (budgetLoader.wantOpen && budgetLoader.instance) budgetLoader.instance.show()
     }
