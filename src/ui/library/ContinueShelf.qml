@@ -1,3 +1,6 @@
+pragma ComponentBehavior: Bound
+
+import ClothboundCore
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -20,29 +23,29 @@ FocusScope {
     signal listen(int bookId)
     signal leaveDown()
 
-    readonly property var lead: books.length > 0 ? books[0] : null
-    readonly property var others: books.slice(1, 3)
-    readonly property bool wide: width >= 760
+    readonly property var lead: shelf.books.length > 0 ? shelf.books[0] : null
+    readonly property var others: shelf.books.slice(1, 3)
+    readonly property bool wide: shelf.width >= 760
 
     function focusShelf() {
-        currentIndex = 0
-        forceActiveFocus()
+        shelf.currentIndex = 0
+        shelf.forceActiveFocus()
     }
     function openCurrent() {
-        if (currentIndex >= 0 && currentIndex < Math.min(books.length, 3))
-            open(books[currentIndex].id)
+        if (shelf.currentIndex >= 0 && shelf.currentIndex < Math.min(shelf.books.length, 3))
+            shelf.open(shelf.books[shelf.currentIndex].id)
     }
     function percentOf(book) {
         return Math.round((book.progress || 0) * 100).toLocaleString(Qt.locale(), "f", 0)
     }
     function timeLeft(book) {
-        const _lang = translator.language
+        const _lang = AppTranslator.language
         return (book.minutesLeft || 0) > 0 ? qsTr("%1 left").arg(Format.duration(book.minutesLeft)) : ""
     }
     function progressLine(book) {
         if (!book)
             return ""
-        const parts = [qsTr("%1%").arg(percentOf(book))]
+        const parts = [qsTr("%1%").arg(shelf.percentOf(book))]
         if (book.format === "pdf" && (book.pages || 0) > 0) {
             const cur = Math.max(1, Math.min(book.pages, Math.round((book.progress || 0) * book.pages)))
             parts.push(qsTr("Page %1 of %2").arg(cur.toLocaleString(Qt.locale(), "f", 0))
@@ -50,7 +53,7 @@ FocusScope {
             parts.push("PDF")
             return parts.join(" · ")
         }
-        const left = timeLeft(book)
+        const left = shelf.timeLeft(book)
         if (left !== "")
             parts.push(left)
         return parts.join(" · ")
@@ -60,14 +63,14 @@ FocusScope {
     activeFocusOnTab: true
     Accessible.role: Accessible.Grouping
     Accessible.name: qsTr("Continue reading")
-    Keys.onReturnPressed: openCurrent()
-    Keys.onEnterPressed: openCurrent()
-    Keys.onRightPressed: if (wide && currentIndex === 0 && others.length > 0) currentIndex = 1
-    Keys.onLeftPressed: if (currentIndex > 0) currentIndex = 0
-    Keys.onUpPressed: if (currentIndex > 1) currentIndex--
+    Keys.onReturnPressed: shelf.openCurrent()
+    Keys.onEnterPressed: shelf.openCurrent()
+    Keys.onRightPressed: if (shelf.wide && shelf.currentIndex === 0 && shelf.others.length > 0) shelf.currentIndex = 1
+    Keys.onLeftPressed: if (shelf.currentIndex > 0) shelf.currentIndex = 0
+    Keys.onUpPressed: if (shelf.currentIndex > 1) shelf.currentIndex--
     Keys.onDownPressed: {
-        if (currentIndex >= 1 && currentIndex < others.length)
-            currentIndex++
+        if (shelf.currentIndex >= 1 && shelf.currentIndex < shelf.others.length)
+            shelf.currentIndex++
         else
             shelf.leaveDown()
     }
@@ -80,7 +83,7 @@ FocusScope {
         width: shelf.wide && shelf.others.length > 0
                ? Math.round((shelf.width - 20) * 1.45 / 2.45) : shelf.width
         height: shelf.height
-        radius: Ui.radius(14, theme.radius)
+        radius: Ui.radius(14, AppTheme.radius)
         readonly property bool focused: shelf.activeFocus && shelf.currentIndex === 0
         readonly property bool hovered: heroHover.hovered
         Accessible.role: Accessible.Button
@@ -99,11 +102,11 @@ FocusScope {
         }
 
         gradient: Gradient {
-            GradientStop { position: 0.0; color: Ui.tint(theme.ink1, hero.hovered ? 0.07 : 0.05) }
-            GradientStop { position: 1.0; color: Ui.tint(theme.ink1, hero.hovered ? 0.04 : 0.02) }
+            GradientStop { position: 0.0; color: Ui.tint(AppTheme.ink1, hero.hovered ? 0.07 : 0.05) }
+            GradientStop { position: 1.0; color: Ui.tint(AppTheme.ink1, hero.hovered ? 0.04 : 0.02) }
         }
         border.width: hero.focused ? 2 : 1
-        border.color: hero.focused ? theme.accent : Ui.tint(theme.ink1, 0.07)
+        border.color: hero.focused ? AppTheme.accent : Ui.tint(AppTheme.ink1, 0.07)
 
         HoverHandler { id: heroHover; cursorShape: Qt.PointingHandCursor }
         TapHandler {
@@ -122,7 +125,7 @@ FocusScope {
             height: cover.box.height
             radius: cover.radius
             color: "black"
-            opacity: theme.light ? 0.16 : 0.45
+            opacity: AppTheme.light ? 0.16 : 0.45
         }
 
         CoverImage {
@@ -135,6 +138,7 @@ FocusScope {
             source: shelf.lead ? (shelf.lead.cover || "") : ""
             title: shelf.lead ? (shelf.lead.title || "") : ""
             author: shelf.lead ? (shelf.lead.author || "") : ""
+            format: shelf.lead ? (shelf.lead.format || "") : ""
         }
 
         ColumnLayout {
@@ -150,7 +154,7 @@ FocusScope {
 
             Label {
                 text: qsTr("Continue reading")
-                color: theme.accentInk
+                color: AppTheme.accentInk
                 font.pixelSize: 11
                 font.weight: Font.DemiBold
                 font.capitalization: Font.AllUppercase
@@ -161,7 +165,7 @@ FocusScope {
                 Layout.fillWidth: true
                 text: shelf.lead ? (shelf.lead.title || "") : ""
                 textFormat: Text.PlainText
-                color: theme.ink1
+                color: AppTheme.ink1
                 font.family: "Literata"
                 font.pixelSize: 24
                 font.weight: Font.Medium
@@ -186,7 +190,7 @@ FocusScope {
                 }
                 textFormat: Text.PlainText
                 visible: text !== ""
-                color: theme.ink3
+                color: AppTheme.ink3
                 font.pixelSize: 13
                 elide: Text.ElideRight
             }
@@ -197,7 +201,7 @@ FocusScope {
                 visible: shelf.lead !== null && (shelf.lead.snippet || "") !== ""
                 text: shelf.lead && shelf.lead.snippet ? qsTr("“%1”").arg(shelf.lead.snippet) : ""
                 textFormat: Text.PlainText
-                color: theme.quote
+                color: AppTheme.quote
                 font.family: "Literata"
                 font.italic: true
                 font.pixelSize: 14
@@ -218,19 +222,19 @@ FocusScope {
                     Layout.fillWidth: true
                     Layout.preferredHeight: 4
                     radius: 2
-                    color: Ui.tint(theme.ink1, 0.10)
+                    color: Ui.tint(AppTheme.ink1, 0.10)
                     Rectangle {
                         anchors.left: parent.left
                         width: parent.width * (shelf.lead ? Math.max(0.02, shelf.lead.progress || 0) : 0)
                         height: parent.height
                         radius: 2
-                        color: theme.accent
+                        color: AppTheme.accent
                     }
                 }
 
                 Label {
                     text: shelf.progressLine(shelf.lead)
-                    color: theme.ink3
+                    color: AppTheme.ink3
                     font.pixelSize: 12
                     font.features: ({ "tnum": 1 })
                 }
@@ -259,6 +263,7 @@ FocusScope {
 
     // --- Two secondary cards beside the hero (1.0 flex share) -----------
     Column {
+        id: secondaryCol
         visible: shelf.wide && shelf.others.length > 0
         anchors.left: hero.right
         anchors.leftMargin: 20
@@ -272,19 +277,19 @@ FocusScope {
                 id: other
                 required property var modelData
                 required property int index
-                readonly property bool focused: shelf.activeFocus && shelf.currentIndex === index + 1
-                readonly property bool isListeningCard: (narration.active && reader.bookId === modelData.id)
-                                                        || (modelData.listening && (modelData.voiceName || "") !== "")
-                readonly property string voiceLabel: (narration.active && reader.bookId === modelData.id && narration.voiceName !== "")
-                                                     ? narration.voiceName : (modelData.voiceName || "")
+                readonly property bool focused: shelf.activeFocus && shelf.currentIndex === other.index + 1
+                readonly property bool isListeningCard: (AppNarration.active && AppReader.bookId === other.modelData.id)
+                                                        || (other.modelData.listening && (other.modelData.voiceName || "") !== "")
+                readonly property string voiceLabel: (AppNarration.active && AppReader.bookId === other.modelData.id && AppNarration.voiceName !== "")
+                                                     ? AppNarration.voiceName : (other.modelData.voiceName || "")
 
-                width: parent.width
+                width: secondaryCol.width
                 height: (shelf.height - 12) / 2
-                radius: Ui.radius(14, theme.radius)
-                color: otherHover.hovered ? Ui.tint(theme.ink1, 0.06) : Ui.tint(theme.ink1, 0.03)
+                radius: Ui.radius(14, AppTheme.radius)
+                color: otherHover.hovered ? Ui.tint(AppTheme.ink1, 0.06) : Ui.tint(AppTheme.ink1, 0.03)
                 border.width: other.focused ? 2 : 1
-                border.color: other.focused ? theme.accent : Ui.tint(theme.ink1, 0.06)
-                Behavior on color { enabled: !theme.reducedMotion; ColorAnimation { duration: 100 } }
+                border.color: other.focused ? AppTheme.accent : Ui.tint(AppTheme.ink1, 0.06)
+                Behavior on color { enabled: !AppTheme.reducedMotion; ColorAnimation { duration: 100 } }
                 Accessible.role: Accessible.Button
                 Accessible.name: {
                     const parts = []
@@ -314,7 +319,7 @@ FocusScope {
                     height: thumb.box.height
                     radius: thumb.radius
                     color: "black"
-                    opacity: theme.light ? 0.15 : 0.4
+                    opacity: AppTheme.light ? 0.15 : 0.4
                 }
 
                 CoverImage {
@@ -327,6 +332,7 @@ FocusScope {
                     source: other.modelData.cover || ""
                     title: other.modelData.title || ""
                     author: other.modelData.author || ""
+                    format: other.modelData.format || ""
                 }
 
                 Column {
@@ -341,7 +347,7 @@ FocusScope {
                         width: parent.width
                         text: other.modelData.title || ""
                         textFormat: Text.PlainText
-                        color: theme.ink1
+                        color: AppTheme.ink1
                         font.pixelSize: 14
                         font.weight: Font.Medium
                         elide: Text.ElideRight
@@ -358,14 +364,14 @@ FocusScope {
                             height: 12
                             stroke: 2
                             path: Icons.waveform
-                            color: theme.accentInk
+                            color: AppTheme.accentInk
                         }
 
                         Label {
                             width: parent.width - (other.isListeningCard ? 18 : 0)
                             anchors.verticalCenter: parent.verticalCenter
                             text: {
-                                const _lang = translator.language
+                                const _lang = AppTranslator.language
                                 if (other.isListeningCard) {
                                     return other.voiceLabel !== ""
                                         ? qsTr("Listening · %1").arg(other.voiceLabel)
@@ -381,7 +387,7 @@ FocusScope {
                                 return parts.join(" · ")
                             }
                             textFormat: Text.PlainText
-                            color: theme.ink3
+                            color: AppTheme.ink3
                             font.pixelSize: 12
                             elide: Text.ElideRight
                         }
@@ -393,20 +399,20 @@ FocusScope {
                         width: parent.width
                         height: 3
                         radius: 1.5
-                        color: Ui.tint(theme.ink1, 0.10)
+                        color: Ui.tint(AppTheme.ink1, 0.10)
                         Rectangle {
                             anchors.left: parent.left
                             width: parent.width * Math.max(0.02, other.modelData.progress || 0)
                             height: parent.height
                             radius: 1.5
-                            color: theme.accent
+                            color: AppTheme.accent
                         }
                     }
 
                     Label {
                         width: parent.width
                         text: shelf.progressLine(other.modelData)
-                        color: theme.ink4
+                        color: AppTheme.ink4
                         font.pixelSize: 11
                         font.features: ({ "tnum": 1 })
                         elide: Text.ElideRight

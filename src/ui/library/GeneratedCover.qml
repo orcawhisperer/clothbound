@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 
 import "../components/Ui.js" as Ui
@@ -25,14 +27,14 @@ Rectangle {
         { bg: "#5B6B2E", fg: "#F0E9CF" },
         { bg: "#7A3F55", fg: "#F3E2E6" }
     ]
-    readonly property var pair: cloths[Ui.hash((title || "") + (author || "")) % cloths.length]
-    readonly property color cloth: pair.bg
-    readonly property color ink: pair.fg
-    readonly property real padX: Math.max(5, Math.round(width * 0.085))
-    readonly property real padY: Math.max(6, Math.round(height * 0.075))
-    readonly property bool tiny: width < 52
+    readonly property var pair: generated.cloths[Ui.hash((generated.title || "") + (generated.author || "")) % generated.cloths.length]
+    readonly property color cloth: generated.pair.bg
+    readonly property color ink: generated.pair.fg
+    readonly property real padX: Math.max(5, Math.round(generated.width * 0.085))
+    readonly property real padY: Math.max(6, Math.round(generated.height * 0.075))
+    readonly property bool tiny: generated.width < 52
 
-    color: cloth
+    color: generated.cloth
     clip: true
 
     // Top-aligned title in Literata (clears top corner badges on library cards).

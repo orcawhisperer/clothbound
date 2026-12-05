@@ -1,3 +1,6 @@
+pragma ComponentBehavior: Bound
+
+import ClothboundCore
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Shapes
@@ -19,13 +22,13 @@ Column {
     signal browseCatalogs()
     signal addFromUrl()
 
-    readonly property var offer: libraryFinder.found.length > 0 ? libraryFinder.found[0] : null
+    readonly property var offer: AppLibraryFinder.found.length > 0 ? AppLibraryFinder.found[0] : null
     readonly property string offerSummary: {
-        const _lang = translator.language
-        if (!offer)
+        const _lang = AppTranslator.language
+        if (!empty.offer)
             return ""
-        const epub = offer.epubCount || 0
-        const pdf = offer.pdfCount || 0
+        const epub = empty.offer.epubCount || 0
+        const pdf = empty.offer.pdfCount || 0
         if (epub > 0 && pdf > 0)
             return qsTr("%1 EPUB and %2 PDF files")
                 .arg(epub.toLocaleString(Qt.locale(), "f", 0))
@@ -34,19 +37,19 @@ Column {
             return qsTr("%n EPUB files", "", epub)
         if (pdf > 0)
             return qsTr("%n PDF files", "", pdf)
-        return qsTr("%n books", "", offer.count || 0)
+        return qsTr("%n books", "", empty.offer.count || 0)
     }
 
     spacing: 24
-    width: Math.min(520, parent ? parent.width - 48 : 520)
+    width: Math.min(520, empty.parent ? empty.parent.width - 48 : 520)
 
-    onVisibleChanged: if (visible) libraryFinder.find(library.folders)
-    Component.onCompleted: if (visible) libraryFinder.find(library.folders)
+    onVisibleChanged: if (empty.visible) AppLibraryFinder.find(AppLibrary.folders)
+    Component.onCompleted: if (empty.visible) AppLibraryFinder.find(AppLibrary.folders)
 
     // Hero mark, heading & lead.
     Column {
         anchors.horizontalCenter: parent.horizontalCenter
-        width: Math.min(440, parent.width)
+        width: Math.min(440, empty.width)
         spacing: 14
 
         ClothboundMark {
@@ -59,7 +62,7 @@ Column {
             width: parent.width
             horizontalAlignment: Text.AlignHCenter
             text: qsTr("No books yet")
-            color: theme.ink1
+            color: AppTheme.ink1
             font.family: "Literata"
             font.pixelSize: 28
             font.weight: Font.Medium
@@ -69,7 +72,7 @@ Column {
             width: parent.width
             horizontalAlignment: Text.AlignHCenter
             text: qsTr("Point Clothbound at the folder your books live in. New books there join by themselves, and your files are never changed.")
-            color: theme.ink3
+            color: AppTheme.ink3
             font.pixelSize: 14
             wrapMode: Text.Wrap
             lineHeight: 1.55
@@ -80,22 +83,23 @@ Column {
     AbstractButton {
         id: offerCard
         visible: empty.offer !== null
-        width: parent.width
+        width: empty.width
         height: 74
         hoverEnabled: true
         focusPolicy: Qt.StrongFocus
+        Accessible.role: Accessible.Button
         Accessible.name: empty.offer ? qsTr("Found books in %1, add this folder").arg(empty.offer.label) : ""
-        onClicked: if (empty.offer) library.addFolder(empty.offer.path)
-        Keys.onReturnPressed: clicked()
-        Keys.onEnterPressed: clicked()
+        onClicked: if (empty.offer) AppLibrary.addFolder(empty.offer.path)
+        Keys.onReturnPressed: offerCard.clicked()
+        Keys.onEnterPressed: offerCard.clicked()
 
         background: Rectangle {
-            radius: Ui.radius(12, theme.radius)
-            color: offerCard.pressed ? theme.fillPressed
-                 : offerCard.hovered ? theme.fillHover : Ui.tint(theme.ink1, 0.04)
+            radius: Ui.radius(12, AppTheme.radius)
+            color: offerCard.pressed ? AppTheme.fillPressed
+                 : offerCard.hovered ? AppTheme.fillHover : Ui.tint(AppTheme.ink1, 0.04)
             border.width: offerCard.visualFocus ? 2 : 1
-            border.color: offerCard.visualFocus ? theme.accent : Ui.tint(theme.ink1, 0.09)
-            Behavior on color { ColorAnimation { duration: 100 } }
+            border.color: offerCard.visualFocus ? AppTheme.accent : Ui.tint(AppTheme.ink1, 0.09)
+            Behavior on color { enabled: !AppTheme.reducedMotion; ColorAnimation { duration: 100 } }
         }
         contentItem: Item {
             Rectangle {
@@ -105,15 +109,15 @@ Column {
                 anchors.verticalCenter: parent.verticalCenter
                 width: 40
                 height: 40
-                radius: Ui.radius(10, theme.radius)
-                color: theme.accentSoft
+                radius: Ui.radius(10, AppTheme.radius)
+                color: AppTheme.accentSoft
                 Glyph {
                     anchors.centerIn: parent
                     width: 20
                     height: 20
                     stroke: 1.7
                     path: Icons.folder
-                    color: theme.accentInk
+                    color: AppTheme.accentInk
                 }
             }
             Column {
@@ -127,7 +131,7 @@ Column {
                     width: parent.width
                     text: empty.offer ? qsTr("Found books in %1").arg(empty.offer.label) : ""
                     textFormat: Text.PlainText
-                    color: theme.ink1
+                    color: AppTheme.ink1
                     font.pixelSize: 13
                     font.weight: Font.DemiBold
                     elide: Text.ElideMiddle
@@ -135,7 +139,7 @@ Column {
                 Label {
                     width: parent.width
                     text: empty.offerSummary
-                    color: theme.ink3
+                    color: AppTheme.ink3
                     font.pixelSize: 12
                     font.features: ({ "tnum": 1 })
                     elide: Text.ElideRight
@@ -148,14 +152,14 @@ Column {
                 anchors.verticalCenter: parent.verticalCenter
                 width: addText.implicitWidth + 28
                 height: 32
-                radius: Ui.radius(7, theme.radius)
-                color: offerCard.pressed ? Qt.darker(theme.accent, 1.12)
-                     : offerCard.hovered ? Qt.lighter(theme.accent, 1.05) : theme.accent
+                radius: Ui.radius(7, AppTheme.radius)
+                color: offerCard.pressed ? Qt.darker(AppTheme.accent, 1.12)
+                     : offerCard.hovered ? Qt.lighter(AppTheme.accent, 1.05) : AppTheme.accent
                 Label {
                     id: addText
                     anchors.centerIn: parent
                     text: qsTr("Add this folder")
-                    color: theme.accentOn
+                    color: AppTheme.accentOn
                     font.pixelSize: 13
                     font.weight: Font.DemiBold
                 }
@@ -201,15 +205,15 @@ Column {
     // 520×96 dashed dropzone box (10_j1_empty_library.html).
     Item {
         id: dropZone
-        width: parent.width
+        width: empty.width
         height: 96
-        readonly property real r: Ui.radius(12, theme.radius)
+        readonly property real r: Ui.radius(12, AppTheme.radius)
 
         Shape {
             anchors.fill: parent
             preferredRendererType: Shape.CurveRenderer
             ShapePath {
-                strokeColor: Ui.tint(theme.ink1, 0.16)
+                strokeColor: Ui.tint(AppTheme.ink1, 0.16)
                 strokeWidth: 1.5
                 strokeStyle: ShapePath.DashLine
                 dashPattern: [5, 4]
@@ -244,14 +248,14 @@ Column {
                 height: 18
                 stroke: 1.8
                 path: Icons.download
-                color: theme.ink4
+                color: AppTheme.ink4
             }
             Label {
                 anchors.verticalCenter: parent.verticalCenter
-                text: libraryFinder.searching
+                text: AppLibraryFinder.searching
                       ? qsTr("Looking for books…")
                       : qsTr("Or drop books and folders anywhere on the window")
-                color: theme.ink4
+                color: AppTheme.ink4
                 font.pixelSize: 13
             }
         }

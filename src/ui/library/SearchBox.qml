@@ -1,3 +1,6 @@
+pragma ComponentBehavior: Bound
+
+import ClothboundCore
 import QtQuick
 import "../components"
 
@@ -23,10 +26,10 @@ FocusScope {
 
     Rectangle {
         anchors.fill: parent
-        radius: Ui.radius(7, theme.radius)
-        color: Ui.tint(theme.ink1, input.activeFocus ? 0.09 : 0.06)
+        radius: Ui.radius(7, AppTheme.radius)
+        color: Ui.tint(AppTheme.ink1, input.activeFocus ? 0.09 : 0.06)
         border.width: input.activeFocus ? 1.5 : 0
-        border.color: theme.accent
+        border.color: AppTheme.accent
     }
 
     Glyph {
@@ -38,7 +41,7 @@ FocusScope {
         height: 14
         stroke: 2
         path: Icons.search
-        color: theme.ink4
+        color: AppTheme.ink4
     }
 
     TextInput {
@@ -49,9 +52,9 @@ FocusScope {
         anchors.rightMargin: 6
         anchors.verticalCenter: parent.verticalCenter
         focus: true
-        color: theme.ink1
-        selectionColor: Ui.tint(theme.accent, 0.35)
-        selectedTextColor: theme.ink1
+        color: AppTheme.ink1
+        selectionColor: Ui.tint(AppTheme.accent, 0.35)
+        selectedTextColor: AppTheme.ink1
         font.pixelSize: 13
         clip: true
         selectByMouse: true
@@ -72,7 +75,7 @@ FocusScope {
             verticalAlignment: Text.AlignVCenter
             visible: input.text === ""
             text: box.placeholder
-            color: theme.ink4
+            color: AppTheme.ink4
             font: input.font
             elide: Text.ElideRight
         }
@@ -85,6 +88,8 @@ FocusScope {
         anchors.rightMargin: 6
         anchors.verticalCenter: parent.verticalCenter
         text: box.shortcutHint
+        Accessible.role: Accessible.Button
+        Accessible.name: qsTr("Open command palette (%1)").arg(box.shortcutHint)
         HoverHandler { cursorShape: Qt.PointingHandCursor }
         TapHandler { onTapped: box.paletteRequested() }
     }
@@ -99,7 +104,7 @@ FocusScope {
         height: 24
         tabFocusable: false
         glyph: Icons.close
-        tone: theme.ink3
+        tone: AppTheme.ink3
         tip: qsTr("Clear search")
         onClicked: input.text = ""
     }

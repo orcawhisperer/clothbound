@@ -1,3 +1,6 @@
+pragma ComponentBehavior: Bound
+
+import ClothboundCore
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -15,17 +18,17 @@ ColumnLayout {
     function normalize(text) {
         return String(text || "").toLowerCase().replace(/\+/g, " ").replace(/\s+/g, " ").trim()
     }
-    readonly property string query: normalize(filter.text)
+    readonly property string query: page.normalize(filter.text)
     readonly property var groups: [
-        { title: qsTr("Everywhere"), glyph: Icons.keyboard, keys: Shortcuts.everywhere(translator.language) },
-        { title: qsTr("Library"), glyph: Icons.books, keys: Shortcuts.library(translator.language) },
-        { title: qsTr("Reading"), glyph: Icons.bookOpen, keys: Shortcuts.reading(translator.language) },
-        { title: qsTr("Listening"), glyph: Icons.headphones, keys: Shortcuts.listening(translator.language) }
+        { title: qsTr("Everywhere"), glyph: Icons.keyboard, keys: Shortcuts.everywhere(AppTranslator.language) },
+        { title: qsTr("Library"), glyph: Icons.books, keys: Shortcuts.library(AppTranslator.language) },
+        { title: qsTr("Reading"), glyph: Icons.bookOpen, keys: Shortcuts.reading(AppTranslator.language) },
+        { title: qsTr("Listening"), glyph: Icons.headphones, keys: Shortcuts.listening(AppTranslator.language) }
     ]
     function matches(entry) {
-        if (query === "")
+        if (page.query === "")
             return true
-        return normalize(entry.action).indexOf(query) >= 0 || normalize(entry.keys).indexOf(query) >= 0
+        return page.normalize(entry.action).indexOf(page.query) >= 0 || page.normalize(entry.keys).indexOf(page.query) >= 0
     }
     function clearFilterIfActive() {
         if (filter.text === "")
@@ -42,12 +45,13 @@ ColumnLayout {
             id: filter
             Layout.fillWidth: true
             leftPadding: 34
-            rightPadding: text !== "" ? 32 : 12
+            rightPadding: filter.text !== "" ? 32 : 12
             placeholderText: qsTr("Find a shortcut…")
+            Accessible.role: Accessible.EditableText
             Accessible.name: qsTr("Find a shortcut")
             Keys.onEscapePressed: (event) => {
-                if (text !== "") {
-                    text = ""
+                if (filter.text !== "") {
+                    filter.text = ""
                     event.accepted = true
                 }
             }
@@ -59,7 +63,7 @@ ColumnLayout {
                 width: 14
                 height: 14
                 path: Icons.search
-                color: theme.ink4
+                color: AppTheme.ink4
             }
 
             IconButton {
@@ -84,10 +88,10 @@ ColumnLayout {
         delegate: SettingsCard {
             id: group
             required property var modelData
-            readonly property var shown: modelData.keys.filter(page.matches)
-            visible: shown.length > 0
-            title: modelData.title
-            glyph: modelData.glyph
+            readonly property var shown: group.modelData.keys.filter(page.matches)
+            visible: group.shown.length > 0
+            title: group.modelData.title
+            glyph: group.modelData.glyph
 
             Repeater {
                 model: group.shown
@@ -102,7 +106,7 @@ ColumnLayout {
                         visible: shortcutEntry.index > 0
                         Layout.fillWidth: true
                         Layout.preferredHeight: 1
-                        color: theme.hairline
+                        color: AppTheme.hairline
                     }
 
                     RowLayout {
@@ -113,7 +117,7 @@ ColumnLayout {
                         Label {
                             Layout.fillWidth: true
                             text: shortcutEntry.modelData.action
-                            color: theme.ink1
+                            color: AppTheme.ink1
                             font.pixelSize: 13
                             wrapMode: Text.Wrap
                         }
@@ -123,8 +127,9 @@ ColumnLayout {
                             Repeater {
                                 model: shortcutEntry.modelData.keys.split(/\s{2,}/)
                                 delegate: KeyHint {
+                                    id: keyPill
                                     required property string modelData
-                                    text: modelData
+                                    text: keyPill.modelData
                                     keycap: true
                                 }
                             }
@@ -144,7 +149,7 @@ ColumnLayout {
                 Layout.fillWidth: true
                 text: qsTr("No shortcut matches “%1”.").arg(filter.text)
                 textFormat: Text.PlainText
-                color: theme.ink3
+                color: AppTheme.ink3
                 font.pixelSize: 13
                 wrapMode: Text.Wrap
             }

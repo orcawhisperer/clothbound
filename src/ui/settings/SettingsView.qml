@@ -1,6 +1,9 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import ClothboundCore
 import "../components"
 
 import "../components/Icons.js" as Icons
@@ -15,9 +18,17 @@ FocusScope {
     property bool open: false
     // Internal page ids preserved ("listening" is labelled "Voices").
     property string page: "general"
+    property var hostWindow: null
+    property var toastHost: null
+    property var readingSettings: null
+    property var listenSettings: null
+    property var libraryView: null
 
     signal closed()
+    signal showWelcomeRequested(string mode)
+    signal defaultSleepChanged()
 
+    readonly property bool activeView: settings.open || settings.opacity > 0.01
     readonly property var pages: [
         { id: "general", label: qsTr("General"), glyph: Icons.gear, subtitle: "" },
         { id: "reading", label: qsTr("Reading"), glyph: Icons.bookOpen, subtitle: "" },
@@ -27,96 +38,87 @@ FocusScope {
         { id: "shortcuts", label: qsTr("Shortcuts"), glyph: Icons.keyboard, subtitle: "" },
         { id: "about", label: qsTr("About"), glyph: Icons.info, subtitle: "" }
     ]
-    readonly property var currentPage: pages.find(p => p.id === settings.page) || pages[0]
+    readonly property var currentPage: settings.pages.find(p => p.id === settings.page) || settings.pages[0]
     readonly property bool widePage: settings.page === "intelligence"
 
-    function ensurePageLoaded(which) {
-        if (which === "general")
-            generalLoader.active = true
-        else if (which === "reading")
-            readingLoader.active = true
-        else if (which === "listening")
-            listeningLoader.active = true
-        else if (which === "intelligence")
-            intelligenceLoader.active = true
-        else if (which === "shortcuts")
-            shortcutsLoader.active = true
-        else if (which === "about")
-            aboutLoader.active = true
-    }
     function preparePage(which) {
-        ensurePageLoaded(which)
-        if (which === "intelligence" && intelligenceLoader.loaded)
-            intelligenceLoader.loaded.prepare()
-        else if (which === "listening" && listeningLoader.loaded)
-            listeningLoader.loaded.prepare()
-        else if (which === "about" && aboutLoader.loaded)
-            aboutLoader.loaded.prepare()
+        if (which === "intelligence" && intelligenceLoader.instance)
+            intelligenceLoader.instance.prepare()
+        else if (which === "listening" && listeningLoader.instance)
+            listeningLoader.instance.prepare()
+        else if (which === "about" && aboutLoader.instance)
+            aboutLoader.instance.prepare()
     }
     function selectPage(which) {
-        if (!pages.some(p => p.id === which))
+        if (!settings.pages.some(p => p.id === which))
             return
-        const same = (page === which)
-        page = which
-        if (same)
+        const same = (settings.page === which)
+        settings.page = which
+        if (same) {
             scroller.contentY = 0
-        preparePage(which)
+            settings.preparePage(which)
+        }
     }
     function show(which) {
-        if (which && pages.some(p => p.id === which))
-            page = which
-        else if (!pages.some(p => p.id === page))
-            page = "general"
+        const previousPage = settings.page
+        const wasOpen = settings.open
+        if (which && settings.pages.some(p => p.id === which))
+            settings.page = which
+        else if (!settings.pages.some(p => p.id === settings.page))
+            settings.page = "general"
         scroller.contentY = 0
-        open = true
-        forceActiveFocus()
-        preparePage(page)
+        settings.open = true
+        settings.forceActiveFocus()
+        if (wasOpen && settings.page === previousPage)
+            settings.preparePage(settings.page)
     }
     function close() {
-        if (!open)
+        if (!settings.open)
             return
-        if (intelligenceLoader.loaded && intelligenceLoader.loaded.budgetOpen) {
-            intelligenceLoader.loaded.closeBudget()
-            return
-        }
-        if (page === "intelligence" && intelligenceLoader.loaded && intelligenceLoader.loaded.replacing) {
-            intelligenceLoader.loaded.cancelReplace()
+        if (intelligenceLoader.instance && intelligenceLoader.instance.budgetOpen) {
+            intelligenceLoader.instance.closeBudget()
             return
         }
-        if (page === "shortcuts" && shortcutsLoader.loaded && shortcutsLoader.loaded.clearFilterIfActive())
+        if (settings.page === "intelligence" && intelligenceLoader.instance && intelligenceLoader.instance.replacing) {
+            intelligenceLoader.instance.cancelReplace()
             return
-        open = false
-        closed()
+        }
+        if (settings.page === "shortcuts" && shortcutsLoader.instance && shortcutsLoader.instance.clearFilterIfActive())
+            return
+        settings.open = false
+        settings.closed()
     }
     function step(delta) {
-        const ids = pages.map(p => p.id)
-        const idx = Math.max(0, ids.indexOf(page))
-        selectPage(ids[(idx + delta + ids.length) % ids.length])
+        const ids = settings.pages.map(p => p.id)
+        const idx = Math.max(0, ids.indexOf(settings.page))
+        settings.selectPage(ids[(idx + delta + ids.length) % ids.length])
     }
 
-    visible: opacity > 0
-    opacity: open ? 1 : 0
-    Behavior on opacity { NumberAnimation { duration: theme.reducedMotion ? 0 : 120 } }
+    visible: settings.opacity > 0
+    opacity: settings.open ? 1 : 0
+    Accessible.role: Accessible.Dialog
+    Accessible.name: qsTr("Settings")
+    Behavior on opacity { NumberAnimation { duration: AppTheme.reducedMotion ? 0 : 120 } }
     Keys.onEscapePressed: (event) => {
-        close()
+        settings.close()
         event.accepted = true
     }
     Keys.onUpPressed: (event) => {
         if (!(event.modifiers & Qt.ControlModifier))
             return
-        step(-1)
+        settings.step(-1)
         event.accepted = true
     }
     Keys.onDownPressed: (event) => {
         if (!(event.modifiers & Qt.ControlModifier))
             return
-        step(1)
+        settings.step(1)
         event.accepted = true
     }
 
     Rectangle {
         anchors.fill: parent
-        color: theme.ground
+        color: AppTheme.ground
         // Nothing underneath reacts while settings are open.
         MouseArea {
             anchors.fill: parent
@@ -132,8 +134,8 @@ FocusScope {
         anchors.left: parent.left
         width: 232
         height: parent.height
-        color: theme.sidebar
-        Rectangle { anchors.right: parent.right; width: 1; height: parent.height; color: theme.hairline }
+        color: AppTheme.sidebar
+        Rectangle { anchors.right: parent.right; width: 1; height: parent.height; color: AppTheme.hairline }
 
         AbstractButton {
             id: back
@@ -145,20 +147,21 @@ FocusScope {
             height: 30
             hoverEnabled: true
             focusPolicy: Qt.TabFocus
+            Accessible.role: Accessible.Button
             Accessible.name: qsTr("Back from Settings")
             onClicked: settings.close()
             HoverHandler { cursorShape: Qt.PointingHandCursor }
             background: Rectangle {
-                radius: Ui.radius(7, theme.radius)
-                color: back.pressed ? theme.fillPressed : back.hovered ? theme.fill : "transparent"
+                radius: Ui.radius(7, AppTheme.radius)
+                color: back.pressed ? AppTheme.fillPressed : back.hovered ? AppTheme.fill : "transparent"
                 Rectangle {
                     anchors.fill: parent
                     anchors.margins: -3
                     visible: back.visualFocus
-                    radius: Ui.radius(10, theme.radius)
+                    radius: Ui.radius(10, AppTheme.radius)
                     color: "transparent"
                     border.width: 2
-                    border.color: theme.accent
+                    border.color: AppTheme.accent
                 }
             }
             contentItem: Item {
@@ -173,18 +176,18 @@ FocusScope {
                         height: 15
                         stroke: 2
                         path: Icons.chevronLeft
-                        color: back.hovered ? theme.ink1 : theme.ink3
+                        color: back.hovered ? AppTheme.ink1 : AppTheme.ink3
                     }
                     Label {
                         anchors.verticalCenter: parent.verticalCenter
                         text: qsTr("Settings")
-                        color: back.hovered ? theme.ink1 : theme.ink3
+                        color: back.hovered ? AppTheme.ink1 : AppTheme.ink3
                         font.pixelSize: 13
                         font.weight: Font.Medium
                     }
                 }
             }
-            ToolTip.visible: hovered
+            ToolTip.visible: back.hovered
             ToolTip.text: qsTr("Back (Esc)")
             ToolTip.delay: 600
         }
@@ -205,16 +208,16 @@ FocusScope {
                     id: entry
                     required property var modelData
                     required property int index
-                    readonly property bool current: settings.page === modelData.id
-                    width: parent.width
+                    readonly property bool current: settings.page === entry.modelData.id
+                    width: navList.width
                     height: 32
                     hoverEnabled: true
                     focusPolicy: Qt.TabFocus
                     Accessible.role: Accessible.PageTab
-                    Accessible.name: modelData.label
-                    Accessible.selected: current
+                    Accessible.name: String(entry.modelData.label || "")
+                    Accessible.selected: entry.current
                     HoverHandler { cursorShape: Qt.PointingHandCursor }
-                    onClicked: settings.selectPage(modelData.id)
+                    onClicked: settings.selectPage(entry.modelData.id)
                     Keys.onUpPressed: (event) => {
                         const prev = (entry.index - 1 + settings.pages.length) % settings.pages.length
                         settings.selectPage(settings.pages[prev].id)
@@ -248,10 +251,10 @@ FocusScope {
                         }
                     }
                     background: Rectangle {
-                        radius: Ui.radius(7, theme.radius)
-                        color: entry.current ? theme.accentSoft
-                             : entry.pressed ? theme.fillPressed
-                             : entry.hovered ? theme.fill : "transparent"
+                        radius: Ui.radius(7, AppTheme.radius)
+                        color: entry.current ? AppTheme.accentSoft
+                             : entry.pressed ? AppTheme.fillPressed
+                             : entry.hovered ? AppTheme.fill : "transparent"
                         Rectangle {
                             visible: entry.current
                             anchors.left: parent.left
@@ -260,16 +263,16 @@ FocusScope {
                             width: 3
                             height: 14
                             radius: 1
-                            color: theme.accent
+                            color: AppTheme.accent
                         }
                         Rectangle {
                             anchors.fill: parent
                             anchors.margins: -3
                             visible: entry.visualFocus
-                            radius: Ui.radius(10, theme.radius)
+                            radius: Ui.radius(10, AppTheme.radius)
                             color: "transparent"
                             border.width: 2
-                            border.color: theme.accent
+                            border.color: AppTheme.accent
                         }
                     }
                     contentItem: Item {
@@ -280,15 +283,15 @@ FocusScope {
                             anchors.verticalCenter: parent.verticalCenter
                             width: 20
                             height: 20
-                            radius: Ui.radius(5, theme.radius)
-                            color: entry.current ? theme.accent : Ui.tint(theme.ink1, 0.08)
+                            radius: Ui.radius(5, AppTheme.radius)
+                            color: entry.current ? AppTheme.accent : Ui.tint(AppTheme.ink1, 0.08)
                             Glyph {
                                 anchors.centerIn: parent
                                 width: 12
                                 height: 12
                                 stroke: 2.0
-                                path: entry.modelData.glyph
-                                color: entry.current ? theme.accentOn : theme.ink2
+                                path: String(entry.modelData.glyph || "")
+                                color: entry.current ? AppTheme.accentOn : AppTheme.ink2
                             }
                         }
                         Label {
@@ -297,8 +300,8 @@ FocusScope {
                             anchors.right: parent.right
                             anchors.rightMargin: 8
                             anchors.verticalCenter: parent.verticalCenter
-                            text: entry.modelData.label
-                            color: entry.current ? theme.ink1 : theme.ink2
+                            text: String(entry.modelData.label || "")
+                            color: entry.current ? AppTheme.ink1 : AppTheme.ink2
                             font.pixelSize: 13
                             font.weight: entry.current ? Font.Medium : Font.Normal
                             elide: Text.ElideRight
@@ -319,20 +322,20 @@ FocusScope {
             Label {
                 anchors.verticalCenter: parent.verticalCenter
                 text: qsTr("Close")
-                color: theme.ink4
+                color: AppTheme.ink4
                 font.pixelSize: 11
             }
         }
     }
 
-    // --- The chosen page ---------------------------------------------------
+    // --- The chosen page (only the active tab stays loaded) ----------------
     Flickable {
         id: scroller
         anchors.left: side.right
         anchors.right: parent.right
         anchors.top: parent.top
         anchors.bottom: parent.bottom
-        contentWidth: width
+        contentWidth: scroller.width
         contentHeight: pageColumn.implicitHeight + 68
         boundsBehavior: Flickable.StopAtBounds
         maximumFlickVelocity: 4500
@@ -349,7 +352,7 @@ FocusScope {
 
         ColumnLayout {
             id: pageColumn
-            x: Math.max(32, Math.round((scroller.width - width) / 2))
+            x: Math.max(32, Math.round((scroller.width - pageColumn.width) / 2))
             y: 28
             width: settings.widePage ? Math.min(1040, Math.max(320, scroller.width - 64))
                                      : Math.min(680, Math.max(320, scroller.width - 64))
@@ -360,16 +363,16 @@ FocusScope {
                 spacing: 4
                 Label {
                     Layout.fillWidth: true
-                    text: settings.currentPage.label
-                    color: theme.ink1
-                    font.pixelSize: theme.scale.pageTitle
+                    text: String(settings.currentPage.label || "")
+                    color: AppTheme.ink1
+                    font.pixelSize: AppTheme.scale.pageTitle
                     font.weight: Font.DemiBold
                 }
                 Label {
                     Layout.fillWidth: true
-                    visible: settings.currentPage.subtitle !== ""
-                    text: settings.currentPage.subtitle
-                    color: theme.ink3
+                    visible: String(settings.currentPage.subtitle || "") !== ""
+                    text: String(settings.currentPage.subtitle || "")
+                    color: AppTheme.ink3
                     font.pixelSize: 13
                     wrapMode: Text.Wrap
                     lineHeight: 1.4
@@ -378,51 +381,70 @@ FocusScope {
 
             Loader {
                 id: generalLoader
-                active: false
-                readonly property var loaded: item
-                visible: settings.page === "general"
+                active: settings.activeView && settings.page === "general"
+                readonly property var instance: generalLoader.item
+                visible: generalLoader.active
                 Layout.fillWidth: true
-                sourceComponent: SettingsGeneral {}
+                sourceComponent: SettingsGeneral {
+                    toastHost: settings.toastHost
+                    libraryView: settings.libraryView
+                    onOpenPageRequested: (pageId) => settings.selectPage(pageId)
+                }
             }
             Loader {
                 id: readingLoader
-                active: false
-                readonly property var loaded: item
-                visible: settings.page === "reading"
+                active: settings.activeView && settings.page === "reading"
+                readonly property var instance: readingLoader.item
+                visible: readingLoader.active
                 Layout.fillWidth: true
-                sourceComponent: SettingsReading {}
+                sourceComponent: SettingsReading {
+                    toastHost: settings.toastHost
+                    readingSettings: settings.readingSettings
+                }
             }
             Loader {
                 id: listeningLoader
-                active: false
-                readonly property var loaded: item
-                visible: settings.page === "listening"
+                active: settings.activeView && settings.page === "listening"
+                readonly property var instance: listeningLoader.item
+                visible: listeningLoader.active
                 Layout.fillWidth: true
-                sourceComponent: SettingsListening {}
+                sourceComponent: SettingsListening {
+                    toastHost: settings.toastHost
+                    listenSettings: settings.listenSettings
+                    onOpenPageRequested: (pageId) => settings.selectPage(pageId)
+                    onDefaultSleepChanged: settings.defaultSleepChanged()
+                }
+                onLoaded: if (settings.open && listeningLoader.instance) listeningLoader.instance.prepare()
             }
             Loader {
                 id: intelligenceLoader
-                active: false
-                readonly property var loaded: item
-                visible: settings.page === "intelligence"
+                active: settings.activeView && settings.page === "intelligence"
+                readonly property var instance: intelligenceLoader.item
+                visible: intelligenceLoader.active
                 Layout.fillWidth: true
-                sourceComponent: SettingsIntelligence {}
+                sourceComponent: SettingsIntelligence {
+                    toastHost: settings.toastHost
+                }
+                onLoaded: if (settings.open && intelligenceLoader.instance) intelligenceLoader.instance.prepare()
             }
             Loader {
                 id: shortcutsLoader
-                active: false
-                readonly property var loaded: item
-                visible: settings.page === "shortcuts"
+                active: settings.activeView && settings.page === "shortcuts"
+                readonly property var instance: shortcutsLoader.item
+                visible: shortcutsLoader.active
                 Layout.fillWidth: true
                 sourceComponent: SettingsShortcuts {}
             }
             Loader {
                 id: aboutLoader
-                active: false
-                readonly property var loaded: item
-                visible: settings.page === "about"
+                active: settings.activeView && settings.page === "about"
+                readonly property var instance: aboutLoader.item
+                visible: aboutLoader.active
                 Layout.fillWidth: true
-                sourceComponent: SettingsAbout {}
+                sourceComponent: SettingsAbout {
+                    onShowWelcomeRequested: (mode) => settings.showWelcomeRequested(mode)
+                }
+                onLoaded: if (settings.open && aboutLoader.instance) aboutLoader.instance.prepare()
             }
         }
     }

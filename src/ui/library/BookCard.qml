@@ -1,3 +1,6 @@
+pragma ComponentBehavior: Bound
+
+import ClothboundCore
 import QtQuick
 import QtQuick.Controls
 import "../components"
@@ -33,12 +36,13 @@ Item {
     property bool highlighted: false
     property real nowEpoch: 0
 
-    readonly property bool current: GridView.isCurrentItem
-    readonly property bool focused: current && GridView.view.activeFocus
-    readonly property bool isNewArrival: !finished && progress <= 0 && addedAt > 0 && nowEpoch > 0 && (nowEpoch - addedAt) <= 172800
+    readonly property bool current: card.GridView.isCurrentItem
+    readonly property bool focused: card.current && card.GridView.view !== null && card.GridView.view.activeFocus
+    readonly property bool isNewArrival: !card.finished && card.progress <= 0 && card.addedAt > 0
+                                         && card.nowEpoch > 0 && (card.nowEpoch - card.addedAt) <= 172800
     readonly property real pad: 12
     readonly property string statusText: {
-        const _lang = translator.language
+        const _lang = AppTranslator.language
         if (card.problem !== "")
             return card.problem
         if (card.editions > 1)
@@ -58,12 +62,12 @@ Item {
 
     signal activated()
     signal detailsRequested()
-    signal dragStarted(int bookId, string title, string cover, real sceneX, real sceneY)
+    signal dragStarted(int bookId, string title, string cover, string format, real sceneX, real sceneY)
     signal dragMoved(real sceneX, real sceneY)
     signal dragEnded()
 
-    width: GridView.view.cellWidth
-    height: GridView.view.cellHeight
+    width: card.GridView.view ? card.GridView.view.cellWidth : 172
+    height: card.GridView.view ? card.GridView.view.cellHeight : 290
     Accessible.role: Accessible.ListItem
     Accessible.selected: card.current
     Accessible.name: {
@@ -83,23 +87,24 @@ Item {
         height: width * 1.5
         scale: hover.hovered ? 1.02 : 1
         Behavior on scale {
-            enabled: !theme.reducedMotion
+            enabled: !AppTheme.reducedMotion
             NumberAnimation { duration: 160; easing.type: Easing.OutCubic }
         }
 
         // Further editions, as covers stacked behind.
         Repeater {
-            model: Math.min(card.editions - 1, 2)
-            Rectangle {
+            model: Math.max(0, Math.min(card.editions - 1, 2))
+            delegate: Rectangle {
+                id: stackLayer
                 required property int index
-                x: art.box.x + 5 * (index + 1)
-                y: art.box.y - 5 * (index + 1)
+                x: art.box.x + 5 * (stackLayer.index + 1)
+                y: art.box.y - 5 * (stackLayer.index + 1)
                 width: art.box.width
                 height: art.box.height
                 radius: art.radius
-                z: -1 - index
-                color: Ui.mix(theme.raised, theme.ground, 0.25 * index)
-                border.color: Ui.tint(theme.ink1, 0.08)
+                z: -1 - stackLayer.index
+                color: Ui.mix(AppTheme.raised, AppTheme.ground, 0.25 * stackLayer.index)
+                border.color: Ui.tint(AppTheme.ink1, 0.08)
             }
         }
 
@@ -111,7 +116,7 @@ Item {
             height: art.box.height
             radius: art.radius
             color: "black"
-            opacity: theme.light ? 0.16 : 0.42
+            opacity: AppTheme.light ? 0.16 : 0.42
         }
 
         CoverImage {
@@ -120,6 +125,7 @@ Item {
             source: card.cover
             title: card.title
             author: card.author
+            format: card.format
         }
 
         // Top-right Finished badge: quiet 18×18 translucent circle with check.
@@ -158,7 +164,7 @@ Item {
             topPadding: 2
             bottomPadding: 2
             background: Rectangle {
-                radius: Ui.radius(4, theme.radius)
+                radius: Ui.radius(4, AppTheme.radius)
                 color: Qt.rgba(0, 0, 0, 0.55)
             }
         }
@@ -178,7 +184,7 @@ Item {
             topPadding: 2
             bottomPadding: 2
             background: Rectangle {
-                radius: Ui.radius(4, theme.radius)
+                radius: Ui.radius(4, AppTheme.radius)
                 color: Qt.rgba(0, 0, 0, 0.58)
             }
         }
@@ -192,14 +198,14 @@ Item {
             font.pixelSize: 9
             font.weight: Font.DemiBold
             font.letterSpacing: 0.3
-            color: theme.accentOn
+            color: AppTheme.accentOn
             leftPadding: 5
             rightPadding: 5
             topPadding: 2
             bottomPadding: 2
             background: Rectangle {
-                radius: Ui.radius(4, theme.radius)
-                color: theme.accent
+                radius: Ui.radius(4, AppTheme.radius)
+                color: AppTheme.accent
                 opacity: 0.92
             }
         }
@@ -211,17 +217,17 @@ Item {
             y: art.box.y - 4
             width: art.box.width + 8
             height: art.box.height + 8
-            radius: Ui.radius(art.radius + 4, theme.radius)
+            radius: Ui.radius(art.radius + 4, AppTheme.radius)
             color: "transparent"
             border.width: 2.5
-            border.color: theme.accent
+            border.color: AppTheme.accent
             opacity: card.highlighted ? 1 : 0
             Behavior on opacity {
-                enabled: !theme.reducedMotion
+                enabled: !AppTheme.reducedMotion
                 NumberAnimation { duration: 260; easing.type: Easing.OutCubic }
             }
             SequentialAnimation on opacity {
-                running: card.highlighted && !theme.reducedMotion
+                running: card.highlighted && !AppTheme.reducedMotion
                 loops: 2
                 NumberAnimation { from: 0.35; to: 1.0; duration: 420; easing.type: Easing.InOutSine }
                 NumberAnimation { from: 1.0; to: 0.45; duration: 420; easing.type: Easing.InOutSine }
@@ -235,10 +241,10 @@ Item {
             y: art.box.y - 4
             width: art.box.width + 8
             height: art.box.height + 8
-            radius: Ui.radius(art.radius + 4, theme.radius)
+            radius: Ui.radius(art.radius + 4, AppTheme.radius)
             color: "transparent"
             border.width: 2
-            border.color: theme.accent
+            border.color: AppTheme.accent
         }
     }
 
@@ -253,7 +259,7 @@ Item {
             width: parent.width
             text: card.title
             textFormat: Text.PlainText
-            color: card.problem !== "" ? theme.ink3 : theme.ink1
+            color: card.problem !== "" ? AppTheme.ink3 : AppTheme.ink1
             font.pixelSize: 13
             font.weight: Font.Medium
             maximumLineCount: 1
@@ -263,8 +269,8 @@ Item {
             width: parent.width
             text: card.statusText
             textFormat: Text.PlainText
-            color: card.problem !== "" ? theme.danger
-                 : card.editions > 1 ? theme.accentInk : theme.ink4
+            color: card.problem !== "" ? AppTheme.danger
+                 : card.editions > 1 ? AppTheme.accentInk : AppTheme.ink4
             font.pixelSize: 12
             font.features: ({ "tnum": 1 })
             elide: Text.ElideRight
@@ -277,31 +283,34 @@ Item {
     }
     TapHandler {
         onTapped: {
-            card.GridView.view.currentIndex = card.index
+            if (card.GridView.view)
+                card.GridView.view.currentIndex = card.index
             card.activated()
         }
     }
     TapHandler {
         acceptedButtons: Qt.RightButton
         onTapped: {
-            card.GridView.view.currentIndex = card.index
+            if (card.GridView.view)
+                card.GridView.view.currentIndex = card.index
             card.detailsRequested()
         }
     }
     DragHandler {
+        id: cardDrag
         target: null
         acceptedButtons: Qt.LeftButton
         onActiveChanged: {
-            if (active) {
-                const pt = centroid.scenePosition
-                card.dragStarted(card.bookId, card.title, card.cover, pt.x, pt.y)
+            if (cardDrag.active) {
+                const pt = cardDrag.centroid.scenePosition
+                card.dragStarted(card.bookId, card.title, card.cover, card.format, pt.x, pt.y)
             } else {
                 card.dragEnded()
             }
         }
         onCentroidChanged: {
-            if (active) {
-                const pt = centroid.scenePosition
+            if (cardDrag.active) {
+                const pt = cardDrag.centroid.scenePosition
                 card.dragMoved(pt.x, pt.y)
             }
         }
