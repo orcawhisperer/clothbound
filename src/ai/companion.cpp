@@ -854,9 +854,11 @@ void Companion::finishRunSuccess() {
 void Companion::commitAssistantTurn(int bookId, const QList<Citation> &sources, int turnChapter, qint64 turnOffset) {
     m_pendingUserTurn = false;
     const QString completedAnswer = m_answer;
+    // Copy sources BEFORE clearing m_currentSources because callers may pass m_currentSources by reference.
+    const QList<Citation> savedSources = sources;
     m_answer.clear();
     m_currentSources.clear();
-    m_conversation.append({false, completedAnswer, sources, m_where, m_whereLocal, {}, turnChapter, turnOffset});
+    m_conversation.append({false, completedAnswer, savedSources, m_where, m_whereLocal, {}, turnChapter, turnOffset});
     m_store.saveConversation(bookId, m_conversation);
     emit conversationChanged();
 }

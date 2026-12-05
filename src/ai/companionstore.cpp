@@ -817,15 +817,16 @@ int CompanionStore::insertPicture(const PictureRecord &record) {
     query.prepare(QStringLiteral(
         "INSERT INTO illustrations (book_id, chapter, offset, caption, prompt, file, created, style, passage) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"));
+    auto nonNull = [](const QString &s) { return s.isNull() ? QStringLiteral("") : s; };
     query.addBindValue(record.bookId);
     query.addBindValue(record.chapter);
     query.addBindValue(record.offset);
-    query.addBindValue(record.caption);
-    query.addBindValue(record.prompt);
-    query.addBindValue(record.file);
+    query.addBindValue(nonNull(record.caption));
+    query.addBindValue(nonNull(record.prompt));
+    query.addBindValue(nonNull(record.file));
     query.addBindValue(record.created > 0 ? record.created : QDateTime::currentSecsSinceEpoch());
-    query.addBindValue(record.style);
-    query.addBindValue(record.passage);
+    query.addBindValue(record.style.isEmpty() ? QStringLiteral("auto") : record.style);
+    query.addBindValue(nonNull(record.passage));
     return query.exec() ? query.lastInsertId().toInt() : 0;
 }
 

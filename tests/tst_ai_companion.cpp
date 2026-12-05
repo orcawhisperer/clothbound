@@ -1726,16 +1726,15 @@ void ClothboundTests::wave4VisualSnipEntryAndPrivacyBudgetInvariants() {
     QCOMPARE(openAskSpy.count(), 1);
     QCOMPARE(localServer.requests.size(), 0);
 
-    // Sending ask() consumes pending snip, posts image to /v1/chat/completions, and restricts snipUrl strictly to user turn.
-    localServer.responses.append({200, "text/event-stream",
-                                  "data: {\"choices\":[{\"delta\":{\"content\":\"Solved: $x = 2$.\"}}]}\n\n"
-                                  "data: [DONE]\n\n"});
+    // Sending ask() consumes pending snip, posts image to native Ollama /api/chat (with num_ctx), and restricts snipUrl strictly to user turn.
+    localServer.responses.append({200, "application/x-ndjson",
+                                  "{\"message\":{\"content\":\"Solved: $x = 2$.\"},\"done\":true}\n"});
     companion.ask(QStringLiteral("Solve for x"));
     QVERIFY(!companion.hasPendingSnip());
     QTRY_VERIFY_WITH_TIMEOUT(!companion.busy(), 5000);
     QVERIFY2(companion.problem().isEmpty(), qPrintable(companion.problem()));
     QCOMPARE(localServer.requests.size(), 1);
-    QCOMPARE(localServer.requests.first().path, QByteArray("/v1/chat/completions"));
+    QCOMPARE(localServer.requests.first().path, QByteArray("/api/chat"));
     QCOMPARE(companion.conversation().size(), 2);
     QVERIFY(companion.conversation()[0].toMap().value(QStringLiteral("fromUser")).toBool());
     QVERIFY(companion.conversation()[0].toMap().value(QStringLiteral("snipUrl")).toString().startsWith(QStringLiteral("data:image/png;base64,")));
@@ -1744,9 +1743,8 @@ void ClothboundTests::wave4VisualSnipEntryAndPrivacyBudgetInvariants() {
 
     // 2. Direct snip actions: "explain", "latex", "table".
     for (const QString &action : {QStringLiteral("explain"), QStringLiteral("latex"), QStringLiteral("table")}) {
-        localServer.responses.append({200, "text/event-stream",
-                                      "data: {\"choices\":[{\"delta\":{\"content\":\"Answer for " + action.toUtf8() + "\"}}]}\n\n"
-                                      "data: [DONE]\n\n"});
+        localServer.responses.append({200, "application/x-ndjson",
+                                      "{\"message\":{\"content\":\"Answer for " + action.toUtf8() + "\"},\"done\":true}\n"});
         companion.askAboutSnipBase64(b64, action, QString(), 0);
         QTRY_VERIFY_WITH_TIMEOUT(!companion.busy(), 5000);
         QVERIFY2(companion.problem().isEmpty(), qPrintable(companion.problem()));
@@ -3105,6 +3103,7 @@ void ClothboundTests::w5AiMcpDagCompanionExtraction() {
         delPic.prompt = QStringLiteral("Prompt");
         delPic.file = trackedFile;
         delPic.style = QStringLiteral("auto");
+        delPic.passage = QStringLiteral("Opening lines.");
         QVERIFY(store.insertPicture(delPic) > 0);
         QCOMPARE(store.loadPictures(delBookId).size(), 1);
 
