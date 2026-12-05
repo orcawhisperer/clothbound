@@ -96,12 +96,18 @@ public:
 
     void abort() override {
         m_aborted = true;
-        if (m_reply && m_reply->isRunning())
-            m_reply->abort();
-        finish({Ai::Error::Cancelled, {}});
+        abortAndFinish({Ai::Error::Cancelled, {}});
     }
 
 private:
+    void abortAndFinish(const Ai::Error &error) {
+        if (m_reply) {
+            m_reply->disconnect(this);
+            if (m_reply->isRunning())
+                m_reply->abort();
+        }
+        finish(error);
+    }
     bool ok() const {
         const int status = m_reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         return status >= 200 && status < 300;
@@ -112,9 +118,9 @@ private:
     bool appendBodyBounded(const QByteArray &chunk) {
         const qsizetype unread = m_body.size() - m_ndjsonPos;
         if (unread + chunk.size() > maxBodyBytes()) {
-            if (m_reply && m_reply->isRunning())
-                m_reply->abort();
-            finish({Ai::Error::Server, QStringLiteral("The model server response exceeded the size limit.")});
+            m_body.clear();
+            m_ndjsonPos = 0;
+            abortAndFinish({Ai::Error::Server, QStringLiteral("The model server response exceeded the size limit.")});
             return false;
         }
         m_body += chunk;
@@ -160,11 +166,13 @@ private:
         const QByteArray type = m_reply->header(QNetworkRequest::ContentTypeHeader).toByteArray();
         if (type.contains("event-stream")) {
             m_streamingSse = true;
-            for (const SseParser::Event &event : m_sse.feed(chunk))
+            for (const SseParser::Event &event : m_sse.feed(chunk)) {
                 chatEvent(event.data);
+                if (isFinished())
+                    return;
+            }
             if (m_sse.overflowed()) {
-                m_reply->abort();
-                finish({Ai::Error::Server, QStringLiteral("The model server stream exceeded the frame size limit.")});
+                abortAndFinish({Ai::Error::Server, QStringLiteral("The model server stream exceeded the frame size limit.")});
             }
         } else if (type.contains("ndjson") || (m_kind == LocalModels::Ollama && m_requestStream)) {
             // Ollama native /api/chat streams a JSON object per line (both text and vision).
@@ -200,9 +208,7 @@ private:
         } else {
             const OpenAiWire::ChatChunk chunk = OpenAiWire::parseChatChunk(data);
             if (chunk.hasError) {
-                if (m_reply && m_reply->isRunning())
-                    m_reply->abort();
-                finish(chunk.error);
+                abortAndFinish(chunk.error);
                 return;
             }
             if (chunk.done)
@@ -214,9 +220,7 @@ private:
         if (delta.isEmpty())
             return;
         if (m_raw.size() + delta.size() > kMaxTextBodyBytes) {
-            if (m_reply && m_reply->isRunning())
-                m_reply->abort();
-            finish({Ai::Error::Server, QStringLiteral("The model server response exceeded the size limit.")});
+            abortAndFinish({Ai::Error::Server, QStringLiteral("The model server response exceeded the size limit.")});
             return;
         }
         m_raw += delta;
@@ -246,11 +250,12 @@ private:
                            (m_kind == LocalModels::Ollama && m_requestStream));
             if (isSse) {
                 if (!tail.isEmpty()) {
-                    for (const SseParser::Event &event : m_sse.feed(tail))
+                    for (const SseParser::Event &event : m_sse.feed(tail)) {
                         chatEvent(event.data);
+                        if (isFinished())
+                            return;
+                    }
                 }
-                if (isFinished())
-                    return;
                 if (!m_sse.overflowed()) {
                     for (const SseParser::Event &event : m_sse.finish())
                         chatEvent(event.data);

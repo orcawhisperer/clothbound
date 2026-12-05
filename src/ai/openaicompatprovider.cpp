@@ -99,12 +99,18 @@ public:
 
     void abort() override {
         m_aborted = true;
-        if (m_reply && m_reply->isRunning())
-            m_reply->abort();
-        finish({Ai::Error::Cancelled, QStringLiteral("Cancelled."), 0});
+        abortAndFinish({Ai::Error::Cancelled, QStringLiteral("Cancelled."), 0});
     }
 
 private:
+    void abortAndFinish(const Ai::Error &error) {
+        if (m_reply) {
+            m_reply->disconnect(this);
+            if (m_reply->isRunning())
+                m_reply->abort();
+        }
+        finish(error);
+    }
     int status() const { return m_reply ? m_reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() : 0; }
     bool isHttpSuccess() const {
         const int code = status();
@@ -131,26 +137,24 @@ private:
             m_streamingSse = true;
             m_streamBytes += chunk.size();
             if (m_streamBytes > m_textCap) {
-                m_reply->abort();
-                finish({Ai::Error::Server, QStringLiteral("%1 response exceeded size limit.").arg(m_providerName), 0});
+                abortAndFinish({Ai::Error::Server, QStringLiteral("%1 response exceeded size limit.").arg(m_providerName), 0});
                 return;
             }
-            for (const SseParser::Event &event : m_sse.feed(chunk))
+            for (const SseParser::Event &event : m_sse.feed(chunk)) {
                 handleChatEvent(event.data);
-            if (isFinished())
-                return;
+                if (isFinished())
+                    return;
+            }
             if (m_sse.overflowed()) {
-                m_reply->abort();
-                finish({Ai::Error::Server,
-                        QStringLiteral("%1 stream frame exceeded size limit.").arg(m_providerName), 0});
+                abortAndFinish({Ai::Error::Server,
+                                QStringLiteral("%1 stream frame exceeded size limit.").arg(m_providerName), 0});
             }
             return;
         }
         const qsizetype cap = (code >= 400 || code < 200) ? m_textCap : bodyCap();
         if (chunk.size() > cap || m_body.size() > cap - chunk.size()) {
             m_body.clear();
-            m_reply->abort();
-            finish({Ai::Error::Server, QStringLiteral("%1 response exceeded size limit.").arg(m_providerName), 0});
+            abortAndFinish({Ai::Error::Server, QStringLiteral("%1 response exceeded size limit.").arg(m_providerName), 0});
             return;
         }
         m_body.append(chunk);
@@ -171,9 +175,7 @@ private:
         if (chunk.delta.isEmpty())
             return;
         if (m_raw.size() + chunk.delta.size() > m_textCap) {
-            if (m_reply && m_reply->isRunning())
-                m_reply->abort();
-            finish({Ai::Error::Server, QStringLiteral("%1 response exceeded size limit.").arg(m_providerName), 0});
+            abortAndFinish({Ai::Error::Server, QStringLiteral("%1 response exceeded size limit.").arg(m_providerName), 0});
             return;
         }
         m_raw += chunk.delta;
@@ -206,11 +208,12 @@ private:
                 return;
             }
             if (!tail.isEmpty()) {
-                for (const SseParser::Event &event : m_sse.feed(tail))
+                for (const SseParser::Event &event : m_sse.feed(tail)) {
                     handleChatEvent(event.data);
+                    if (isFinished())
+                        return;
+                }
             }
-            if (isFinished())
-                return;
             if (m_reply->error() == QNetworkReply::NoError && !m_sse.overflowed()) {
                 for (const SseParser::Event &event : m_sse.finish())
                     handleChatEvent(event.data);

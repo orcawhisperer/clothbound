@@ -107,12 +107,18 @@ public:
 
     void abort() override {
         m_aborted = true;
-        if (m_reply && m_reply->isRunning())
-            m_reply->abort();
-        finish({Ai::Error::Cancelled, QStringLiteral("Cancelled."), 0});
+        abortAndFinish({Ai::Error::Cancelled, QStringLiteral("Cancelled."), 0});
     }
 
 private:
+    void abortAndFinish(const Ai::Error &error) {
+        if (m_reply) {
+            m_reply->disconnect(this);
+            if (m_reply->isRunning())
+                m_reply->abort();
+        }
+        finish(error);
+    }
     int status() const { return m_reply ? m_reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() : 0; }
     bool isHttpSuccess() const {
         const int code = status();
@@ -136,24 +142,22 @@ private:
             m_streamingSse = true;
             m_streamBytes += chunk.size();
             if (m_streamBytes > m_bodyCap) {
-                m_reply->abort();
-                finish({Ai::Error::Server, QStringLiteral("Anthropic response exceeded size limit."), 0});
+                abortAndFinish({Ai::Error::Server, QStringLiteral("Anthropic response exceeded size limit."), 0});
                 return;
             }
-            for (const SseParser::Event &event : m_sse.feed(chunk))
+            for (const SseParser::Event &event : m_sse.feed(chunk)) {
                 handleSseEvent(event);
-            if (isFinished())
-                return;
+                if (isFinished())
+                    return;
+            }
             if (m_sse.overflowed()) {
-                m_reply->abort();
-                finish({Ai::Error::Server, QStringLiteral("Anthropic stream frame exceeded size limit."), 0});
+                abortAndFinish({Ai::Error::Server, QStringLiteral("Anthropic stream frame exceeded size limit."), 0});
             }
             return;
         }
         if (chunk.size() > m_bodyCap || m_body.size() > m_bodyCap - chunk.size()) {
             m_body.clear();
-            m_reply->abort();
-            finish({Ai::Error::Server, QStringLiteral("Anthropic response exceeded size limit."), 0});
+            abortAndFinish({Ai::Error::Server, QStringLiteral("Anthropic response exceeded size limit."), 0});
             return;
         }
         m_body.append(chunk);
@@ -173,9 +177,7 @@ private:
                 const QString text = delta.value(QStringLiteral("text")).toString();
                 if (!text.isEmpty()) {
                     if (m_raw.size() + text.size() > m_bodyCap) {
-                        if (m_reply && m_reply->isRunning())
-                            m_reply->abort();
-                        finish({Ai::Error::Server, QStringLiteral("Anthropic response exceeded size limit."), 0});
+                        abortAndFinish({Ai::Error::Server, QStringLiteral("Anthropic response exceeded size limit."), 0});
                         return;
                     }
                     m_raw += text;
@@ -218,11 +220,12 @@ private:
                 return;
             }
             if (!tail.isEmpty()) {
-                for (const SseParser::Event &event : m_sse.feed(tail))
+                for (const SseParser::Event &event : m_sse.feed(tail)) {
                     handleSseEvent(event);
+                    if (isFinished())
+                        return;
+                }
             }
-            if (isFinished())
-                return;
             if (m_reply->error() == QNetworkReply::NoError && !m_sse.overflowed()) {
                 for (const SseParser::Event &event : m_sse.finish())
                     handleSseEvent(event);
