@@ -1,6 +1,7 @@
 #include "audio/speechcleaner.h"
 
 #include "audio/speech.h"
+#include "formats/htmltokenizer.h"
 
 #include <QHash>
 #include <QRegularExpression>
@@ -163,9 +164,17 @@ public:
         }
         QString out;
         while (m_pos < m_src.size()) {
-            if (m_src[m_pos] == QLatin1Char('}'))
-                break;
+            if (m_src[m_pos] == QLatin1Char('}')) {
+                if (depth > 0)
+                    break;
+                // Consume stray unmatched '}' at top level rather than truncating the rest.
+                ++m_pos;
+                continue;
+            }
+            const qsizetype before = m_pos;
             appendPiece(out, parseAtom(depth));
+            if (m_pos == before && m_pos < m_src.size())
+                ++m_pos;
         }
         return out;
     }
@@ -181,15 +190,22 @@ private:
     static void appendPiece(QString &out, const QString &piece) {
         if (piece.isEmpty())
             return;
+        QStringView view(piece);
+        if (!out.isEmpty() && out.back().isSpace()) {
+            while (!view.isEmpty() && view.front().isSpace())
+                view = view.sliced(1);
+            if (view.isEmpty())
+                return;
+        }
         if (!out.isEmpty()) {
             const QChar prev = out.back();
-            const QChar next = piece.front();
+            const QChar next = view.front();
             const bool needSpace = (prev.isLetterOrNumber() && next.isLetterOrNumber()) ||
                                    (prev == QLatin1Char(')') && next.isLetterOrNumber());
             if (needSpace)
                 out += QLatin1Char(' ');
         }
-        out += piece;
+        out += view;
     }
 
     void skipSpaces() {
@@ -240,18 +256,20 @@ private:
 
     QString parseAtom(int depth) {
         QString base = parseBase(depth);
-        QString sub;
-        QString sup;
-        for (int pass = 0; pass < 2; ++pass) {
+        QStringList subs;
+        QStringList sups;
+        while (m_pos < m_src.size()) {
             const qsizetype saved = m_pos;
             skipSpaces();
             if (m_pos < m_src.size() && (m_src[m_pos] == QLatin1Char('^') || m_src[m_pos] == QLatin1Char('_'))) {
                 const bool isSup = m_src[m_pos++] == QLatin1Char('^');
                 const QString script = parseGroupOrAtom(depth + 1);
-                if (isSup)
-                    sup = script;
-                else
-                    sub = script;
+                if (!script.isEmpty()) {
+                    if (isSup)
+                        sups.append(script);
+                    else
+                        subs.append(script);
+                }
             } else {
                 m_pos = saved;
                 break;
@@ -259,19 +277,20 @@ private:
         }
         const bool isBigOp = base == QLatin1String("sum") || base == QLatin1String("product") ||
                              base.endsWith(QLatin1String("integral"));
-        if (isBigOp && (!sub.isEmpty() || !sup.isEmpty())) {
-            if (!sub.isEmpty())
-                base += QStringLiteral(" from ") + sub;
-            if (!sup.isEmpty())
-                base += QStringLiteral(" to ") + sup;
+        if (isBigOp && (!subs.isEmpty() || !sups.isEmpty())) {
+            if (!subs.isEmpty())
+                base += QStringLiteral(" from ") + subs.join(QLatin1Char(' '));
+            if (!sups.isEmpty())
+                base += QStringLiteral(" to ") + sups.join(QLatin1Char(' '));
             return base;
         }
-        if (!sub.isEmpty())
+        for (const QString &sub : std::as_const(subs))
             appendPiece(base, sub);
-        if (!sup.isEmpty()) {
-            if (sup == QLatin1String("2"))
+        for (qsizetype k = 0; k < sups.size(); ++k) {
+            const QString &sup = sups[k];
+            if (k == 0 && sup == QLatin1String("2"))
                 appendPiece(base, QStringLiteral("squared"));
-            else if (sup == QLatin1String("3"))
+            else if (k == 0 && sup == QLatin1String("3"))
                 appendPiece(base, QStringLiteral("cubed"));
             else
                 appendPiece(base, QStringLiteral("to the power of ") + sup);
@@ -280,8 +299,12 @@ private:
     }
 
     QString parseBase(int depth) {
-        if (m_pos >= m_src.size() || depth > 24)
+        if (m_pos >= m_src.size())
             return {};
+        if (depth > 24) {
+            ++m_pos;
+            return {};
+        }
         const QChar c = m_src[m_pos];
         if (c == QLatin1Char('{')) {
             ++m_pos;
@@ -292,8 +315,26 @@ private:
         }
         if (c == QLatin1Char('\\'))
             return parseCommand(depth);
-        if (c == QLatin1Char('^') || c == QLatin1Char('_'))
+        if (c == QLatin1Char('^') || c == QLatin1Char('_')) {
+            ++m_pos;
             return {};
+        }
+        if (c == QLatin1Char('<')) {
+            ++m_pos;
+            if (m_pos < m_src.size() && m_src[m_pos] == QLatin1Char('=')) {
+                ++m_pos;
+                return QStringLiteral(" is less than or equal to ");
+            }
+            return QStringLiteral(" is less than ");
+        }
+        if (c == QLatin1Char('>')) {
+            ++m_pos;
+            if (m_pos < m_src.size() && m_src[m_pos] == QLatin1Char('=')) {
+                ++m_pos;
+                return QStringLiteral(" is greater than or equal to ");
+            }
+            return QStringLiteral(" is greater than ");
+        }
         if (c == QLatin1Char('&') || c == QLatin1Char('~')) {
             ++m_pos;
             return QStringLiteral(" ");
@@ -432,6 +473,551 @@ bool isKnownBareLatexCommand(const QString &cmd) {
     return structural.contains(cmd) || spokenLatexSymbols().contains(cmd);
 }
 
+bool isEscapedAt(const QString &text, qsizetype idx) {
+    qsizetype slashes = 0;
+    while (idx - 1 - slashes >= 0 && text[idx - 1 - slashes] == QLatin1Char('\\'))
+        ++slashes;
+    return (slashes & 1) != 0;
+}
+
+// Finds a CommonMark closing backtick run of exact length `tickLen` starting at `from`.
+// Returns the index of the closing run, or -1 if unmatched.
+qsizetype findClosingBackticks(const QString &text, qsizetype from, qsizetype tickLen) {
+    const qsizetype n = text.size();
+    qsizetype j = from;
+    while (j < n) {
+        if (text[j] == QLatin1Char('`')) {
+            qsizetype run = 0;
+            while (j + run < n && text[j + run] == QLatin1Char('`'))
+                ++run;
+            if (run == tickLen)
+                return j;
+            j += run;
+        } else {
+            ++j;
+        }
+    }
+    return -1;
+}
+
+// Matches a CommonMark opening code fence at `lineStart`: 0..3 spaces followed by >=3 '`' or '~'.
+bool matchFenceStart(const QString &text, qsizetype lineStart, qsizetype lineEnd, QChar &fenceChar,
+                     qsizetype &fenceLen) {
+    qsizetype p = lineStart;
+    int spaces = 0;
+    while (p < lineEnd && text[p] == QLatin1Char(' ') && spaces < 3) {
+        ++p;
+        ++spaces;
+    }
+    if (p >= lineEnd || (text[p] != QLatin1Char('`') && text[p] != QLatin1Char('~')))
+        return false;
+    const QChar ch = text[p];
+    qsizetype run = 0;
+    while (p + run < lineEnd && text[p + run] == ch)
+        ++run;
+    if (run < 3)
+        return false;
+    // Backtick fence info string cannot contain backticks (CommonMark §4.5).
+    if (ch == QLatin1Char('`')) {
+        for (qsizetype k = p + run; k < lineEnd; ++k)
+            if (text[k] == QLatin1Char('`'))
+                return false;
+    }
+    fenceChar = ch;
+    fenceLen = run;
+    return true;
+}
+
+bool matchFenceClose(const QString &text, qsizetype lineStart, qsizetype lineEnd, QChar fenceChar, qsizetype minLen) {
+    qsizetype p = lineStart;
+    int spaces = 0;
+    while (p < lineEnd && text[p] == QLatin1Char(' ') && spaces < 3) {
+        ++p;
+        ++spaces;
+    }
+    qsizetype run = 0;
+    while (p + run < lineEnd && text[p + run] == fenceChar)
+        ++run;
+    if (run < minLen)
+        return false;
+    for (qsizetype k = p + run; k < lineEnd; ++k)
+        if (text[k] != QLatin1Char(' ') && text[k] != QLatin1Char('\t'))
+            return false;
+    return true;
+}
+
+constexpr QChar kSentinelOpen = QChar(0xE000);
+constexpr QChar kSentinelClose = QChar(0xE001);
+
+QString extractCodeSpansAndFences(const QString &text, QStringList &saved) {
+    QString out;
+    out.reserve(text.size());
+    const qsizetype n = text.size();
+    qsizetype i = 0;
+    QSet<qsizetype> failedTickLens;
+
+    while (i < n) {
+        // 1. Fenced code blocks at start of line.
+        if (i == 0 || text[i - 1] == QLatin1Char('\n')) {
+            qsizetype lineEnd = text.indexOf(QLatin1Char('\n'), i);
+            if (lineEnd < 0)
+                lineEnd = n;
+            QChar fenceChar;
+            qsizetype fenceLen = 0;
+            if (matchFenceStart(text, i, lineEnd, fenceChar, fenceLen)) {
+                qsizetype bodyStart = (lineEnd < n) ? lineEnd + 1 : n;
+                qsizetype pos = bodyStart;
+                qsizetype bodyEnd = n;
+                qsizetype nextAfter = n;
+                while (pos < n) {
+                    qsizetype curEnd = text.indexOf(QLatin1Char('\n'), pos);
+                    if (curEnd < 0)
+                        curEnd = n;
+                    if (matchFenceClose(text, pos, curEnd, fenceChar, fenceLen)) {
+                        bodyEnd = pos;
+                        nextAfter = (curEnd < n) ? curEnd + 1 : n;
+                        break;
+                    }
+                    pos = (curEnd < n) ? curEnd + 1 : n;
+                }
+                QString body = text.mid(bodyStart, qMax<qsizetype>(0, bodyEnd - bodyStart)).trimmed();
+                if (!body.isEmpty()) {
+                    const qsizetype idx = saved.size();
+                    saved.append(body);
+                    if (!out.isEmpty() && out.back() != QLatin1Char('\n'))
+                        out += QLatin1Char('\n');
+                    out += kSentinelOpen;
+                    out += QString::number(idx);
+                    out += kSentinelClose;
+                    out += QLatin1Char('\n');
+                }
+                i = nextAfter;
+                continue;
+            }
+        }
+
+        // 2. Inline code spans (CommonMark multi-backtick runs).
+        if (text[i] == QLatin1Char('`') && !isEscapedAt(text, i)) {
+            qsizetype run = 0;
+            while (i + run < n && text[i + run] == QLatin1Char('`'))
+                ++run;
+            qsizetype close = failedTickLens.contains(run) ? -1 : findClosingBackticks(text, i + run, run);
+            if (close < 0) {
+                failedTickLens.insert(run);
+                out.append(text.mid(i, run));
+                i += run;
+                continue;
+            }
+            QString inner = text.mid(i + run, close - (i + run));
+            if (inner.size() >= 2 && inner.front() == QLatin1Char(' ') && inner.back() == QLatin1Char(' ') &&
+                !inner.trimmed().isEmpty()) {
+                inner = inner.mid(1, inner.size() - 2);
+            }
+            const qsizetype idx = saved.size();
+            saved.append(inner);
+            out += kSentinelOpen;
+            out += QString::number(idx);
+            out += kSentinelClose;
+            i = close + run;
+            continue;
+        }
+
+        out += text[i++];
+    }
+    return out;
+}
+
+QString restoreSavedCode(const QString &text, const QStringList &saved) {
+    if (saved.isEmpty() || !text.contains(kSentinelOpen))
+        return text;
+    QString out;
+    out.reserve(text.size() + 64);
+    const qsizetype n = text.size();
+    qsizetype i = 0;
+    while (i < n) {
+        if (text[i] == kSentinelOpen) {
+            const qsizetype end = text.indexOf(kSentinelClose, i + 1);
+            if (end > i + 1) {
+                bool ok = false;
+                const qsizetype idx = text.mid(i + 1, end - (i + 1)).toLongLong(&ok);
+                if (ok && idx >= 0 && idx < saved.size()) {
+                    out += saved[idx];
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        out += text[i++];
+    }
+    return out;
+}
+
+const QSet<QString> &knownHtmlTags() {
+    static const QSet<QString> tags{
+        QStringLiteral("a"),          QStringLiteral("abbr"),       QStringLiteral("address"),
+        QStringLiteral("article"),    QStringLiteral("aside"),      QStringLiteral("audio"),
+        QStringLiteral("b"),          QStringLiteral("bdi"),        QStringLiteral("bdo"),
+        QStringLiteral("blockquote"), QStringLiteral("body"),       QStringLiteral("br"),
+        QStringLiteral("button"),     QStringLiteral("caption"),    QStringLiteral("cite"),
+        QStringLiteral("code"),       QStringLiteral("col"),        QStringLiteral("colgroup"),
+        QStringLiteral("data"),       QStringLiteral("dd"),         QStringLiteral("del"),
+        QStringLiteral("details"),    QStringLiteral("dfn"),        QStringLiteral("div"),
+        QStringLiteral("dl"),         QStringLiteral("dt"),         QStringLiteral("em"),
+        QStringLiteral("figcaption"), QStringLiteral("figure"),     QStringLiteral("footer"),
+        QStringLiteral("form"),       QStringLiteral("h1"),         QStringLiteral("h2"),
+        QStringLiteral("h3"),         QStringLiteral("h4"),         QStringLiteral("h5"),
+        QStringLiteral("h6"),         QStringLiteral("head"),       QStringLiteral("header"),
+        QStringLiteral("hr"),         QStringLiteral("html"),       QStringLiteral("i"),
+        QStringLiteral("iframe"),     QStringLiteral("img"),        QStringLiteral("input"),
+        QStringLiteral("ins"),        QStringLiteral("kbd"),        QStringLiteral("label"),
+        QStringLiteral("legend"),     QStringLiteral("li"),         QStringLiteral("link"),
+        QStringLiteral("main"),       QStringLiteral("mark"),       QStringLiteral("math"),
+        QStringLiteral("meta"),       QStringLiteral("meter"),      QStringLiteral("nav"),
+        QStringLiteral("noscript"),   QStringLiteral("ol"),         QStringLiteral("optgroup"),
+        QStringLiteral("option"),     QStringLiteral("output"),     QStringLiteral("p"),
+        QStringLiteral("picture"),    QStringLiteral("pre"),        QStringLiteral("progress"),
+        QStringLiteral("q"),          QStringLiteral("rp"),         QStringLiteral("rt"),
+        QStringLiteral("ruby"),       QStringLiteral("s"),          QStringLiteral("samp"),
+        QStringLiteral("script"),     QStringLiteral("section"),    QStringLiteral("select"),
+        QStringLiteral("small"),      QStringLiteral("source"),     QStringLiteral("span"),
+        QStringLiteral("strong"),     QStringLiteral("style"),      QStringLiteral("sub"),
+        QStringLiteral("summary"),    QStringLiteral("sup"),        QStringLiteral("svg"),
+        QStringLiteral("table"),      QStringLiteral("tbody"),      QStringLiteral("td"),
+        QStringLiteral("template"),   QStringLiteral("textarea"),   QStringLiteral("tfoot"),
+        QStringLiteral("th"),         QStringLiteral("thead"),      QStringLiteral("time"),
+        QStringLiteral("title"),      QStringLiteral("tr"),         QStringLiteral("track"),
+        QStringLiteral("u"),          QStringLiteral("ul"),         QStringLiteral("var"),
+        QStringLiteral("video"),      QStringLiteral("wbr"),
+    };
+    return tags;
+}
+
+bool isHtmlBreakTag(const QString &tagLower, bool closing) {
+    if (tagLower == QLatin1String("br") || tagLower == QLatin1String("hr"))
+        return true;
+    if (!closing)
+        return false;
+    return tagLower == QLatin1String("p") || tagLower == QLatin1String("div") || tagLower == QLatin1String("li") ||
+           tagLower == QLatin1String("tr") || tagLower == QLatin1String("blockquote") ||
+           tagLower == QLatin1String("pre") || tagLower == QLatin1String("section") ||
+           tagLower == QLatin1String("article") ||
+           (tagLower.size() == 2 && tagLower[0] == QLatin1Char('h') && tagLower[1] >= QLatin1Char('1') &&
+            tagLower[1] <= QLatin1Char('6'));
+}
+
+bool looksLikeHtmlAttrTail(QStringView tail) {
+    const QStringView t = tail.trimmed();
+    if (t.isEmpty() || t == u"/")
+        return true;
+    if (t.contains(QLatin1Char('=')))
+        return true;
+    // Allow a single bare boolean attribute (e.g. <details open>, <input disabled/>).
+    QStringView check = t;
+    if (check.endsWith(QLatin1Char('/')))
+        check = check.chopped(1).trimmed();
+    if (check.isEmpty())
+        return true;
+    for (QChar ch : check)
+        if (!ch.isLetter() && ch != QLatin1Char('-'))
+            return false;
+    static const QSet<QString> boolAttrs{
+        QStringLiteral("open"), QStringLiteral("disabled"), QStringLiteral("checked"),
+        QStringLiteral("hidden"), QStringLiteral("controls"), QStringLiteral("readonly"),
+        QStringLiteral("required"), QStringLiteral("selected"), QStringLiteral("multiple"),
+        QStringLiteral("autoplay"), QStringLiteral("loop"), QStringLiteral("muted"),
+    };
+    return boolAttrs.contains(check.toString().toLower());
+}
+
+// Linear O(N) HTML tag stripper that removes real HTML tags & comments while
+// preserving C++ generics (std::vector<int>) and prose inequalities (x < b and c > y).
+QString stripKnownHtmlTags(const QString &text) {
+    if (!text.contains(QLatin1Char('<')))
+        return text;
+    QString out;
+    out.reserve(text.size());
+    const qsizetype n = text.size();
+    qsizetype i = 0;
+    bool noCommentClose = false;
+
+    while (i < n) {
+        if (text[i] != QLatin1Char('<')) {
+            out += text[i++];
+            continue;
+        }
+        // HTML comment <!-- ... -->
+        if (!noCommentClose && i + 3 < n && text[i + 1] == QLatin1Char('!') && text[i + 2] == QLatin1Char('-') &&
+            text[i + 3] == QLatin1Char('-')) {
+            const qsizetype end = text.indexOf(QStringLiteral("-->"), i + 4);
+            if (end >= 0) {
+                i = end + 3;
+                continue;
+            }
+            noCommentClose = true;
+            out += text[i++];
+            continue;
+        }
+        qsizetype p = i + 1;
+        bool closing = false;
+        if (p < n && text[p] == QLatin1Char('/')) {
+            closing = true;
+            ++p;
+        }
+        while (p < n && text[p].isSpace())
+            ++p;
+        const qsizetype nameStart = p;
+        while (p < n && (text[p].isLetterOrNumber() || text[p] == QLatin1Char('-')))
+            ++p;
+        const qsizetype nameLen = p - nameStart;
+        if (nameLen == 0 || nameLen > 16 || !text[nameStart].isLetter()) {
+            out += text[i++];
+            continue;
+        }
+        const QString tagLower = text.mid(nameStart, nameLen).toLower();
+        if (!knownHtmlTags().contains(tagLower)) {
+            out += text[i++];
+            continue;
+        }
+        if (p < n && !text[p].isSpace() && text[p] != QLatin1Char('>') && text[p] != QLatin1Char('/')) {
+            out += text[i++];
+            continue;
+        }
+        // Find closing '>' respecting quoted attribute values, bounded against unclosed '<'.
+        qsizetype q = p;
+        QChar quote;
+        qsizetype closeGt = -1;
+        const qsizetype maxScan = qMin<qsizetype>(n, p + 1024);
+        while (q < maxScan) {
+            const QChar ch = text[q];
+            if (!quote.isNull()) {
+                if (ch == quote)
+                    quote = QChar();
+            } else {
+                if (ch == QLatin1Char('"') || ch == QLatin1Char('\''))
+                    quote = ch;
+                else if (ch == QLatin1Char('<'))
+                    break;
+                else if (ch == QLatin1Char('>')) {
+                    closeGt = q;
+                    break;
+                }
+            }
+            ++q;
+        }
+        if (closeGt < 0) {
+            out += text[i++];
+            continue;
+        }
+        const QStringView tail = QStringView(text).sliced(p, closeGt - p);
+        if (closing ? !tail.trimmed().isEmpty() : !looksLikeHtmlAttrTail(tail)) {
+            out += text[i++];
+            continue;
+        }
+        if (isHtmlBreakTag(tagLower, closing))
+            out += QLatin1Char('\n');
+        i = closeGt + 1;
+    }
+    return out;
+}
+
+// Linear O(N) Markdown image/link/ref-link stripper: ![alt](url) -> alt, [label](url) -> label, [label][ref] -> label.
+QString stripMarkdownLinks(const QString &text) {
+    if (!text.contains(QLatin1Char('[')))
+        return text;
+    QString out;
+    out.reserve(text.size());
+    const qsizetype n = text.size();
+    qsizetype i = 0;
+    while (i < n) {
+        const bool isImage = (text[i] == QLatin1Char('!') && i + 1 < n && text[i + 1] == QLatin1Char('['));
+        const qsizetype bracketStart = isImage ? i + 1 : i;
+        if (text[bracketStart] != QLatin1Char('[') || isEscapedAt(text, bracketStart)) {
+            out += text[i++];
+            continue;
+        }
+        // Scan for matching ']' on the same line (bounded, no nesting of '[').
+        qsizetype closeBracket = -1;
+        for (qsizetype j = bracketStart + 1; j < n; ++j) {
+            const QChar ch = text[j];
+            if (ch == QLatin1Char('\n') || ch == QLatin1Char('['))
+                break;
+            if (ch == QLatin1Char(']') && !isEscapedAt(text, j)) {
+                closeBracket = j;
+                break;
+            }
+        }
+        if (closeBracket < 0 || (!isImage && closeBracket == bracketStart + 1) || closeBracket + 1 >= n) {
+            out += text[i++];
+            continue;
+        }
+        const QChar after = text[closeBracket + 1];
+        if (after == QLatin1Char('(')) {
+            // Balanced single-line (...) URL scan (handles 1+ nested parens in O(L)).
+            int parenDepth = 1;
+            qsizetype closeParen = -1;
+            for (qsizetype j = closeBracket + 2; j < n; ++j) {
+                const QChar ch = text[j];
+                if (ch == QLatin1Char('\n'))
+                    break;
+                if (ch == QLatin1Char('(') && !isEscapedAt(text, j)) {
+                    ++parenDepth;
+                } else if (ch == QLatin1Char(')') && !isEscapedAt(text, j)) {
+                    --parenDepth;
+                    if (parenDepth == 0) {
+                        closeParen = j;
+                        break;
+                    }
+                }
+            }
+            if (closeParen >= 0) {
+                out += QStringView(text).sliced(bracketStart + 1, closeBracket - (bracketStart + 1));
+                i = closeParen + 1;
+                continue;
+            }
+        } else if (!isImage && after == QLatin1Char('[')) {
+            qsizetype closeRef = -1;
+            for (qsizetype j = closeBracket + 2; j < n; ++j) {
+                const QChar ch = text[j];
+                if (ch == QLatin1Char('\n') || ch == QLatin1Char('['))
+                    break;
+                if (ch == QLatin1Char(']') && !isEscapedAt(text, j)) {
+                    closeRef = j;
+                    break;
+                }
+            }
+            if (closeRef >= 0) {
+                out += QStringView(text).sliced(bracketStart + 1, closeBracket - (bracketStart + 1));
+                i = closeRef + 1;
+                continue;
+            }
+        }
+        out += text[i++];
+    }
+    return out;
+}
+
+bool isHorizontalRuleLine(QStringView line) {
+    QChar mark;
+    int count = 0;
+    for (QChar c : line) {
+        if (c == QLatin1Char(' ') || c == QLatin1Char('\t'))
+            continue;
+        if (c == QLatin1Char('-') || c == QLatin1Char('*') || c == QLatin1Char('_')) {
+            if (mark.isNull())
+                mark = c;
+            else if (c != mark)
+                return false;
+            ++count;
+        } else {
+            return false;
+        }
+    }
+    return count >= 3;
+}
+
+bool isTableSeparatorLine(QStringView line) {
+    QStringView trimmed = line.trimmed();
+    if (trimmed.isEmpty() || !trimmed.contains(QLatin1Char('-')))
+        return false;
+    if (trimmed.startsWith(QLatin1Char('|')))
+        trimmed = trimmed.sliced(1);
+    if (trimmed.endsWith(QLatin1Char('|')))
+        trimmed = trimmed.chopped(1);
+    if (!line.contains(QLatin1Char('|')))
+        return false;
+    int cells = 0;
+    qsizetype pos = 0;
+    while (pos <= trimmed.size()) {
+        qsizetype bar = trimmed.indexOf(QLatin1Char('|'), pos);
+        if (bar < 0)
+            bar = trimmed.size();
+        QStringView cell = trimmed.sliced(pos, bar - pos).trimmed();
+        if (cell.startsWith(QLatin1Char(':')))
+            cell = cell.sliced(1);
+        if (cell.endsWith(QLatin1Char(':')))
+            cell = cell.chopped(1);
+        if (cell.size() < 3)
+            return false;
+        for (QChar c : cell)
+            if (c != QLatin1Char('-'))
+                return false;
+        ++cells;
+        if (bar == trimmed.size())
+            break;
+        pos = bar + 1;
+    }
+    return cells >= 1;
+}
+
+// Linear O(L) paired delimiter stripper (replaces backtracking emphasis regexes).
+QString stripPairedDelimiter(const QString &line, QChar ch, int runLen, bool wordBoundaryGuard) {
+    if (line.size() < runLen * 2 + 1 || !line.contains(ch))
+        return line;
+    QString out;
+    out.reserve(line.size());
+    const qsizetype n = line.size();
+    qsizetype i = 0;
+    auto isWordChar = [](QChar c) { return c.isLetterOrNumber() || c == QLatin1Char('_'); };
+
+    while (i < n) {
+        bool matchOpen = (i + runLen <= n);
+        if (matchOpen) {
+            for (int k = 0; k < runLen; ++k)
+                if (line[i + k] != ch) {
+                    matchOpen = false;
+                    break;
+                }
+        }
+        // Require exact run length (don't match ** as *).
+        if (matchOpen && ((i > 0 && line[i - 1] == ch) || (i + runLen < n && line[i + runLen] == ch)))
+            matchOpen = false;
+        if (matchOpen && isEscapedAt(line, i))
+            matchOpen = false;
+        if (matchOpen && (i + runLen >= n || line[i + runLen].isSpace()))
+            matchOpen = false;
+        if (matchOpen && wordBoundaryGuard && i > 0 && isWordChar(line[i - 1]))
+            matchOpen = false;
+
+        if (!matchOpen) {
+            out += line[i++];
+            continue;
+        }
+
+        // Scan forward for a matching closing run of exact length `runLen`.
+        qsizetype close = -1;
+        for (qsizetype j = i + runLen + 1; j + runLen <= n; ++j) {
+            if (line[j] != ch)
+                continue;
+            bool exact = true;
+            for (int k = 1; k < runLen; ++k)
+                if (line[j + k] != ch) {
+                    exact = false;
+                    break;
+                }
+            if (!exact)
+                continue;
+            if ((j > 0 && line[j - 1] == ch) || (j + runLen < n && line[j + runLen] == ch))
+                continue;
+            if (isEscapedAt(line, j))
+                continue;
+            if (line[j - 1].isSpace())
+                continue;
+            if (wordBoundaryGuard && j + runLen < n && isWordChar(line[j + runLen]))
+                continue;
+            close = j;
+            break;
+        }
+        if (close < 0) {
+            // No matching closer exists anywhere later on this line; copy remaining verbatim (O(L)).
+            out += QStringView(line).sliced(i);
+            return out;
+        }
+        out += QStringView(line).sliced(i + runLen, close - (i + runLen));
+        i = close + runLen;
+    }
+    return out;
+}
+
 }  // namespace
 
 namespace SpeechCleaner {
@@ -441,7 +1027,11 @@ QString cleanLatexForSpeech(const QString &text) {
     out.reserve(text.size());
     const qsizetype n = text.size();
     qsizetype i = 0;
-    bool inInlineCode = false;
+    bool noCloseDoubleDollar = false;
+    bool noCloseBracket = false;
+    bool noCloseParen = false;
+    qsizetype noSingleDollarUntil = -1;
+    QSet<qsizetype> failedTickLens;
 
     auto appendSpaced = [&out](const QString &spoken) {
         const QString trimmed = spoken.trimmed();
@@ -453,50 +1043,90 @@ QString cleanLatexForSpeech(const QString &text) {
     };
 
     while (i < n) {
-        if (text[i] == QLatin1Char('`')) {
-            inInlineCode = !inInlineCode;
-            out += text[i++];
+        // Preserve fenced code blocks untouched when cleanLatexForSpeech is called directly.
+        if (i == 0 || text[i - 1] == QLatin1Char('\n')) {
+            qsizetype lineEnd = text.indexOf(QLatin1Char('\n'), i);
+            if (lineEnd < 0)
+                lineEnd = n;
+            QChar fenceChar;
+            qsizetype fenceLen = 0;
+            if (matchFenceStart(text, i, lineEnd, fenceChar, fenceLen)) {
+                qsizetype pos = (lineEnd < n) ? lineEnd + 1 : n;
+                qsizetype nextAfter = n;
+                while (pos < n) {
+                    qsizetype curEnd = text.indexOf(QLatin1Char('\n'), pos);
+                    if (curEnd < 0)
+                        curEnd = n;
+                    if (matchFenceClose(text, pos, curEnd, fenceChar, fenceLen)) {
+                        nextAfter = (curEnd < n) ? curEnd + 1 : n;
+                        break;
+                    }
+                    pos = (curEnd < n) ? curEnd + 1 : n;
+                }
+                out += QStringView(text).sliced(i, nextAfter - i);
+                i = nextAfter;
+                continue;
+            }
+        }
+
+        // Preserve CommonMark inline code spans; unmatched backticks emit literally instead of
+        // locking the rest of the document into code mode.
+        if (text[i] == QLatin1Char('`') && !isEscapedAt(text, i)) {
+            qsizetype run = 0;
+            while (i + run < n && text[i + run] == QLatin1Char('`'))
+                ++run;
+            qsizetype close = failedTickLens.contains(run) ? -1 : findClosingBackticks(text, i + run, run);
+            if (close < 0) {
+                failedTickLens.insert(run);
+                out += QStringView(text).sliced(i, run);
+                i += run;
+                continue;
+            }
+            out += QStringView(text).sliced(i, close + run - i);
+            i = close + run;
             continue;
         }
-        if (inInlineCode) {
-            out += text[i++];
-            continue;
-        }
-        const bool escaped = (i > 0 && text[i - 1] == QLatin1Char('\\'));
+        const bool escaped = isEscapedAt(text, i);
 
         // Display math: $$...$$
         if (!escaped && i + 1 < n && text[i] == QLatin1Char('$') && text[i + 1] == QLatin1Char('$')) {
-            const qsizetype close = text.indexOf(QStringLiteral("$$"), i + 2);
+            const qsizetype close = noCloseDoubleDollar ? -1 : text.indexOf(QStringLiteral("$$"), i + 2);
             if (close > i + 2) {
                 appendSpaced(LatexSpeechCleaner(text.mid(i + 2, close - (i + 2))).parseAll());
                 i = close + 2;
                 continue;
             }
+            if (close < 0)
+                noCloseDoubleDollar = true;
             // Stray unmatched $$
             i += 2;
             continue;
         }
         // Display math: \[...\]
-        if (!escaped && i + 1 < n && text[i] == QLatin1Char('\\') && text[i + 1] == QLatin1Char('[')) {
+        if (!escaped && !noCloseBracket && i + 1 < n && text[i] == QLatin1Char('\\') && text[i + 1] == QLatin1Char('[')) {
             const qsizetype close = text.indexOf(QStringLiteral("\\]"), i + 2);
             if (close > i + 2) {
                 appendSpaced(LatexSpeechCleaner(text.mid(i + 2, close - (i + 2))).parseAll());
                 i = close + 2;
                 continue;
             }
+            if (close < 0)
+                noCloseBracket = true;
         }
         // Inline math: \(...\)
-        if (!escaped && i + 1 < n && text[i] == QLatin1Char('\\') && text[i + 1] == QLatin1Char('(')) {
+        if (!escaped && !noCloseParen && i + 1 < n && text[i] == QLatin1Char('\\') && text[i + 1] == QLatin1Char('(')) {
             const qsizetype close = text.indexOf(QStringLiteral("\\)"), i + 2);
             if (close > i + 2) {
                 appendSpaced(LatexSpeechCleaner(text.mid(i + 2, close - (i + 2))).parseAll());
                 i = close + 2;
                 continue;
             }
+            if (close < 0)
+                noCloseParen = true;
         }
         // Inline math: $...$ (preserving currency spans like "$5 to $10")
-        if (!escaped && text[i] == QLatin1Char('$') && i + 1 < n && text[i + 1] != QLatin1Char('$') &&
-            !text[i + 1].isSpace()) {
+        if (!escaped && i >= noSingleDollarUntil && text[i] == QLatin1Char('$') && i + 1 < n &&
+            text[i + 1] != QLatin1Char('$') && !text[i + 1].isSpace()) {
             qsizetype j = i + 1;
             qsizetype close = -1;
             while (j < n) {
@@ -504,7 +1134,7 @@ QString cleanLatexForSpeech(const QString &text) {
                     break;
                 if (text[j] == QLatin1Char('`'))
                     break;
-                if (text[j] == QLatin1Char('$') && text[j - 1] != QLatin1Char('\\')) {
+                if (text[j] == QLatin1Char('$') && !isEscapedAt(text, j)) {
                     if (!text[j - 1].isSpace() &&
                         (j + 1 >= n || (!text[j + 1].isDigit() && text[j + 1] != QLatin1Char('$')))) {
                         close = j;
@@ -520,10 +1150,12 @@ QString cleanLatexForSpeech(const QString &text) {
                     i = close + 1;
                     continue;
                 }
+            } else if (close < 0) {
+                noSingleDollarUntil = j;
             }
         }
         // Bare LaTeX command outside math delimiters (e.g. "\frac{a}{b}", "\alpha", "\nabla", "\sqrt{x}").
-        if (text[i] == QLatin1Char('\\') && i + 1 < n && text[i + 1].isLetter()) {
+        if (text[i] == QLatin1Char('\\') && !escaped && i + 1 < n && text[i + 1].isLetter()) {
             qsizetype end = i + 1;
             while (end < n && text[end].isLetter())
                 ++end;
@@ -549,46 +1181,26 @@ QString cleanSpeechText(const QString &markdownOrText) {
     QString text = Speech::speakable(markdownOrText);
     text.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
     text.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    text.remove(kSentinelOpen);
+    text.remove(kSentinelClose);
 
-    // 1. Remove Markdown fenced code block markers (```lang / ~~~lang), keeping readable content.
-    static const QRegularExpression codeFenceLine(QStringLiteral("(?m)^[ \\t]*(?:`{3,}|~{3,})[^\\n]*$"));
-    text.replace(codeFenceLine, QStringLiteral("\n"));
+    // 1. Extract and protect fenced & inline code blocks BEFORE LaTeX/HTML/Markdown cleaning
+    //    so shell $var, \n escapes, C++ std::vector<int>, and raw code pipes stay intact.
+    QStringList savedCode;
+    text = extractCodeSpansAndFences(text, savedCode);
 
     // 2. Clean LaTeX expressions ($...$, $$...$$, \(...\), \[...\], and bare commands) before stripping _.
     text = cleanLatexForSpeech(text);
 
-    // 3. Strip inline code backticks (`code` / ``code`` -> code).
-    static const QRegularExpression doubleTick(QStringLiteral("``([^`]+)``"));
-    static const QRegularExpression singleTick(QStringLiteral("`([^`]+)`"));
-    text.replace(doubleTick, QStringLiteral("\\1"));
-    text.replace(singleTick, QStringLiteral("\\1"));
+    // 3. Strip known HTML tags safely (preserving C++ generics & inequalities) and decode all HTML entities.
+    text = stripKnownHtmlTags(text);
+    text = HtmlTokenizer::decodeEntities(text);
+    text.replace(QChar(0x00A0), QLatin1Char(' '));
 
-    // 4. Strip HTML tags (<sup>, <span>, etc.) and decode common entities.
-    static const QRegularExpression htmlBreaks(QStringLiteral("<\\s*(?:br\\s*/?|/(?:p|div|li|tr|h[1-6]))\\s*>"),
-                                               QRegularExpression::CaseInsensitiveOption);
-    static const QRegularExpression htmlTag(QStringLiteral("</?[a-zA-Z][^>]*>"));
-    text.replace(htmlBreaks, QStringLiteral("\n"));
-    text.remove(htmlTag);
-    text.replace(QStringLiteral("&nbsp;"), QStringLiteral(" "));
-    text.replace(QStringLiteral("&amp;"), QStringLiteral("&"));
-    text.replace(QStringLiteral("&lt;"), QStringLiteral("<"));
-    text.replace(QStringLiteral("&gt;"), QStringLiteral(">"));
-    text.replace(QStringLiteral("&quot;"), QStringLiteral("\""));
-    text.replace(QStringLiteral("&#39;"), QStringLiteral("'"));
-    text.replace(QStringLiteral("&apos;"), QStringLiteral("'"));
-    text.replace(QStringLiteral("&mdash;"), QStringLiteral("\u2014"));
-    text.replace(QStringLiteral("&ndash;"), QStringLiteral("\u2013"));
-    text.replace(QStringLiteral("&hellip;"), QStringLiteral("..."));
+    // 4. Markdown images & links: ![alt](url) -> alt, [label](url) -> label (linear O(N)).
+    text = stripMarkdownLinks(text);
 
-    // 5. Markdown images & links: ![alt](url) -> alt, [label](url) -> label.
-    static const QRegularExpression mdImage(QStringLiteral("!\\[([^\\]]*)\\]\\((?:[^()\\n]|\\([^()\\n]*\\))*\\)"));
-    static const QRegularExpression mdLink(QStringLiteral("\\[([^\\]]+)\\]\\((?:[^()\\n]|\\([^()\\n]*\\))*\\)"));
-    static const QRegularExpression mdRefLink(QStringLiteral("\\[([^\\]]+)\\]\\[[^\\]]*\\]"));
-    text.replace(mdImage, QStringLiteral("\\1"));
-    text.replace(mdLink, QStringLiteral("\\1"));
-    text.replace(mdRefLink, QStringLiteral("\\1"));
-
-    // 6. Strip citation brackets: [1], [2, 3], [1-4], [p. 4], [pp. 12-15], [Ch. 3], [§2.1].
+    // 5. Strip citation brackets: [1], [2, 3], [1-4], [p. 4], [pp. 12-15], [Ch. 3], [§2.1].
     static const QRegularExpression numCite(QStringLiteral("\\[\\s*\\d+(?:\\s*[-\u2013\u2014,]\\s*\\d+)*\\s*\\]"));
     static const QRegularExpression pageCite(
         QStringLiteral("\\[\\s*(?:p{1,2}\\.?|pages?|ch\\.?|chap\\.?|chapter|sec\\.?|section|\\x{00A7}|fig\\.?|eq\\.?)"
@@ -597,24 +1209,11 @@ QString cleanSpeechText(const QString &markdownOrText) {
     text.remove(numCite);
     text.remove(pageCite);
 
-    // 7. Line-level Markdown markers (headings, blockquotes, list bullets, horizontal rules, table bars).
-    static const QRegularExpression hrLine(QStringLiteral("^[ \\t]*(?:[-*_][ \\t]*){3,}$"));
-    static const QRegularExpression tableSepLine(
-        QStringLiteral("^[ \\t]*\\|?(?:[ \\t]*:?-{3,}:?[ \\t]*\\|)+[ \\t]*:?-{3,}:?[ \\t]*\\|?[ \\t]*$"));
+    // 6. Line-level Markdown markers (headings, blockquotes, list bullets, horizontal rules, actual tables).
     static const QRegularExpression blockquotePrefix(QStringLiteral("^[ \\t]*(?:>[ \\t]*)+"));
     static const QRegularExpression headingPrefix(QStringLiteral("^[ \\t]{0,3}#{1,6}[ \\t]+"));
     static const QRegularExpression headingSuffix(QStringLiteral("[ \\t]+#+[ \\t]*$"));
     static const QRegularExpression bulletPrefix(QStringLiteral("^[ \\t]*[-*+\u2022][ \\t]+"));
-
-    // Inline emphasis & strikethrough patterns.
-    static const QRegularExpression boldItalicStar(QStringLiteral("\\*{3}(?=\\S)(.+?)(?<=\\S)\\*{3}"));
-    static const QRegularExpression boldItalicUnder(QStringLiteral("(?<![\\p{L}\\p{N}])_{3}(?=\\S)(.+?)(?<=\\S)_{3}(?![\\p{L}\\p{N}])"));
-    static const QRegularExpression boldStar(QStringLiteral("\\*{2}(?=\\S)(.+?)(?<=\\S)\\*{2}"));
-    static const QRegularExpression boldUnder(QStringLiteral("(?<![\\p{L}\\p{N}])_{2}(?=\\S)(.+?)(?<=\\S)_{2}(?![\\p{L}\\p{N}])"));
-    static const QRegularExpression strikeRx(QStringLiteral("~~(?=\\S)(.+?)(?<=\\S)~~"));
-    static const QRegularExpression italicStar(QStringLiteral("(?<!\\*)\\*(?=\\S)([^*\\n]+?)(?<=\\S)\\*(?!\\*)"));
-    static const QRegularExpression italicUnder(
-        QStringLiteral("(?<![\\p{L}\\p{N}_])_(?=\\S)([^_\\n]+?)(?<=\\S)_(?![\\p{L}\\p{N}_])"));
     static const QRegularExpression strayMarkers(QStringLiteral("\\*{2,}|_{2,}|~~|`+"));
     static const QRegularExpression mdEscape(QStringLiteral("\\\\([*_#\\[\\]()>~`\\\\])"));
     static const QRegularExpression multiSpace(QStringLiteral("[ \\t]+"));
@@ -625,14 +1224,28 @@ QString cleanSpeechText(const QString &markdownOrText) {
     const QStringList rawLines = text.split(QLatin1Char('\n'));
     QStringList cleanedLines;
     cleanedLines.reserve(rawLines.size());
-    for (QString line : rawLines) {
-        if (hrLine.match(line).hasMatch() || tableSepLine.match(line).hasMatch())
+    bool inTable = false;
+    for (qsizetype row = 0; row < rawLines.size(); ++row) {
+        QString line = rawLines[row];
+        if (isHorizontalRuleLine(line)) {
+            inTable = false;
             continue;
+        }
+        if (isTableSeparatorLine(line)) {
+            inTable = true;
+            continue;
+        }
+        const bool isTableHeader =
+            (row + 1 < rawLines.size()) && line.contains(QLatin1Char('|')) && isTableSeparatorLine(rawLines[row + 1]);
+        const bool isTableRow = isTableHeader || (inTable && line.contains(QLatin1Char('|')) && !line.trimmed().isEmpty());
+        if (!isTableRow)
+            inTable = false;
+
         line.remove(blockquotePrefix);
         line.remove(headingPrefix);
         line.remove(headingSuffix);
         line.remove(bulletPrefix);
-        if (line.contains(QLatin1Char('|'))) {
+        if (isTableRow) {
             QString trimmedPipe = line.trimmed();
             if (trimmedPipe.startsWith(QLatin1Char('|')))
                 trimmedPipe.remove(0, 1);
@@ -640,19 +1253,25 @@ QString cleanSpeechText(const QString &markdownOrText) {
                 trimmedPipe.chop(1);
             line = trimmedPipe.replace(QLatin1Char('|'), QStringLiteral(", "));
         }
-        line.replace(boldItalicStar, QStringLiteral("\\1"));
-        line.replace(boldItalicUnder, QStringLiteral("\\1"));
-        line.replace(boldStar, QStringLiteral("\\1"));
-        line.replace(boldUnder, QStringLiteral("\\1"));
-        line.replace(strikeRx, QStringLiteral("\\1"));
-        line.replace(italicStar, QStringLiteral("\\1"));
-        line.replace(italicUnder, QStringLiteral("\\1"));
+        if (line.contains(QLatin1Char('*'))) {
+            line = stripPairedDelimiter(line, QLatin1Char('*'), 3, false);
+            line = stripPairedDelimiter(line, QLatin1Char('*'), 2, false);
+            line = stripPairedDelimiter(line, QLatin1Char('*'), 1, false);
+        }
+        if (line.contains(QLatin1Char('_'))) {
+            line = stripPairedDelimiter(line, QLatin1Char('_'), 3, true);
+            line = stripPairedDelimiter(line, QLatin1Char('_'), 2, true);
+            line = stripPairedDelimiter(line, QLatin1Char('_'), 1, true);
+        }
+        if (line.contains(QLatin1Char('~')))
+            line = stripPairedDelimiter(line, QLatin1Char('~'), 2, false);
         line.remove(strayMarkers);
         line.replace(mdEscape, QStringLiteral("\\1"));
         line.replace(multiSpace, QStringLiteral(" "));
         line.replace(spaceBeforePunct, QStringLiteral("\\1"));
         line.replace(openParenSpace, QStringLiteral("\\1"));
         line.replace(closeParenSpace, QStringLiteral("\\1"));
+        line = restoreSavedCode(line, savedCode);
         line = line.trimmed();
         if (!line.isEmpty())
             cleanedLines.append(line);

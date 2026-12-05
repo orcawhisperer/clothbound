@@ -100,6 +100,7 @@ public:
     int sleepMinutes() const { return m_sleep->sleepMinutes(); }
     int sleepSecondsLeft() const { return m_sleep->sleepSecondsLeft(); }
     bool sleepFading() const { return m_sleep->isFading(); }
+    bool sleepVolumeManaged() const { return m_sleep->isFading() || m_sleep->isPausedRestore(); }
     bool sleepAtChapterEnd() const { return m_sleep->atChapterEnd(); }
     QString problem() const { return m_problem; }
     QString fallbackVoice() const { return m_fallbackVoice; }
@@ -199,13 +200,21 @@ private:
     void showSentenceForSample(int index, qint64 sample, int forceSentence = -1);
     void showSentenceAt(int sentence);
     int indexOfClip(int trackId) const {
+        if (m_current >= 0 && m_current < m_clips.size() && m_clips[m_current].id == trackId)
+            return m_current;
+        if (m_current + 1 >= 0 && m_current + 1 < m_clips.size() && m_clips[m_current + 1].id == trackId)
+            return m_current + 1;
         for (int i = 0; i < m_clips.size(); ++i)
             if (m_clips[i].id == trackId)
                 return i;
         return -1;
     }
     qint64 expectedSamples(const Clip &clip) const;
+    void invalidateTimeline() { m_timelineCache.valid = false; }
+    void ensureTimelineCache() const;
+    void pruneOldChapters();
     bool allRemainingComplete() const;
+    bool lookaheadComplete() const;
     void checkHeadStart();
     void setBuffering(bool buffering);
     void setProblem(const QString &problem);
@@ -310,4 +319,14 @@ private:
     QTimer m_directionsTimer;
     QTimer m_retryTimer;
     bool m_bookPlayerDirty = false;
+    struct ChapterTimelineCache {
+        bool valid = false;
+        int currentIndex = -1;
+        int currentClipId = -1;
+        qsizetype clipCount = 0;
+        qint64 samplesBeforeCurrent = 0;
+        qint64 currentClipSamples = 0;
+        qint64 chapterTotalSamples = 0;
+    };
+    mutable ChapterTimelineCache m_timelineCache;
 };

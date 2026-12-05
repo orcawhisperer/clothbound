@@ -1,6 +1,8 @@
 #include "audio/audiocache.h"
 
 #include "audio/speech.h"
+#include "formats/audiopcm.h"
+#include "formats/tsanhandoff.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -19,9 +21,8 @@
 #include <QThread>
 #include <QUrl>
 #include <QtConcurrent>
-#include <QtEndian>
+#include <cmath>
 #include <cstdio>
-#include <cstring>
 #include <memory>
 
 namespace {
@@ -30,84 +31,25 @@ constexpr int maxConcurrentDecodes = 4;
 constexpr int touchFlushMs = 5000;
 
 bool decodeWavPcm(const QByteArray &bytes, int targetSampleRate, QByteArray &outPcm) {
-    if (bytes.size() < 44 || targetSampleRate <= 0)
+    if (bytes.isEmpty() || targetSampleRate <= 0)
         return false;
-    const QByteArrayView view(bytes);
-    if (view.sliced(0, 4) != QByteArrayView("RIFF", 4) || view.sliced(8, 4) != QByteArrayView("WAVE", 4))
+    int wavRate = 0;
+    QByteArray pcm = AudioPcm::pcmFromWav(bytes, &wavRate, true);
+    if (pcm.isEmpty() || wavRate <= 0)
         return false;
-    bool fmtFound = false;
-    bool dataFound = false;
-    quint16 audioFmt = 0;
-    quint16 channels = 0;
-    quint32 wavRate = 0;
-    quint16 bitsPerSample = 0;
-    qint64 dataStart = 0;
-    qint64 dataLen = 0;
-
-    qint64 offset = 12;
-    while (offset + 8 <= bytes.size()) {
-        const char *tag = bytes.constData() + offset;
-        const quint32 chunkSize = qFromLittleEndian<quint32>(bytes.constData() + offset + 4);
-        const qint64 payloadOff = offset + 8;
-        const qint64 available = bytes.size() - payloadOff;
-        if (std::memcmp(tag, "fmt ", 4) == 0) {
-            if (chunkSize < 16 || available < 16)
-                return false;
-            audioFmt = qFromLittleEndian<quint16>(bytes.constData() + payloadOff);
-            channels = qFromLittleEndian<quint16>(bytes.constData() + payloadOff + 2);
-            wavRate = qFromLittleEndian<quint32>(bytes.constData() + payloadOff + 4);
-            bitsPerSample = qFromLittleEndian<quint16>(bytes.constData() + payloadOff + 14);
-            if (audioFmt != 1 || (channels != 1 && channels != 2) || wavRate == 0 || wavRate > 192000 ||
-                bitsPerSample != 16)
-                return false;
-            fmtFound = true;
-        } else if (std::memcmp(tag, "data", 4) == 0) {
-            dataStart = payloadOff;
-            dataLen = qMin<qint64>(chunkSize, available);
-            dataFound = true;
-            if (fmtFound)
-                break;
-        }
-        const qint64 padded = qint64(chunkSize) + (chunkSize & 1u);
-        if (padded > available)
-            break;
-        offset = payloadOff + padded;
-    }
-    if (!fmtFound || !dataFound)
+    if (wavRate != targetSampleRate)
+        pcm = AudioPcm::resamplePcm16(pcm, wavRate, targetSampleRate);
+    if (pcm.isEmpty())
         return false;
-    const int frameBytes = int(channels) * 2;
-    dataLen -= dataLen % frameBytes;
-    if (dataLen <= 0)
-        return false;
-
-    if (channels == 1 && int(wavRate) == targetSampleRate) {
-        outPcm = bytes.mid(dataStart, dataLen);
-        return true;
-    }
-
-    const qsizetype frames = qsizetype(dataLen / frameBytes);
-    QVector<float> samples(frames);
-    const auto *src = reinterpret_cast<const qint16 *>(bytes.constData() + dataStart);
-    if (channels == 1) {
-        for (qsizetype i = 0; i < frames; ++i)
-            samples[i] = float(qFromLittleEndian(src[i])) / 32768.0f;
-    } else {
-        for (qsizetype i = 0; i < frames; ++i) {
-            const float l = float(qFromLittleEndian(src[2 * i]));
-            const float r = float(qFromLittleEndian(src[2 * i + 1]));
-            samples[i] = (l + r) * (0.5f / 32768.0f);
-        }
-    }
-    if (int(wavRate) != targetSampleRate)
-        samples = Speech::resample(samples, int(wavRate), targetSampleRate);
-    outPcm = Speech::pcm16(samples);
-    return !outPcm.isEmpty();
+    outPcm = std::move(pcm);
+    return true;
 }
 }
 
 AudioCache::AudioCache(const QString &directory, const QString &databaseConnection, QObject *parent, qint64 capBytes)
     : QObject(parent), m_directory(directory), m_connection(databaseConnection), m_cap(capBytes),
       m_ffmpeg(QStandardPaths::findExecutable(QStringLiteral("ffmpeg"))) {
+    m_wavDecodePool.setMaxThreadCount(2);
     m_touchTimer.setSingleShot(true);
     m_touchTimer.setInterval(touchFlushMs);
     connect(&m_touchTimer, &QTimer::timeout, this, &AudioCache::flushTouches);
@@ -145,6 +87,17 @@ AudioCache::~AudioCache() {
         }
     }
     m_decodeProcesses.clear();
+    for (const QPointer<QProcess> &proc : std::as_const(m_dyingProcesses)) {
+        if (!proc)
+            continue;
+        proc->disconnect(this);
+        if (proc->state() != QProcess::NotRunning) {
+            proc->kill();
+            proc->waitForFinished(1000);
+        }
+    }
+    m_dyingProcesses.clear();
+    m_wavDecodePool.waitForDone();
     if (m_clearFuture.isRunning())
         m_clearFuture.waitForFinished();
     if (m_orphanFuture.isRunning())
@@ -152,6 +105,26 @@ AudioCache::~AudioCache() {
     for (const QString &trashDir : std::as_const(m_pendingTrash))
         QDir(trashDir).removeRecursively();
     m_pendingTrash.clear();
+}
+
+void AudioCache::killProcessAsync(QProcess *proc, const QString &partial) {
+    if (!proc)
+        return;
+    proc->disconnect(this);
+    if (proc->state() == QProcess::NotRunning) {
+        if (!partial.isEmpty())
+            QFile::remove(partial);
+        proc->deleteLater();
+        return;
+    }
+    m_dyingProcesses.append(proc);
+    connect(proc, &QProcess::finished, this, [this, proc, partial] {
+        m_dyingProcesses.removeAll(proc);
+        if (!partial.isEmpty())
+            QFile::remove(partial);
+        proc->deleteLater();
+    });
+    proc->kill();
 }
 
 void AudioCache::cleanupOrphanedTrash() {
@@ -218,30 +191,49 @@ bool AudioCache::migrate() {
                                      " bytes INTEGER NOT NULL, seconds REAL NOT NULL, used_at INTEGER NOT NULL)")) &&
            query.exec(QStringLiteral("CREATE TABLE IF NOT EXISTS narration_directions (key TEXT PRIMARY KEY,"
                                      " json TEXT NOT NULL, made_at INTEGER NOT NULL)")) &&
-           // Added later: where each sentence of a clip ends, when known.
-           (hasBoundaries() || query.exec(QStringLiteral("ALTER TABLE audio_clips ADD COLUMN boundaries TEXT NOT NULL DEFAULT ''"))) &&
-           query.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS audio_clips_used_at ON audio_clips (used_at)"));
+           // Added later: where each sentence of a clip ends, when known, and its sample rate.
+           (hasColumn(QStringLiteral("boundaries")) ||
+            query.exec(QStringLiteral("ALTER TABLE audio_clips ADD COLUMN boundaries TEXT NOT NULL DEFAULT ''"))) &&
+           (hasColumn(QStringLiteral("sample_rate")) ||
+            query.exec(QStringLiteral("ALTER TABLE audio_clips ADD COLUMN sample_rate INTEGER NOT NULL DEFAULT 24000"))) &&
+           query.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS audio_clips_used_at ON audio_clips (used_at)")) &&
+           query.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS narration_directions_made_at ON narration_directions (made_at)"));
 }
 
-bool AudioCache::hasBoundaries() const {
+bool AudioCache::hasColumn(const QString &column) const {
     QSqlQuery query(QSqlDatabase::database(m_connection));
     query.exec(QStringLiteral("PRAGMA table_info(audio_clips)"));
     while (query.next())
-        if (query.value(1).toString() == QStringLiteral("boundaries"))
+        if (query.value(1).toString() == column)
             return true;
     return false;
 }
 
-QList<qint64> AudioCache::boundaries(const QString &key) {
+QList<qint64> AudioCache::boundaries(const QString &key, int targetSampleRate) {
     Q_ASSERT(QThread::currentThread() == thread());
     QSqlQuery query(QSqlDatabase::database(m_connection));
-    query.prepare(QStringLiteral("SELECT boundaries FROM audio_clips WHERE key = ?"));
+    query.prepare(QStringLiteral("SELECT boundaries, sample_rate FROM audio_clips WHERE key = ?"));
     query.addBindValue(key);
     QList<qint64> result;
-    if (query.exec() && query.next())
-        for (const QString &part : query.value(0).toString().split(',', Qt::SkipEmptyParts))
-            result.append(part.toLongLong());
+    if (query.exec() && query.next()) {
+        const int storedRate = query.value(1).toInt();
+        const bool rescale = targetSampleRate > 0 && storedRate > 0 && storedRate != targetSampleRate;
+        for (const QString &part : query.value(0).toString().split(',', Qt::SkipEmptyParts)) {
+            qint64 b = part.toLongLong();
+            if (rescale)
+                b = qint64(std::llround(double(b) * double(targetSampleRate) / double(storedRate)));
+            result.append(b);
+        }
+    }
     return result;
+}
+
+int AudioCache::clipSampleRate(const QString &key) const {
+    Q_ASSERT(QThread::currentThread() == thread());
+    QSqlQuery query(QSqlDatabase::database(m_connection));
+    query.prepare(QStringLiteral("SELECT sample_rate FROM audio_clips WHERE key = ?"));
+    query.addBindValue(key);
+    return query.exec() && query.next() ? query.value(0).toInt() : 0;
 }
 
 QString AudioCache::directions(const QString &key) {
@@ -260,6 +252,37 @@ void AudioCache::storeDirections(const QString &key, const QString &json) {
     query.addBindValue(json);
     query.addBindValue(QDateTime::currentSecsSinceEpoch());
     query.exec();
+    evictDirections(key);
+}
+
+void AudioCache::evictDirections(const QString &keepKey) {
+    QSqlDatabase db = QSqlDatabase::database(m_connection);
+    if (!db.isOpen())
+        return;
+    const qint64 cutoff = QDateTime::currentSecsSinceEpoch() - m_directionsTtlSecs;
+    {
+        QSqlQuery expired(db);
+        expired.prepare(QStringLiteral("DELETE FROM narration_directions WHERE made_at < ? AND key != ?"));
+        expired.addBindValue(cutoff);
+        expired.addBindValue(keepKey);
+        expired.exec();
+    }
+    if (m_maxDirections <= 0)
+        return;
+    QSqlQuery cnt(db);
+    if (!cnt.exec(QStringLiteral("SELECT COUNT(*) FROM narration_directions")) || !cnt.next())
+        return;
+    const int total = cnt.value(0).toInt();
+    if (total <= m_maxDirections)
+        return;
+    const int toDrop = total - m_maxDirections;
+    QSqlQuery drop(db);
+    drop.prepare(QStringLiteral(
+        "DELETE FROM narration_directions WHERE key IN ("
+        "SELECT key FROM narration_directions WHERE key != ? ORDER BY made_at ASC LIMIT ?)"));
+    drop.addBindValue(keepKey);
+    drop.addBindValue(toDrop);
+    drop.exec();
 }
 
 QString AudioCache::keyFor(const QString &provider, const QString &model, const QString &voice, const QString &style,
@@ -338,18 +361,48 @@ void AudioCache::remove(const QString &key) {
     if (key.isEmpty())
         return;
     m_pendingTouches.remove(key);
+
+    // Cancel any queued or in-flight encode for this key so it cannot resurrect after removal.
+    bool cancelledEncode = false;
+    for (int i = int(m_encodeQueue.size()) - 1; i >= 0; --i) {
+        if (m_encodeQueue[i].key == key) {
+            m_encodeQueue.removeAt(i);
+            cancelledEncode = true;
+        }
+    }
+    QList<QProcess *> matchingProcs;
+    for (auto it = m_encodeKeys.cbegin(); it != m_encodeKeys.cend(); ++it)
+        if (it.value() == key)
+            matchingProcs.append(it.key());
+    for (QProcess *proc : matchingProcs) {
+        const QString partial = m_encodePartials.take(proc);
+        m_encodeKeys.remove(proc);
+        m_activeEncodeKeys.remove(key);
+        m_activeEncodes = qMax(0, m_activeEncodes - 1);
+        cancelledEncode = true;
+        killProcessAsync(proc, partial);
+    }
+
     QSqlDatabase db = QSqlDatabase::database(m_connection);
+    QString filePath;
     QSqlQuery query(db);
     query.prepare(QStringLiteral("SELECT file FROM audio_clips WHERE key = ?"));
     query.addBindValue(key);
     if (query.exec() && query.next())
-        QFile::remove(QDir(m_directory).filePath(query.value(0).toString()));
+        filePath = QDir(m_directory).filePath(query.value(0).toString());
+    // Delete the DB row before unlinking the file so a failed delete never orphans a DB pointer.
     QSqlQuery del(db);
     del.prepare(QStringLiteral("DELETE FROM audio_clips WHERE key = ?"));
     del.addBindValue(key);
-    del.exec();
+    if (del.exec() && !filePath.isEmpty())
+        QFile::remove(filePath);
     syncStats();
     emit changed();
+    if (cancelledEncode) {
+        pumpEncodes();
+        if (!hasPendingStores())
+            emit storesIdle();
+    }
 }
 
 bool AudioCache::isStoring(const QString &key) const {
@@ -367,19 +420,22 @@ bool AudioCache::hasPendingStores() const {
     return m_activeEncodes > 0 || !m_encodeQueue.isEmpty();
 }
 
-void AudioCache::indexClip(const QString &key, const QString &name, double seconds, const QString &joined) {
+void AudioCache::indexClip(const QString &key, const QString &name, double seconds, const QString &joined,
+                           int sampleRate) {
     const QString path = QDir(m_directory).filePath(name);
     QSqlQuery query(QSqlDatabase::database(m_connection));
-    query.prepare(QStringLiteral("INSERT OR REPLACE INTO audio_clips (key, file, bytes, seconds, used_at, boundaries)"
-                                 " VALUES (?, ?, ?, ?, ?, ?)"));
+    query.prepare(QStringLiteral("INSERT OR REPLACE INTO audio_clips"
+                                 " (key, file, bytes, seconds, used_at, boundaries, sample_rate)"
+                                 " VALUES (?, ?, ?, ?, ?, ?, ?)"));
     query.addBindValue(key);
     query.addBindValue(name);
     query.addBindValue(QFileInfo(path).size());
     query.addBindValue(seconds);
     query.addBindValue(QDateTime::currentSecsSinceEpoch());
     query.addBindValue(joined);
+    query.addBindValue(sampleRate > 0 ? sampleRate : 24000);
     query.exec();
-    evict();
+    evict(key);
     syncStats();
     emit stored(key);
     emit changed();
@@ -400,8 +456,9 @@ void AudioCache::store(const QString &key, const QByteArray &pcm, int sampleRate
         QDir().mkpath(m_directory);
         const QString name = key + QStringLiteral(".wav");
         QSaveFile file(QDir(m_directory).filePath(name));
-        if (file.open(QIODevice::WriteOnly) && file.write(Speech::wav(pcm, sampleRate)) >= 0 && file.commit())
-            indexClip(key, name, seconds, joined);
+        const QByteArray wav = AudioPcm::wavFromPcm16(pcm, sampleRate, 1);
+        if (!wav.isEmpty() && file.open(QIODevice::WriteOnly) && file.write(wav) == wav.size() && file.commit())
+            indexClip(key, name, seconds, joined, sampleRate);
         else
             emit storeFailed(key);
         if (!hasPendingStores())
@@ -451,8 +508,9 @@ void AudioCache::pumpEncodes() {
         const QString key = job.key;
         const double secs = job.seconds;
         const QString joined = job.joined;
+        const int rate = job.sampleRate;
         const quint64 clearGen = m_clearGen;
-        auto finish = [this, ffmpeg, partial, target, name, key, secs, joined, clearGen, handled](bool ok) {
+        auto finish = [this, ffmpeg, partial, target, name, key, secs, joined, rate, clearGen, handled](bool ok) {
             if (*handled)
                 return;
             *handled = true;
@@ -465,7 +523,7 @@ void AudioCache::pumpEncodes() {
                 QFile::remove(partial);
             } else if (ok && QFile::exists(partial)) {
                 if (Speech::atomicReplace(partial, target)) {
-                    indexClip(key, name, secs, joined);
+                    indexClip(key, name, secs, joined, rate);
                 } else {
                     QFile::remove(partial);
                     emit storeFailed(key);
@@ -514,11 +572,38 @@ void AudioCache::decode(const QString &file, int sampleRate, QObject *context,
         return;
     }
     if (file.endsWith(QStringLiteral(".wav"), Qt::CaseInsensitive)) {
-        QFile wav(file);
-        const QByteArray bytes = wav.open(QIODevice::ReadOnly) ? wav.readAll() : QByteArray();
-        QByteArray pcm;
-        const bool ok = decodeWavPcm(bytes, sampleRate, pcm);
-        defer(ok ? pcm : QByteArray(), ok);
+        const quint64 clearGen = m_clearGen;
+        m_activeDecodeFiles[file] += 1;
+        Clothbound::startPoolTask(&m_wavDecodePool, [this, file, sampleRate, guard, done = std::move(done), clearGen]() mutable {
+            QFile wav(file);
+            const QByteArray bytes = wav.open(QIODevice::ReadOnly) ? wav.readAll() : QByteArray();
+            QByteArray pcm;
+            const bool ok = decodeWavPcm(bytes, sampleRate, pcm);
+            QMetaObject::invokeMethod(
+                this,
+                [this, file, guard, done = std::move(done), pcm = std::move(pcm), ok, clearGen]() mutable {
+                    const int left = m_activeDecodeFiles.value(file) - 1;
+                    if (left <= 0)
+                        m_activeDecodeFiles.remove(file);
+                    else
+                        m_activeDecodeFiles[file] = left;
+                    if (!guard)
+                        return;
+                    const bool valid = ok && clearGen == m_clearGen;
+                    if (guard->thread() == QThread::currentThread()) {
+                        done(valid ? pcm : QByteArray(), valid);
+                    } else {
+                        QMetaObject::invokeMethod(
+                            guard.data(),
+                            [guard, done = std::move(done), pcm = std::move(pcm), valid] {
+                                if (guard)
+                                    done(valid ? pcm : QByteArray(), valid);
+                            },
+                            Qt::QueuedConnection);
+                    }
+                },
+                Qt::QueuedConnection);
+        });
         return;
     }
     if (m_ffmpeg.isEmpty()) {
@@ -535,17 +620,24 @@ void AudioCache::pumpDecodes() {
         if (job.context.isNull())
             continue;
         ++m_activeDecodes;
+        const QString file = job.file;
+        m_activeDecodeFiles[file] += 1;
         auto *ffmpeg = new QProcess(this);
         m_decodeProcesses.append(ffmpeg);
 
         auto handled = std::make_shared<bool>(false);
         const quint64 clearGen = m_clearGen;
-        auto finish = [this, ffmpeg, guard = job.context, done = std::move(job.done), clearGen, handled](bool ok,
-                                                                                                         QByteArray pcm) {
+        auto finish = [this, ffmpeg, file, guard = job.context, done = std::move(job.done), clearGen, handled](
+                          bool ok, QByteArray pcm) {
             if (*handled)
                 return;
             *handled = true;
             m_decodeProcesses.removeAll(ffmpeg);
+            const int left = m_activeDecodeFiles.value(file) - 1;
+            if (left <= 0)
+                m_activeDecodeFiles.remove(file);
+            else
+                m_activeDecodeFiles[file] = left;
             --m_activeDecodes;
             ffmpeg->deleteLater();
             const bool valid = ok && clearGen == m_clearGen;
@@ -612,7 +704,7 @@ void AudioCache::openAudiobookFolder() const {
     QDesktopServices::openUrl(QUrl::fromLocalFile(folder));
 }
 
-void AudioCache::evict() {
+void AudioCache::evict(const QString &keepKey) {
     flushTouches();
     QSqlDatabase db = QSqlDatabase::database(m_connection);
     QSqlQuery total(db);
@@ -620,26 +712,53 @@ void AudioCache::evict() {
     qint64 bytes = total.next() ? total.value(0).toLongLong() : 0;
     if (bytes <= m_cap)
         return;
+    QSet<QString> protectedKeys = m_activeEncodeKeys;
+    if (!keepKey.isEmpty())
+        protectedKeys.insert(keepKey);
+    for (const EncodeJob &job : std::as_const(m_encodeQueue))
+        protectedKeys.insert(job.key);
+
     // Down to nine tenths of the cap, so eviction doesn't run on every clip.
+    // Collect candidates first, delete DB rows transactionally, then unlink files.
     QSqlQuery oldest(db);
     oldest.exec(QStringLiteral("SELECT key, file, bytes FROM audio_clips ORDER BY used_at ASC"));
-    QStringList gone;
+    QList<QPair<QString, QString>> victims;
+    const QDir dir(m_directory);
     while (bytes > m_cap * 9 / 10 && oldest.next()) {
-        QFile::remove(QDir(m_directory).filePath(oldest.value(1).toString()));
+        const QString key = oldest.value(0).toString();
+        const QString filePath = dir.filePath(oldest.value(1).toString());
+        if (protectedKeys.contains(key) || m_activeDecodeFiles.contains(filePath))
+            continue;
         bytes -= oldest.value(2).toLongLong();
-        gone.append(oldest.value(0).toString());
+        victims.append({key, filePath});
     }
-    if (gone.isEmpty())
+    if (victims.isEmpty())
         return;
     const bool inTx = db.transaction();
     QSqlQuery remove(db);
     remove.prepare(QStringLiteral("DELETE FROM audio_clips WHERE key = ?"));
-    for (const QString &key : std::as_const(gone)) {
+    bool allDeleted = true;
+    for (const auto &[key, filePath] : std::as_const(victims)) {
+        Q_UNUSED(filePath);
         remove.addBindValue(key);
-        remove.exec();
+        if (!remove.exec()) {
+            allDeleted = false;
+            break;
+        }
     }
-    if (inTx)
-        db.commit();
+    if (inTx) {
+        if (allDeleted) {
+            allDeleted = db.commit();
+        } else {
+            db.rollback();
+        }
+    }
+    if (!allDeleted)
+        return;
+    for (const auto &[key, filePath] : std::as_const(victims)) {
+        Q_UNUSED(key);
+        QFile::remove(filePath);
+    }
 }
 
 void AudioCache::pumpTrash() {
@@ -677,14 +796,9 @@ void AudioCache::clear() {
     m_encodeKeys.clear();
     m_activeEncodeKeys.clear();
     m_activeEncodes = 0;
-    for (QProcess *proc : encodeProcs) {
-        proc->disconnect(this);
-        if (proc->state() != QProcess::NotRunning) {
-            proc->kill();
-            proc->waitForFinished(1000);
-        }
-        proc->deleteLater();
-    }
+    for (QProcess *proc : encodeProcs)
+        killProcessAsync(proc);
+    emit cleared();
     if (hadStores)
         emit storesIdle();
 

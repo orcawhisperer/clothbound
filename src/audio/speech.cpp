@@ -1,5 +1,7 @@
 #include "audio/speech.h"
 
+#include "formats/audiopcm.h"
+
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -189,9 +191,10 @@ QList<SpeechSentence> splitOverlongSentence(const SpeechSentence &rawSentence, i
 }
 
 namespace Speech {
-QList<SpeechBlock> parseBlocks(const QString &json) {
+QList<SpeechBlock> parseBlocks(const QJsonArray &array) {
     QList<SpeechBlock> blocks;
-    for (const auto &value : QJsonDocument::fromJson(json.toUtf8()).array()) {
+    blocks.reserve(array.size());
+    for (const auto &value : array) {
         const QJsonObject object = value.toObject();
         SpeechBlock block;
         block.start = object.value("start").toInteger();
@@ -203,6 +206,10 @@ QList<SpeechBlock> parseBlocks(const QString &json) {
         blocks.append(block);
     }
     return blocks;
+}
+
+QList<SpeechBlock> parseBlocks(const QString &json) {
+    return parseBlocks(QJsonDocument::fromJson(json.toUtf8()).array());
 }
 
 QList<SpeechSentence> sentences(const SpeechBlock &block) {
@@ -629,117 +636,13 @@ QList<QPair<double, double>> timeline(const SpeechClip &clip) {
     return spans;
 }
 
-QByteArray wav(const QByteArray &pcm, int sampleRate) {
-    QByteArray out;
-    out.reserve(44 + pcm.size());
-    auto put32 = [&out](quint32 v) {
-        const quint32 le = qToLittleEndian(v);
-        out.append(reinterpret_cast<const char *>(&le), 4);
-    };
-    auto put16 = [&out](quint16 v) {
-        const quint16 le = qToLittleEndian(v);
-        out.append(reinterpret_cast<const char *>(&le), 2);
-    };
-    out.append("RIFF");
-    put32(quint32(36 + pcm.size()));
-    out.append("WAVEfmt ");
-    put32(16);
-    put16(1);
-    put16(1);
-    put32(quint32(sampleRate));
-    put32(quint32(sampleRate * 2));
-    put16(2);
-    put16(16);
-    out.append("data");
-    put32(quint32(pcm.size()));
-    out.append(pcm);
-    return out;
-}
+QByteArray wav(const QByteArray &pcm, int sampleRate) { return AudioPcm::wavFromPcm16(pcm, sampleRate, 1); }
 
 QVector<float> resample(const QVector<float> &samples, int from, int to) {
-    if (from == to || from <= 0 || to <= 0 || samples.isEmpty())
-        return samples;
-    const qsizetype count = qsizetype(double(samples.size()) * to / from);
-    if (count <= 0)
-        return {};
-    QVector<float> out(count);
-    const double step = double(from) / double(to);
-    auto at = [&samples](qsizetype i) { return samples[qBound<qsizetype>(0, i, samples.size() - 1)]; };
-
-    if (from > to) {
-        // Downsampling: Blackman-windowed sinc low-pass anti-aliasing filter
-        // (cutoff = 0.45 * to / from cycles per input sample, 32 taps at 2:1)
-        // evaluated with exact double-precision angle-addition recurrences and
-        // unity DC gain normalization.
-        constexpr double kPi = 3.14159265358979323846;
-        const int halfWidth = std::clamp(int(std::ceil(8.0 * step)), 8, 32);
-        const double winRadius = double(halfWidth);
-        const double cutoff = 0.45 * double(to) / double(from);
-        const double omega = 2.0 * kPi * cutoff;
-        const double cosOmega = std::cos(omega);
-        const double sinOmega = std::sin(omega);
-        const double winStep = kPi / winRadius;
-        const double cosWinStep = std::cos(winStep);
-        const double sinWinStep = std::sin(winStep);
-
-        for (qsizetype n = 0; n < count; ++n) {
-            const double position = n * step;
-            const qsizetype center = qsizetype(std::floor(position));
-            const qsizetype kStart = center - halfWidth + 1;
-            const qsizetype kEnd = center + halfWidth;
-
-            const double d0 = double(kStart) - position;
-            double alpha = omega * d0;
-            double sinA = std::sin(alpha);
-            double cosA = std::cos(alpha);
-            const double beta0 = winStep * d0;
-            double sinB = std::sin(beta0);
-            double cosB = std::cos(beta0);
-
-            double sum = 0.0;
-            double weightSum = 0.0;
-            for (qsizetype k = kStart; k <= kEnd; ++k) {
-                const double sinc = (std::abs(alpha) < 1e-7) ? 1.0 : (sinA / alpha);
-                const double cos2B = 2.0 * cosB * cosB - 1.0;
-                const double win = 0.42 + 0.50 * cosB + 0.08 * cos2B;
-                const double w = sinc * win;
-                sum += w * double(at(k));
-                weightSum += w;
-
-                alpha += omega;
-                const double nextSinA = sinA * cosOmega + cosA * sinOmega;
-                const double nextCosA = cosA * cosOmega - sinA * sinOmega;
-                sinA = nextSinA;
-                cosA = nextCosA;
-
-                const double nextSinB = sinB * cosWinStep + cosB * sinWinStep;
-                const double nextCosB = cosB * cosWinStep - sinB * sinWinStep;
-                sinB = nextSinB;
-                cosB = nextCosB;
-            }
-            out[n] = (weightSum > 0.0) ? float(sum / weightSum) : 0.0f;
-        }
-        return out;
-    }
-
-    for (qsizetype n = 0; n < count; ++n) {
-        const double position = n * step;
-        const qsizetype i = qsizetype(position);
-        const float t = float(position - double(i));
-        // Catmull-Rom through the four samples around the point.
-        const float p0 = at(i - 1), p1 = at(i), p2 = at(i + 1), p3 = at(i + 2);
-        out[n] = p1 + 0.5f * t * (p2 - p0 + t * (2 * p0 - 5 * p1 + 4 * p2 - p3 + t * (3 * (p1 - p2) + p3 - p0)));
-    }
-    return out;
+    return AudioPcm::resample(samples, from, to);
 }
 
-QByteArray pcm16(const QVector<float> &samples) {
-    QByteArray out(samples.size() * 2, Qt::Uninitialized);
-    auto *to = reinterpret_cast<qint16 *>(out.data());
-    for (qsizetype n = 0; n < samples.size(); ++n)
-        to[n] = qToLittleEndian(qint16(std::clamp(std::lround(samples[n] * 32767.0f), -32768L, 32767L)));
-    return out;
-}
+QByteArray pcm16(const QVector<float> &samples) { return AudioPcm::floatToPcm16(samples); }
 }
 
 QString Speech::speakable(const QString &text) {

@@ -26,24 +26,62 @@ Download::Download(AiServices *ai, AudioCache *cache, Reader *reader, Narration 
     // The chapters come from the open book's pages, so a download cancels
     // cleanly when its book closes; what's made is kept for next time.
     connect(reader, &Reader::bookChanged, this, [this] {
-        if (m_active && m_reader->bookId() != m_bookId) {
-            cancel();
-            setProblem(tr("The download stopped when the book closed. What's made is kept; start it again to finish."));
+        if (m_reader->bookId() != m_bookId) {
+            const bool wasInProgress = m_active && !m_finished;
+            if (m_active || !m_plannedKeys.isEmpty() || m_finished) {
+                cancel();
+                if (wasInProgress)
+                    setProblem(
+                        tr("The download stopped when the book closed. What's made is kept; start it again to finish."));
+            }
         }
     });
     connect(cache, &AudioCache::stored, this, [this](const QString &key) {
-        if (m_storing.remove(key))
+        if (m_storingJobs.remove(key) > 0)
             checkFinished();
     });
     connect(cache, &AudioCache::storeFailed, this, [this](const QString &key) {
-        if (m_storing.remove(key) && m_active)
-            stopWith(tr("Couldn't save a clip to the audio cache."));
+        if (m_storingJobs.contains(key)) {
+            const Job job = m_storingJobs.take(key);
+            if (m_active && !m_finished) {
+                m_minutesReady = qMax(0.0, m_minutesReady - job.minutes);
+                m_queue.prepend(job);
+                emit progressChanged();
+                stopWith(tr("Couldn't save a clip to the audio cache."));
+            }
+        }
+    });
+    connect(cache, &AudioCache::cleared, this, [this] {
+        if (!m_active || m_finished)
+            return;
+        if (!m_storingJobs.isEmpty()) {
+            const auto pending = std::exchange(m_storingJobs, {});
+            for (auto it = pending.cbegin(); it != pending.cend(); ++it) {
+                m_minutesReady = qMax(0.0, m_minutesReady - it.value().minutes);
+                m_queue.prepend(it.value());
+            }
+            emit progressChanged();
+        }
+        stopWith(tr("The audio cache was cleared. Resume or start the download again to finish."));
     });
     connect(cache, &AudioCache::storesIdle, this, [this] {
-        if (!m_storing.isEmpty()) {
-            m_storing.clear();
-            checkFinished();
+        if (m_storingJobs.isEmpty())
+            return;
+        // Never treat clips wiped by AudioCache::clear() or remove() as stored:
+        // verify each key actually exists on disk, requeuing anything missing.
+        const auto pending = std::exchange(m_storingJobs, {});
+        bool requeuedAny = false;
+        for (auto it = pending.cbegin(); it != pending.cend(); ++it) {
+            if (m_cache->lookupPath(it.key()).isEmpty()) {
+                m_minutesReady = qMax(0.0, m_minutesReady - it.value().minutes);
+                m_queue.prepend(it.value());
+                requeuedAny = true;
+            }
         }
+        if (requeuedAny)
+            emit progressChanged();
+        else
+            checkFinished();
     });
     m_retry.setSingleShot(true);
     connect(&m_retry, &QTimer::timeout, this, [this] {
@@ -324,7 +362,7 @@ void Download::plan(int chapter, const QList<SpeechBlock> &blocks, const QMap<in
         if (!m_cache->lookupPath(job.key).isEmpty()) {
             m_minutesReady += job.minutes;  // heard or downloaded before
         } else if (m_cache->isStoring(job.key)) {
-            m_storing.insert(job.key);
+            m_storingJobs.insert(job.key, job);
             m_minutesReady += job.minutes;
         } else {
             m_queue.append(job);
@@ -349,7 +387,7 @@ void Download::pump() {
             continue;
         }
         if (m_cache->isStoring(job.key)) {
-            m_storing.insert(job.key);
+            m_storingJobs.insert(job.key, job);
             m_minutesReady += job.minutes;
             emit progressChanged();
             continue;
@@ -377,12 +415,12 @@ void Download::pump() {
             return;
         }
         Ai::Reply *reply = speaker->synthesize(request);
+        connect(reply, &Ai::Reply::finished, reply, &QObject::deleteLater);
         m_ai->track(reply, m_flex);
         m_replies.append(reply);
         m_inFlight.insert(reply, job);
         const quint64 session = m_session;
         connect(reply, &Ai::Reply::finished, this, [this, reply, job, session] {
-            reply->deleteLater();
             m_replies.removeAll(reply);
             m_inFlight.remove(reply);
             if (session != m_session)
@@ -403,7 +441,7 @@ void Download::made(const Job &job, Ai::Reply *reply) {
         failed(job, {Ai::Error::Server, tr("No audio came back for this passage.")});
         return;
     }
-    m_storing.insert(job.key);
+    m_storingJobs.insert(job.key, job);
     m_cache->store(job.key, reply->audio(), reply->sampleRate(), reply->boundaries());
     m_audioSeconds += reply->audio().size() / 2.0 / reply->sampleRate();
     m_minutesReady += job.minutes;
@@ -415,9 +453,11 @@ void Download::made(const Job &job, Ai::Reply *reply) {
 void Download::failed(Job job, const Ai::Error &error) {
     if (!m_active)
         return;
-    // Let go by a pause: made again on resuming.
+    // External cancellation (e.g. engine unloaded during voice pack removal):
+    // pause cleanly instead of silently stalling with running() == true.
     if (error.kind == Ai::Error::Cancelled) {
         m_queue.prepend(job);
+        stopWith(tr("The download was paused."));
         return;
     }
     job.tries += 1;
@@ -450,7 +490,7 @@ void Download::stopWith(const QString &problem) {
 
 void Download::checkFinished() {
     if (!m_active || m_finished || !m_queue.isEmpty() || !m_waiting.isEmpty() || !m_replan.isEmpty() ||
-        !m_storing.isEmpty() || m_nextChapter < m_chapters.size())
+        !m_storingJobs.isEmpty() || m_nextChapter < m_chapters.size())
         return;
     m_replies.removeAll(nullptr);
     if (!m_replies.isEmpty())
@@ -517,9 +557,10 @@ void Download::resume() {
 void Download::cancel() {
     Q_ASSERT(QThread::currentThread() == thread());
     ++m_session;
-    const bool was = m_active;
+    const bool was = m_active || !m_plannedKeys.isEmpty() || m_finished;
     m_active = false;
     m_paused = false;
+    m_bookId = 0;
     m_retry.stop();
     m_director->cancel();
     if (m_cast)
@@ -532,7 +573,8 @@ void Download::cancel() {
     m_queue.clear();
     m_waiting.clear();
     m_replan.clear();
-    m_storing.clear();
+    m_storingJobs.clear();
+    m_plannedKeys.clear();
     m_pdfMoods.clear();
     m_pendingCastBatches.clear();
     m_pendingDirectorBatches.clear();

@@ -34,8 +34,9 @@ public:
     QString problem() const { return m_problem; }
     QString saved() const { return m_saved; }
 
-    // The download's chapters, as an M4B in ~/Music/Clothbound.
-    Q_INVOKABLE void save();
+    // The download's chapters, as an M4B in ~/Music/Clothbound (or at an
+    // explicit XDG Portal target path when provided).
+    Q_INVOKABLE void save(const QString &targetPath = {});
     Q_INVOKABLE void cancel();
     // Opens the file manager highlighting the last saved M4B file.
     Q_INVOKABLE void revealSaved() const;
@@ -88,6 +89,7 @@ private:
     int m_prepTotal = 0;
     int m_prepDone = 0;
     bool m_cancelled = false;
+    quint64 m_tempSeq = 0;
     QByteArray m_stdoutBuf;
     std::unique_ptr<QTemporaryDir> m_work;
     QPointer<QProcess> m_ffmpeg;

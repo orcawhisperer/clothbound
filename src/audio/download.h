@@ -81,6 +81,7 @@ signals:
     void ready();
 
 private:
+    friend class ClothboundTests;
     struct Job {
         QString key;
         QString text;
@@ -123,9 +124,9 @@ private:
     bool m_local = false;
     QList<int> m_chapters;
     int m_nextChapter = 0;
-    QList<int> m_replan;      // chapters interrupted while planning, retried on resume
-    QSet<int> m_waiting;      // chapters whose blocks or direction are on their way
-    QSet<QString> m_storing;  // cache encodes still writing to disk
+    QList<int> m_replan;               // chapters interrupted while planning, retried on resume
+    QSet<int> m_waiting;               // chapters whose blocks or direction are on their way
+    QHash<QString, Job> m_storingJobs; // cache encodes still writing to disk
     QList<Job> m_queue;
     QMap<int, QStringList> m_plannedKeys;
     QHash<int, QMap<int, QString>> m_pdfMoods;

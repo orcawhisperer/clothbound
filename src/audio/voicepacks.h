@@ -126,6 +126,7 @@ signals:
     void aboutToRemove(const QString &packId);
 
 private:
+    friend class ClothboundTests;
     struct Voice {
         QString id;  // "builtin:kokoro:af_heart"
         QString pack;
@@ -174,6 +175,7 @@ private:
 
     QString m_directory;
     QString m_architecture;
+    bool m_customManifest = false;
     Pack m_engine;
     QHash<QString, Pack> m_packs;
     QList<Voice> m_voices;
@@ -200,8 +202,9 @@ private:
     QString m_problem;
     double m_megabytes = 0;
     QHash<QString, double> m_packMegabytes;
-    QFuture<QHash<QString, double>> m_measureFuture;
+    QList<QFuture<QHash<QString, double>>> m_measureFutures;
     quint64 m_measureGeneration = 0;
     QStringList m_pendingTrash;
-    QFuture<void> m_trashFuture;
+    QList<QFuture<void>> m_trashFutures;
+    QList<QFuture<QByteArray>> m_hashFutures;
 };

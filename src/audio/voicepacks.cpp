@@ -25,12 +25,126 @@
 #include <algorithm>
 #include <memory>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
 const QString installedMarker = QStringLiteral(".clothbound-installed");
 // Legacy sentinel accepted as a read fallback so pre-rebrand voice packs remain usable.
 const QString legacyInstalledMarker = QStringLiteral(".dogear-installed");
 constexpr int downloadTimeoutMs = 60000;
+constexpr qint64 downloadSizeSlackBytes = 64LL * 1024;
+constexpr qint64 downloadFallbackMaxBytes = 512LL * 1024 * 1024;
+
+template <typename T>
+void pruneFinishedFutures(QList<QFuture<T>> &futures) {
+    futures.removeIf([](const QFuture<T> &f) { return f.isFinished(); });
+}
+
+bool isValidPackDir(const QString &dir) {
+    if (dir.isEmpty() || dir.size() > 200)
+        return false;
+    if (dir == QLatin1String(".") || dir == QLatin1String("..") || dir.startsWith(QLatin1Char('.')))
+        return false;
+    for (const QChar c : dir) {
+        if (c == QLatin1Char('/') || c == QLatin1Char('\\') || c == QLatin1Char(':') || c.unicode() < 0x20 ||
+            c.unicode() == 0x7F)
+            return false;
+    }
+    return QDir::cleanPath(dir) == dir;
+}
+
+bool isSafeRelativeSubpath(const QString &rel) {
+    if (rel.isEmpty())
+        return true;
+    if (rel.startsWith(QLatin1Char('/')) || rel.startsWith(QLatin1Char('\\')))
+        return false;
+    for (const QChar c : rel)
+        if (c == QLatin1Char('\\') || c.unicode() < 0x20 || c.unicode() == 0x7F)
+            return false;
+    const QStringList parts = rel.split(QLatin1Char('/'), Qt::KeepEmptyParts);
+    for (const QString &part : parts)
+        if (part.isEmpty() || part == QLatin1String(".") || part == QLatin1String(".."))
+            return false;
+    return true;
+}
+
+bool isLoopbackHost(const QString &host) {
+    return host == QLatin1String("127.0.0.1") || host == QLatin1String("::1") ||
+           host.compare(QLatin1String("localhost"), Qt::CaseInsensitive) == 0;
+}
+
+bool isValidManifestUrl(const QUrl &url, bool customManifest) {
+    if (!url.isValid() || url.host().isEmpty())
+        return false;
+    const QString scheme = url.scheme().toLower();
+    if (scheme == QLatin1String("https"))
+        return true;
+    return customManifest && scheme == QLatin1String("http");
+}
+
+bool isAllowedDownloadUrl(const QUrl &url, bool customManifest) {
+    if (!url.isValid() || url.host().isEmpty())
+        return false;
+    const QString scheme = url.scheme().toLower();
+    if (scheme == QLatin1String("https"))
+        return true;
+    return customManifest && scheme == QLatin1String("http") && isLoopbackHost(url.host());
+}
+
+bool isWithinRoot(const QString &candidate, const QString &canonicalRoot) {
+    return candidate == canonicalRoot || candidate.startsWith(canonicalRoot + QLatin1Char('/'));
+}
+
+// Verifies every entry inside `extractedRoot` is a regular file, real directory, or
+// strictly contained relative symlink (zero escaping symlinks or special device files).
+bool verifyExtractedTreeSafe(const QString &extractedRoot) {
+    struct stat rootSt {};
+    const QByteArray nativeRoot = QFile::encodeName(extractedRoot);
+    if (::lstat(nativeRoot.constData(), &rootSt) != 0 || !S_ISDIR(rootSt.st_mode))
+        return false;
+    const QString canonicalRoot = QFileInfo(extractedRoot).canonicalFilePath();
+    if (canonicalRoot.isEmpty())
+        return false;
+
+    QDirIterator it(extractedRoot, QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
+                    QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString entryPath = it.next();
+        struct stat st {};
+        const QByteArray native = QFile::encodeName(entryPath);
+        if (::lstat(native.constData(), &st) != 0)
+            return false;
+        if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))
+            continue;
+        if (!S_ISLNK(st.st_mode))
+            return false;
+
+        QByteArray linkBuf(4096, '\0');
+        ssize_t len = ::readlink(native.constData(), linkBuf.data(), size_t(linkBuf.size()));
+        if (len <= 0 || len >= linkBuf.size())
+            return false;
+        linkBuf.truncate(int(len));
+        const QString rawTarget = QFile::decodeName(linkBuf);
+        if (rawTarget.isEmpty() || rawTarget.startsWith(QLatin1Char('/')))
+            return false;
+
+        const QString parentCanon = QFileInfo(QFileInfo(entryPath).absolutePath()).canonicalFilePath();
+        if (parentCanon.isEmpty() || !isWithinRoot(parentCanon, canonicalRoot))
+            return false;
+        const QString cleanedTarget = QDir::cleanPath(parentCanon + QLatin1Char('/') + rawTarget);
+        if (!isWithinRoot(cleanedTarget, canonicalRoot))
+            return false;
+
+        // If the symlink resolves to an existing entry, verify its fully resolved canonical target too.
+        const QFileInfo entryInfo(entryPath);
+        if (entryInfo.exists()) {
+            const QString canonTarget = entryInfo.canonicalFilePath();
+            if (canonTarget.isEmpty() || !isWithinRoot(canonTarget, canonicalRoot))
+                return false;
+        }
+    }
+    return true;
+}
 
 int gradeRank(const QString &grade) {
     static const QStringList order{"F+", "D-", "D", "D+", "C-", "C", "C+", "B-", "B", "B+", "A-", "A"};
@@ -82,7 +196,7 @@ QString curatedVoiceNote(const QString &voiceId) {
 
 VoicePacks::VoicePacks(const QString &directory, QObject *parent, const QString &architecture, const QByteArray &manifest)
     : QObject(parent), m_directory(directory), m_architecture(architecture.isEmpty() ? currentArchitecture() : architecture),
-      m_network(new QNetworkAccessManager(this)) {
+      m_customManifest(!manifest.isEmpty()), m_network(new QNetworkAccessManager(this)) {
     QByteArray json = manifest;
     if (json.isEmpty()) {
         QFile file(QStringLiteral(":/voices/packs.json"));
@@ -129,10 +243,18 @@ VoicePacks::~VoicePacks() {
     }
     if (m_part)
         m_part->close();
-    if (m_measureFuture.isRunning())
-        m_measureFuture.waitForFinished();
-    if (m_trashFuture.isRunning())
-        m_trashFuture.waitForFinished();
+    for (QFuture<QByteArray> &future : m_hashFutures)
+        if (future.isRunning())
+            future.waitForFinished();
+    m_hashFutures.clear();
+    for (QFuture<QHash<QString, double>> &future : m_measureFutures)
+        if (future.isRunning())
+            future.waitForFinished();
+    m_measureFutures.clear();
+    for (QFuture<void> &future : m_trashFutures)
+        if (future.isRunning())
+            future.waitForFinished();
+    m_trashFutures.clear();
     for (const QString &path : std::as_const(m_pendingTrash))
         QDir(path).removeRecursively();
     m_pendingTrash.clear();
@@ -192,20 +314,23 @@ void VoicePacks::scheduleTrashRemoval(const QString &path) {
 }
 
 void VoicePacks::pumpTrash() {
-    if (m_trashFuture.isRunning() || m_pendingTrash.isEmpty())
+    pruneFinishedFutures(m_trashFutures);
+    if (!m_trashFutures.isEmpty() || m_pendingTrash.isEmpty())
         return;
     const QStringList batch = std::exchange(m_pendingTrash, {});
     auto *watcher = new QFutureWatcher<void>(this);
     connect(watcher, &QFutureWatcher<void>::finished, this, [this, watcher] {
         watcher->deleteLater();
+        pruneFinishedFutures(m_trashFutures);
         if (!m_pendingTrash.isEmpty())
             pumpTrash();
     });
-    m_trashFuture = QtConcurrent::run([batch] {
+    QFuture<void> future = QtConcurrent::run([batch] {
         for (const QString &path : batch)
             QDir(path).removeRecursively();
     });
-    watcher->setFuture(m_trashFuture);
+    m_trashFutures.append(future);
+    watcher->setFuture(future);
 }
 
 QString VoicePacks::engineVersion() const { return QString::fromLatin1(SherpaOnnx::version); }
@@ -261,13 +386,15 @@ void VoicePacks::measureInstalledAsync() {
         recomputeMegabytes();
         emit changed();
     });
-    m_measureFuture = QtConcurrent::run([targets] {
+    pruneFinishedFutures(m_measureFutures);
+    QFuture<QHash<QString, double>> future = QtConcurrent::run([targets] {
         QHash<QString, double> sizes;
         for (const auto &[id, dir] : targets)
             sizes.insert(id, sizeOf(dir) / (1024.0 * 1024.0));
         return sizes;
     });
-    watcher->setFuture(m_measureFuture);
+    m_measureFutures.append(future);
+    watcher->setFuture(future);
 }
 
 QString VoicePacks::currentArchitecture() {
@@ -310,62 +437,81 @@ void VoicePacks::load(const QByteArray &manifest) {
     const QJsonObject root = QJsonDocument::fromJson(manifest).object();
     const QJsonObject engine = root.value("engine").toObject();
     const QJsonObject forHere = engine.value(m_architecture).toObject();
-    if (!forHere.isEmpty())
-        m_engine = {QStringLiteral("engine"), QStringLiteral("engine"), tr("Speech engine"),
-                    QUrl(forHere.value("url").toString()), forHere.value("size").toInteger(),
-                    forHere.value("sha256").toString().toLatin1(), forHere.value("dir").toString(),
-                    engine.value("license").toString()};
+    if (!forHere.isEmpty()) {
+        const QUrl url(forHere.value("url").toString());
+        const QString dir = forHere.value("dir").toString();
+        if (isValidPackDir(dir) && isValidManifestUrl(url, m_customManifest)) {
+            m_engine = {QStringLiteral("engine"), QStringLiteral("engine"), tr("Speech engine"), url,
+                        forHere.value("size").toInteger(), forHere.value("sha256").toString().trimmed().toLower().toLatin1(),
+                        dir, engine.value("license").toString()};
+        }
+    }
 
     const QJsonObject kokoro = root.value("kokoro").toObject();
     // Kokoro comes in the build that's quickest on this processor.
     const QJsonObject variant = kokoro.value("variants").toObject().value(m_architecture).toObject();
     if (!kokoro.isEmpty() && !variant.isEmpty()) {
-        const Pack pack{kokoro.value("id").toString(), QStringLiteral("kokoro"), kokoro.value("title").toString(),
-                        QUrl(variant.value("url").toString()), variant.value("size").toInteger(),
-                        variant.value("sha256").toString().toLatin1(), variant.value("dir").toString(),
-                        kokoro.value("license").toString()};
-        m_kokoroModel = variant.value("model").toString();
-        m_packs.insert(pack.id, pack);
-        const QJsonObject languages = kokoro.value("languages").toObject();
-        for (auto it = languages.begin(); it != languages.end(); ++it) {
-            const QJsonObject setup = it.value().toObject();
-            m_kokoroLanguages.insert(it.key(), {setup.value("lexicon").toString(), setup.value("lang").toString(),
-                                                setup.value("dict").toString()});
-        }
-        for (const auto &value : kokoro.value("voices").toArray()) {
-            const QJsonObject v = value.toObject();
-            Voice voice;
-            voice.id = QStringLiteral("builtin:kokoro:") + v.value("id").toString();
-            voice.pack = pack.id;
-            voice.name = v.value("name").toString();
-            voice.language = v.value("language").toString();
-            voice.gender = v.value("gender").toString();
-            voice.grade = v.value("grade").toString();
-            voice.recommended = v.value("recommended").toBool();
-            voice.speaker = v.value("speaker").toInt();
-            m_voices.append(voice);
+        const QUrl url(variant.value("url").toString());
+        const QString dir = variant.value("dir").toString();
+        const QString modelFile = variant.value("model").toString();
+        if (isValidPackDir(dir) && isValidManifestUrl(url, m_customManifest) && isSafeRelativeSubpath(modelFile)) {
+            const Pack pack{kokoro.value("id").toString(), QStringLiteral("kokoro"), kokoro.value("title").toString(),
+                            url, variant.value("size").toInteger(),
+                            variant.value("sha256").toString().trimmed().toLower().toLatin1(), dir,
+                            kokoro.value("license").toString()};
+            m_kokoroModel = modelFile;
+            m_packs.insert(pack.id, pack);
+            const QJsonObject languages = kokoro.value("languages").toObject();
+            for (auto it = languages.begin(); it != languages.end(); ++it) {
+                const QJsonObject setup = it.value().toObject();
+                const QString lex = setup.value("lexicon").toString();
+                const QString dict = setup.value("dict").toString();
+                if (!isSafeRelativeSubpath(lex) || !isSafeRelativeSubpath(dict))
+                    continue;
+                m_kokoroLanguages.insert(it.key(), {lex, setup.value("lang").toString(), dict});
+            }
+            for (const auto &value : kokoro.value("voices").toArray()) {
+                const QJsonObject v = value.toObject();
+                Voice voice;
+                voice.id = QStringLiteral("builtin:kokoro:") + v.value("id").toString();
+                voice.pack = pack.id;
+                voice.name = v.value("name").toString();
+                voice.language = v.value("language").toString();
+                voice.gender = v.value("gender").toString();
+                voice.grade = v.value("grade").toString();
+                voice.recommended = v.value("recommended").toBool();
+                voice.speaker = v.value("speaker").toInt();
+                m_voices.append(voice);
+            }
         }
     }
 
     // Pocket TTS: English voices made like a short recording.
     const QJsonObject pocket = root.value("pocket").toObject();
     if (!pocket.isEmpty()) {
-        const Pack pack{pocket.value("id").toString(), QStringLiteral("pocket"), pocket.value("title").toString(),
-                        QUrl(pocket.value("url").toString()), pocket.value("size").toInteger(),
-                        pocket.value("sha256").toString().toLatin1(), pocket.value("dir").toString(),
-                        pocket.value("license").toString()};
-        m_packs.insert(pack.id, pack);
-        for (const auto &value : pocket.value("voices").toArray()) {
-            const QJsonObject v = value.toObject();
-            Voice voice;
-            voice.id = QStringLiteral("builtin:pocket:") + v.value("id").toString();
-            voice.pack = pack.id;
-            voice.name = v.value("name").toString();
-            voice.language = v.value("language").toString();
-            voice.gender = v.value("gender").toString();
-            voice.recommended = v.value("recommended").toBool();
-            voice.reference = v.value("reference").toString();
-            m_voices.append(voice);
+        const QUrl url(pocket.value("url").toString());
+        const QString dir = pocket.value("dir").toString();
+        if (isValidPackDir(dir) && isValidManifestUrl(url, m_customManifest)) {
+            const Pack pack{pocket.value("id").toString(), QStringLiteral("pocket"), pocket.value("title").toString(),
+                            url, pocket.value("size").toInteger(),
+                            pocket.value("sha256").toString().trimmed().toLower().toLatin1(), dir,
+                            pocket.value("license").toString()};
+            m_packs.insert(pack.id, pack);
+            for (const auto &value : pocket.value("voices").toArray()) {
+                const QJsonObject v = value.toObject();
+                const QString ref = v.value("reference").toString();
+                if (!isSafeRelativeSubpath(ref))
+                    continue;
+                Voice voice;
+                voice.id = QStringLiteral("builtin:pocket:") + v.value("id").toString();
+                voice.pack = pack.id;
+                voice.name = v.value("name").toString();
+                voice.language = v.value("language").toString();
+                voice.gender = v.value("gender").toString();
+                voice.recommended = v.value("recommended").toBool();
+                voice.reference = ref;
+                m_voices.append(voice);
+            }
         }
     }
 
@@ -373,11 +519,16 @@ void VoicePacks::load(const QByteArray &manifest) {
     const QString piperLicense = piper.value("license").toString();
     for (const auto &value : piper.value("voices").toArray()) {
         const QJsonObject v = value.toObject();
+        const QUrl url(v.value("url").toString());
+        const QString dir = v.value("dir").toString();
+        const QString modelFile = v.value("model").toString();
+        if (!isValidPackDir(dir) || !isValidManifestUrl(url, m_customManifest) || !isSafeRelativeSubpath(modelFile))
+            continue;
         const QString language = v.value("language").toString();
         const Pack pack{QStringLiteral("piper:") + v.value("id").toString(), QStringLiteral("piper"),
                         QStringLiteral("%1 · %2").arg(v.value("name").toString(), QLocale(language).nativeLanguageName()),
-                        QUrl(v.value("url").toString()), v.value("size").toInteger(),
-                        v.value("sha256").toString().toLatin1(), v.value("dir").toString(), piperLicense};
+                        url, v.value("size").toInteger(),
+                        v.value("sha256").toString().trimmed().toLower().toLatin1(), dir, piperLicense};
         m_packs.insert(pack.id, pack);
         Voice voice;
         voice.id = QStringLiteral("builtin:piper:") + v.value("id").toString();
@@ -386,7 +537,7 @@ void VoicePacks::load(const QByteArray &manifest) {
         voice.language = language;
         voice.quality = v.value("quality").toString();
         voice.recommended = v.value("recommended").toBool();
-        voice.model = v.value("model").toString();
+        voice.model = modelFile;
         m_voices.append(voice);
     }
 }
@@ -694,7 +845,23 @@ double VoicePacks::progress() const {
 }
 
 QString VoicePacks::archivePath(const Pack &pack) const {
-    return QDir(m_directory).filePath(QStringLiteral(".downloads/") + pack.url.fileName());
+    const QByteArray raw = pack.sha256.trimmed().toLower();
+    bool validHex = !raw.isEmpty() && raw.size() <= 128;
+    if (validHex) {
+        for (char ch : raw) {
+            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) {
+                validHex = false;
+                break;
+            }
+        }
+    }
+    const QByteArray key =
+        validHex ? raw
+                 : QCryptographicHash::hash((pack.id + QLatin1Char('|') + pack.url.toString()).toUtf8(),
+                                            QCryptographicHash::Sha256)
+                       .toHex();
+    return QDir(m_directory).filePath(QStringLiteral(".downloads/") + QString::fromLatin1(key) +
+                                      QStringLiteral(".tar.bz2"));
 }
 
 void VoicePacks::next() {
@@ -717,6 +884,12 @@ void VoicePacks::next() {
 }
 
 void VoicePacks::download(const Pack &pack) {
+    if (!isValidPackDir(pack.dir) || !isAllowedDownloadUrl(pack.url, m_customManifest)) {
+        fail(tr("Refused to download %1 from an untrusted source.").arg(pack.title));
+        return;
+    }
+    const qint64 maxBytes =
+        (pack.size > 0) ? (pack.size + downloadSizeSlackBytes) : downloadFallbackMaxBytes;
     QDir().mkpath(QFileInfo(archivePath(pack)).absolutePath());
     delete m_part;
     m_part = new QFile(archivePath(pack) + QStringLiteral(".part"), this);
@@ -724,8 +897,12 @@ void VoicePacks::download(const Pack &pack) {
         fail(tr("Couldn't save the download of %1 in %2.").arg(pack.title, m_directory));
         return;
     }
-    // What came before is kept, and the rest asked for.
-    const qint64 had = m_part->size();
+    // What came before is kept (unless already oversized), and the rest asked for.
+    qint64 had = m_part->size();
+    if (had > maxBytes) {
+        m_part->resize(0);
+        had = 0;
+    }
     m_part->seek(had);
     QNetworkRequest request(pack.url);
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
@@ -737,7 +914,20 @@ void VoicePacks::download(const Pack &pack) {
     const quint64 gen = m_generation;
     auto started = std::make_shared<bool>(false);
     auto writeFailed = std::make_shared<bool>(false);
-    connect(reply, &QNetworkReply::readyRead, this, [this, reply, pack, had, gen, started, writeFailed] {
+    auto abortOversized = [this, reply, pack, writeFailed] {
+        *writeFailed = true;
+        if (m_download == reply)
+            m_download = nullptr;
+        const QString partName = m_part ? m_part->fileName() : QString();
+        if (m_part)
+            m_part->close();
+        if (!partName.isEmpty())
+            QFile::remove(partName);
+        reply->abort();
+        fail(tr("The download of %1 exceeded its expected size.").arg(pack.title));
+    };
+    connect(reply, &QNetworkReply::readyRead, this,
+            [this, reply, pack, had, maxBytes, gen, started, writeFailed, abortOversized] {
         if (gen != m_generation || reply != m_download || !m_part || !m_part->isOpen() || *writeFailed)
             return;
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -750,10 +940,24 @@ void VoicePacks::download(const Pack &pack) {
                 m_part->resize(0);
                 m_part->seek(0);
             }
+            const QVariant contentLenVar = reply->header(QNetworkRequest::ContentLengthHeader);
+            if (contentLenVar.isValid()) {
+                const qint64 contentLen = contentLenVar.toLongLong();
+                if (contentLen > 0 && m_part->pos() + contentLen > maxBytes) {
+                    abortOversized();
+                    return;
+                }
+            }
         }
         const QByteArray chunk = reply->readAll();
+        if (m_part->pos() + chunk.size() > maxBytes) {
+            abortOversized();
+            return;
+        }
         if (!chunk.isEmpty() && m_part->write(chunk) != chunk.size()) {
             *writeFailed = true;
+            if (m_download == reply)
+                m_download = nullptr;
             m_part->close();
             reply->abort();
             fail(tr("Couldn't write %1: %2").arg(pack.title, m_part->errorString()));
@@ -762,7 +966,8 @@ void VoicePacks::download(const Pack &pack) {
         m_currentBytes = m_part->pos();
         emit progressChanged();
     });
-    connect(reply, &QNetworkReply::finished, this, [this, reply, pack, had, gen, started, writeFailed] {
+    connect(reply, &QNetworkReply::finished, this,
+            [this, reply, pack, had, maxBytes, gen, started, writeFailed, abortOversized] {
         reply->deleteLater();
         if (gen != m_generation || reply != m_download)
             return;
@@ -777,6 +982,10 @@ void VoicePacks::download(const Pack &pack) {
                 }
             }
             const QByteArray chunk = reply->readAll();
+            if (m_part->pos() + chunk.size() > maxBytes) {
+                abortOversized();
+                return;
+            }
             if (!chunk.isEmpty() && m_part->write(chunk) != chunk.size()) {
                 *writeFailed = true;
                 m_part->close();
@@ -790,6 +999,11 @@ void VoicePacks::download(const Pack &pack) {
             m_part->close();
         if (*writeFailed || reply->error() == QNetworkReply::OperationCanceledError)
             return;
+        if (partSize > maxBytes) {
+            QFile::remove(partName);
+            fail(tr("The download of %1 exceeded its expected size.").arg(pack.title));
+            return;
+        }
         if (status == 416 && partSize < pack.size) {
             QFile::remove(partName);
             fail(tr("The download of %1 couldn't be resumed. Try again.").arg(pack.title));
@@ -813,16 +1027,23 @@ void VoicePacks::download(const Pack &pack) {
 }
 
 void VoicePacks::verifyAndUnpack(const Pack &pack, const QString &archive) {
+    if (!isValidPackDir(pack.dir) || !isAllowedDownloadUrl(pack.url, m_customManifest)) {
+        QFile::remove(archive);
+        fail(tr("Refused to unpack %1 due to an invalid package descriptor.").arg(pack.title));
+        return;
+    }
     m_unpacking = true;
     m_currentBytes = pack.size;
     emit progressChanged();
     const quint64 gen = m_generation;
     auto *watcher = new QFutureWatcher<QByteArray>(this);
     connect(watcher, &QFutureWatcher<QByteArray>::finished, this, [this, watcher, pack, archive, gen] {
+        const QByteArray digest = watcher->result();
         watcher->deleteLater();
+        pruneFinishedFutures(m_hashFutures);
         if (gen != m_generation)
             return;
-        if (watcher->result() != pack.sha256) {
+        if (digest != pack.sha256) {
             m_unpacking = false;
             QFile::remove(archive);
             fail(tr("The download of %1 didn't match its checksum, so it was set aside. Try again.").arg(pack.title));
@@ -886,6 +1107,12 @@ void VoicePacks::verifyAndUnpack(const Pack &pack, const QString &archive) {
                                  .arg(pack.title, QString::fromLocal8Bit(tar->readAllStandardError()).trimmed()));
                         return;
                     }
+                    if (!verifyExtractedTreeSafe(extracted)) {
+                        scheduleTrashRemoval(aside);
+                        QFile::remove(archive);
+                        fail(tr("%1 contained an unsafe link and was rejected.").arg(pack.title));
+                        return;
+                    }
                     // Write the sentinel before swapping into place so target is never half-installed.
                     QFile marker(extracted + QLatin1Char('/') + installedMarker);
                     const QByteArray markerData = pack.id.toUtf8() + ' ' + pack.sha256 + '\n';
@@ -937,16 +1164,20 @@ void VoicePacks::verifyAndUnpack(const Pack &pack, const QString &archive) {
                     next();
                 });
         tar->start(QStringLiteral("tar"),
-                   {QStringLiteral("--no-same-owner"), QStringLiteral("--no-same-permissions"),
-                    QStringLiteral("-xjf"), archive, QStringLiteral("-C"), aside, QStringLiteral("--")});
+                   {QStringLiteral("--force-local"), QStringLiteral("--no-same-owner"),
+                    QStringLiteral("--no-same-permissions"), QStringLiteral("-xjf"), archive,
+                    QStringLiteral("-C"), aside, QStringLiteral("--")});
     });
-    watcher->setFuture(QtConcurrent::run([archive] {
+    pruneFinishedFutures(m_hashFutures);
+    QFuture<QByteArray> future = QtConcurrent::run([archive] {
         QFile file(archive);
         QCryptographicHash hash(QCryptographicHash::Sha256);
         if (file.open(QIODevice::ReadOnly))
             hash.addData(&file);
         return hash.result().toHex();
-    }));
+    });
+    m_hashFutures.append(future);
+    watcher->setFuture(future);
 }
 
 void VoicePacks::fail(const QString &message) {
@@ -954,6 +1185,9 @@ void VoicePacks::fail(const QString &message) {
     m_waitingVoice.clear();
     m_currentTitle.clear();
     m_unpacking = false;
+    m_batchBytes = 0;
+    m_doneBytes = 0;
+    m_currentBytes = 0;
     m_problem = message;
     emit changed();
     emit progressChanged();
@@ -967,6 +1201,9 @@ void VoicePacks::cancel() {
     m_waitingVoice.clear();
     m_currentTitle.clear();
     m_unpacking = false;
+    m_batchBytes = 0;
+    m_doneBytes = 0;
+    m_currentBytes = 0;
     if (m_download)
         m_download->abort();  // what came is kept, for next time
     m_download = nullptr;
@@ -988,7 +1225,7 @@ void VoicePacks::remove(const QString &packId) {
     if (busy())
         return;
     const auto found = pack(packId);
-    if (!found || found->dir.isEmpty())
+    if (!found || !isValidPackDir(found->dir))
         return;
     const QString target = QDir(m_directory).filePath(found->dir);
     // Only ever inside Clothbound's own folder.

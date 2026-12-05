@@ -95,6 +95,15 @@ private:
         QString gender;
         bool home = true;  // in the narrator's accent
     };
+    struct PdfBatch {
+        int bookId = 0;
+        QString title;
+        int firstPage = 0;
+        int lastPage = 0;
+        QList<SpeechBlock> blocks;
+        QHash<int, QPair<int, int>> ranges;
+    };
+    const PdfBatch &cachedPdfBatch(int page) const;
     QString family() const;
     static bool voiceMatchesFamily(const QString &voice, const QString &family);
     static QString formatParagraphs(const QList<SpeechBlock> &blocks);
@@ -134,4 +143,5 @@ private:
     QHash<QString, QMap<QString, QString>> m_familyVoices;
     QMap<QString, QString> m_genders;
     QMap<QString, int> m_counts;
+    mutable std::optional<PdfBatch> m_pdfBatchCache;
 };

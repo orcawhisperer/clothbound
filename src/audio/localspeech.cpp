@@ -1,9 +1,9 @@
 #include "audio/localspeech.h"
-#include "ai/gemini.h"
-#include <QFile>
-
 #include "audio/sherpaonnx.h"
 #include "audio/speech.h"
+#include "formats/audiopcm.h"
+
+#include <QFile>
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
@@ -13,6 +13,13 @@
 #include <QTimer>
 #include <cmath>
 #include <cstring>
+
+extern "C" {
+// C-linkage progress callback trampoline for sherpa-onnx C API.
+static int32_t sherpaProgressTrampoline(const float *, int32_t, float, void *arg) {
+    return static_cast<const std::atomic_bool *>(arg)->load(std::memory_order_relaxed) ? 0 : 1;
+}
+}  // extern "C"
 
 namespace {
 constexpr int outputRate = 24000;
@@ -198,12 +205,21 @@ SherpaEngine::~SherpaEngine() { unload(); }
 
 void SherpaEngine::unload() {
     if (m_tts && m_destroy)
-        reinterpret_cast<SherpaOnnx::DestroyOfflineTts>(m_destroy)(m_tts);
+        m_destroy(m_tts);
     m_tts = nullptr;
     m_key.clear();
     m_rate = 0;
     m_reference.clear();
     m_referencePath.clear();
+    if (m_loaded) {
+        m_create = nullptr;
+        m_destroy = nullptr;
+        m_generate = nullptr;
+        m_free = nullptr;
+        m_rateOf = nullptr;
+        m_loaded = false;
+        m_library.unload();
+    }
 }
 
 QString SherpaEngine::load() {
@@ -220,13 +236,19 @@ QString SherpaEngine::load() {
         return QCoreApplication::translate("LocalSpeech", "The speech engine is a version Clothbound doesn't know (%1). Download the built-in voices again.")
             .arg(found);
     }
-    m_create = reinterpret_cast<void *>(m_library.resolve("SherpaOnnxCreateOfflineTts"));
-    m_destroy = reinterpret_cast<void *>(m_library.resolve("SherpaOnnxDestroyOfflineTts"));
-    m_generate = reinterpret_cast<void *>(m_library.resolve("SherpaOnnxOfflineTtsGenerateWithConfig"));
-    m_free = reinterpret_cast<void *>(m_library.resolve("SherpaOnnxDestroyOfflineTtsGeneratedAudio"));
-    m_rateOf = reinterpret_cast<void *>(m_library.resolve("SherpaOnnxOfflineTtsSampleRate"));
+    m_create = reinterpret_cast<SherpaOnnx::CreateOfflineTts>(m_library.resolve("SherpaOnnxCreateOfflineTts"));
+    m_destroy = reinterpret_cast<SherpaOnnx::DestroyOfflineTts>(m_library.resolve("SherpaOnnxDestroyOfflineTts"));
+    m_generate =
+        reinterpret_cast<SherpaOnnx::GenerateWithConfig>(m_library.resolve("SherpaOnnxOfflineTtsGenerateWithConfig"));
+    m_free = reinterpret_cast<SherpaOnnx::DestroyGeneratedAudio>(
+        m_library.resolve("SherpaOnnxDestroyOfflineTtsGeneratedAudio"));
+    m_rateOf = reinterpret_cast<SherpaOnnx::SampleRate>(m_library.resolve("SherpaOnnxOfflineTtsSampleRate"));
     if (!m_create || !m_destroy || !m_generate || !m_free || !m_rateOf) {
-        m_create = m_destroy = m_generate = m_free = m_rateOf = nullptr;
+        m_create = nullptr;
+        m_destroy = nullptr;
+        m_generate = nullptr;
+        m_free = nullptr;
+        m_rateOf = nullptr;
         m_library.unload();
         return QCoreApplication::translate("LocalSpeech", "The speech engine is incomplete. Download the built-in voices again.");
     }
@@ -241,13 +263,11 @@ QString SherpaEngine::prepare(const VoicePacks::Model &model) {
     if (model.kind == QStringLiteral("pocket") && model.reference != m_referencePath) {
         QFile wav(model.reference);
         int rate = 24000;
-        const QByteArray pcm = wav.open(QIODevice::ReadOnly) ? GeminiProvider::pcmFromWav(wav.readAll(), &rate) : QByteArray();
+        const QByteArray pcm =
+            wav.open(QIODevice::ReadOnly) ? AudioPcm::pcmFromWav(wav.readAll(), &rate, true) : QByteArray();
         if (pcm.isEmpty())
             return QCoreApplication::translate("LocalSpeech", "The voice couldn't be loaded; it may need downloading again.");
-        m_reference.resize(pcm.size() / 2);
-        const auto *data = reinterpret_cast<const qint16 *>(pcm.constData());
-        for (qsizetype i = 0; i < m_reference.size(); ++i)
-            m_reference[i] = data[i] / 32768.0f;
+        m_reference = AudioPcm::pcm16ToFloat(pcm);
         m_referenceRate = rate;
         m_referencePath = model.reference;
     } else if (model.kind != QStringLiteral("pocket")) {
@@ -257,7 +277,7 @@ QString SherpaEngine::prepare(const VoicePacks::Model &model) {
     if (m_tts && m_key == model.key)
         return {};
     if (m_tts) {
-        reinterpret_cast<SherpaOnnx::DestroyOfflineTts>(m_destroy)(m_tts);
+        m_destroy(m_tts);
         m_tts = nullptr;
         m_key.clear();
     }
@@ -301,10 +321,10 @@ QString SherpaEngine::prepare(const VoicePacks::Model &model) {
     config.model.provider = "cpu";
     config.max_num_sentences = 1;
     config.silence_scale = 0.2f;
-    m_tts = reinterpret_cast<SherpaOnnx::CreateOfflineTts>(m_create)(&config);
+    m_tts = m_create(&config);
     if (!m_tts)
         return QCoreApplication::translate("LocalSpeech", "The voice couldn't be loaded; it may need downloading again.");
-    m_rate = reinterpret_cast<SherpaOnnx::SampleRate>(m_rateOf)(m_tts);
+    m_rate = m_rateOf(m_tts);
     m_key = model.key;
     return {};
 }
@@ -323,19 +343,16 @@ QVector<float> SherpaEngine::speak(const QString &text, int speaker, const std::
         config.reference_sample_rate = m_referenceRate;
     }
     const QByteArray utf8 = text.toUtf8();
-    // Asked between pieces of work: stop when the listener has moved on.
-    SherpaOnnx::ProgressCallback keepGoing = [](const float *, int32_t, float, void *arg) -> int32_t {
-        return static_cast<const std::atomic_bool *>(arg)->load() ? 0 : 1;
-    };
-    const SherpaOnnx::GeneratedAudio *audio = reinterpret_cast<SherpaOnnx::GenerateWithConfig>(m_generate)(
-        m_tts, utf8.constData(), &config, keepGoing, const_cast<std::atomic_bool *>(&stop));
+    // Asked between pieces of work via extern "C" trampoline: stop when the listener has moved on.
+    const SherpaOnnx::GeneratedAudio *audio = m_generate(
+        m_tts, utf8.constData(), &config, &sherpaProgressTrampoline, const_cast<std::atomic_bool *>(&stop));
     QVector<float> samples;
     if (audio) {
         if (audio->samples && audio->n > 0)
             samples = QVector<float>(audio->samples, audio->samples + audio->n);
         if (audio->sample_rate > 0)
             m_rate = audio->sample_rate;
-        reinterpret_cast<SherpaOnnx::DestroyGeneratedAudio>(m_free)(audio);
+        m_free(audio);
     }
     return samples;
 }
@@ -382,8 +399,14 @@ void LocalSpeech::unloadEngine() {
     for (Ai::Reply *reply : findChildren<Ai::Reply *>())
         if (!reply->isFinished())
             reply->abort();
-    if (m_thread.isRunning())
-        QMetaObject::invokeMethod(m_worker, [worker = m_worker] { worker->unload(true); }, Qt::QueuedConnection);
+    if (m_thread.isRunning()) {
+        if (QThread::currentThread() == m_worker->thread()) {
+            m_worker->unload(true);
+        } else {
+            QMetaObject::invokeMethod(
+                m_worker, [worker = m_worker] { worker->unload(true); }, Qt::BlockingQueuedConnection);
+        }
+    }
 }
 
 void LocalSpeech::flushSpeeds() {
