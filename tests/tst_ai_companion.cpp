@@ -2356,10 +2356,12 @@ void ClothboundTests::fixAiMcpSseLocalModelsAndWavValidation() {
         QCOMPARE(bareCr.size(), 1);
         QCOMPARE(bareCr[0].data, QByteArray("cr-now"));
         QVERIFY(spec.feed("data: split\r").isEmpty());
-        QVERIFY(spec.feed("\n\r").isEmpty());
-        const auto splitCrlf = spec.feed("\n");
+        // Second '\r' immediately emits '\n' without stalling (after swallowing '\n' of first CRLF),
+        // dispatching the event on feed("\n\r"), while the final '\n' of the second CRLF is swallowed.
+        const auto splitCrlf = spec.feed("\n\r");
         QCOMPARE(splitCrlf.size(), 1);
         QCOMPARE(splitCrlf[0].data, QByteArray("split"));
+        QVERIFY(spec.feed("\n").isEmpty());
         QVERIFY(spec.feed("data: unterminated-eof").isEmpty());
         QVERIFY(spec.finish().isEmpty());
 
@@ -3080,17 +3082,20 @@ void ClothboundTests::w5AiMcpDagCompanionExtraction() {
         QCOMPARE(fetchRowId(2), qint64(-1));
         store.clearConversation(bookId);
 
-        // AFTER DELETE ON books trigger removes illustration rows and pruneOrphanPictures() unlinks orphaned files.
+        // AFTER DELETE ON books trigger removes illustration rows and pruneOrphanPictures() unlinks orphaned
+        // generated illustration files (`<bookId>-<ts>.png`) while preserving unrelated user files.
         const QString picDir = dir.filePath(QStringLiteral("ill_orphans"));
         QVERIFY(QDir().mkpath(picDir));
         const QString epubDelPath = dir.filePath(QStringLiteral("delbook.epub"));
         QVERIFY(TestBooks::write(epubDelPath, TestBooks::epub2(png(20, 20))));
         const int delBookId = library.addBookFile(epubDelPath);
         QVERIFY(delBookId > 0);
-        const QString trackedFile = picDir + QStringLiteral("/tracked.png");
-        const QString orphanFile = picDir + QStringLiteral("/orphan.png");
+        const QString trackedFile = picDir + QStringLiteral("/%1-1000.png").arg(delBookId);
+        const QString orphanFile = picDir + QStringLiteral("/999-2000.png");
+        const QString userFile = picDir + QStringLiteral("/user-notes.png");
         QVERIFY(TestBooks::write(trackedFile, png(16, 16)));
         QVERIFY(TestBooks::write(orphanFile, png(16, 16)));
+        QVERIFY(TestBooks::write(userFile, png(16, 16)));
 
         CompanionStore::PictureRecord delPic;
         delPic.bookId = delBookId;
@@ -3109,9 +3114,10 @@ void ClothboundTests::w5AiMcpDagCompanionExtraction() {
         QVERIFY(delQ.exec());
         QVERIFY(store.loadPictures(delBookId).isEmpty());
 
-        QVERIFY(store.pruneOrphanPictures(picDir) >= 2);
+        QCOMPARE(store.pruneOrphanPictures(picDir), 2);
         QVERIFY(!QFile::exists(trackedFile));
         QVERIFY(!QFile::exists(orphanFile));
+        QVERIFY(QFile::exists(userFile));
     }
 
     // 7. Companion & Illustrator: askEstimate() parity with checkBudget(), off-thread ask/whosWho, silent destructors.
@@ -3121,10 +3127,11 @@ void ClothboundTests::w5AiMcpDagCompanionExtraction() {
         QVERIFY(reader.openBook(bookId));
         reader.relocated({{"chapter", 1}, {"offset", 0}, {"end", 80}, {"page", 0}, {"pages", 1}});
 
+        qunsetenv("GEMINI_API_KEY");
         FakeServer aiSrv;
         GeminiProvider gemini(nullptr, aiSrv.endpoint());
-        gemini.setKey(QStringLiteral("est-key"));
         MemoryKeyStore keys;
+        QVERIFY(keys.save(QStringLiteral("gemini"), QStringLiteral("est-key")));
         AiServices services(&gemini, &keys, library.database().connectionName());
         LocalModels local;
         services.setLocalModels(&local);
@@ -3196,8 +3203,9 @@ void ClothboundTests::w5AiMcpDagCompanionExtraction() {
         {
             services.setPreset(QStringLiteral("cloud"));
             GeminiProvider hangGemini(nullptr, QStringLiteral("http://127.0.0.1:%1/v1beta").arg(hangServer.serverPort()));
-            hangGemini.setKey(QStringLiteral("hang-key"));
-            AiServices hangServices(&hangGemini, &keys, library.database().connectionName());
+            MemoryKeyStore hangKeys;
+            QVERIFY(hangKeys.save(QStringLiteral("gemini"), QStringLiteral("hang-key")));
+            AiServices hangServices(&hangGemini, &hangKeys, library.database().connectionName());
             hangServices.setBudget(10.0);
             const QString illDir = dir.filePath(QStringLiteral("ill_hang"));
             QVERIFY(QDir().mkpath(illDir));

@@ -1241,14 +1241,12 @@ QString extractLatexWithNonces(const QString &text, const QString &nonce, QStrin
             text[i + 1] != QLatin1Char('$') && !text[i + 1].isSpace()) {
             qsizetype j = i + 1;
             qsizetype close = -1;
-            bool sawUnescapedDollar = false;
             while (j < n) {
                 if (text[j] == QLatin1Char('\n') && j + 1 < n && text[j + 1] == QLatin1Char('\n'))
                     break;
                 if (text[j] == QLatin1Char('`'))
                     break;
                 if (text[j] == QLatin1Char('$') && !isPrecededByOddBackslashes(text, j)) {
-                    sawUnescapedDollar = true;
                     if (!text[j - 1].isSpace() &&
                         (j + 1 >= n || (!text[j + 1].isDigit() && text[j + 1] != QLatin1Char('$')))) {
                         close = j;
@@ -1258,7 +1256,7 @@ QString extractLatexWithNonces(const QString &text, const QString &nonce, QStrin
                 }
                 ++j;
             }
-            if (!sawUnescapedDollar)
+            if (close < 0)
                 noInlineDollarBefore = j;
             if (close > i + 1) {
                 const QString expr = text.mid(i + 1, close - (i + 1));

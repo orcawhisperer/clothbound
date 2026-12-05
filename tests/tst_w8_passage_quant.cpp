@@ -948,9 +948,9 @@ private slots:
                     const int topic = (ch % 5 == 0) ? ((baseTopic + ch) % kTopics) : baseTopic;
                     const QList<float> v = mixUnitVectors(topics[topic], randomGaussianUnit(rng, kDim), mixDist(rng));
                     const QByteArray q8 = PassageIndex::quantize(v);
-                    ins.addBindValue(b);
-                    ins.addBindValue(QStringLiteral("%1:0:100:p%2").arg(ch).arg(b));
-                    ins.addBindValue(q8);
+                    ins.bindValue(0, b);
+                    ins.bindValue(1, QStringLiteral("%1:0:100:p%2").arg(ch).arg(b));
+                    ins.bindValue(2, q8);
                     QVERIFY(ins.exec());
                     ground.push_back({b, ch, PassageIndex::dequantize(q8)});
                 }
