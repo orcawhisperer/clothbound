@@ -1,5 +1,8 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Templates as T
+import ClothboundCore
 
 // A thin track with the accent up to a round white knob.
 T.Slider {
@@ -24,10 +27,10 @@ T.Slider {
         color: "#ffffff"
         border.width: control.visualFocus ? 2 : 1
         border.color: control.visualFocus ? control.palette.highlight : Qt.rgba(0, 0, 0, 0.18)
-        scale: control.pressed && !theme.reducedMotion ? 1.1 : 1
+        scale: control.pressed && !AppTheme.reducedMotion ? 1.1 : 1
         Behavior on scale {
-            enabled: !theme.reducedMotion
-            NumberAnimation { duration: theme.reducedMotion ? 0 : 100 }
+            enabled: !AppTheme.reducedMotion
+            NumberAnimation { duration: AppTheme.reducedMotion ? 0 : 100 }
         }
     }
 

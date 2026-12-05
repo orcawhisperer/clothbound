@@ -1,6 +1,9 @@
+pragma ComponentBehavior: Bound
+
 import QtCore
 import QtQuick
 import QtQuick.Controls
+import ClothboundCore
 import "audio"
 import "components"
 import "library"
@@ -18,35 +21,48 @@ ApplicationWindow {
     minimumWidth: 720
     minimumHeight: 480
     visible: true
-    title: readerOpen ? reader.title + " — Clothbound" : "Clothbound"
-    color: theme.ground
+    title: readerOpen ? AppReader.title + " — Clothbound" : "Clothbound"
+    color: AppTheme.ground
 
-    // The Clothbound style reads these roles (see src/style/Clothbound/README.md);
+    // The Clothbound style reads these roles (see src/ui/style/Clothbound/README.md);
     // every control and popup in the window inherits them.
-    palette.window: theme.ground
-    palette.windowText: theme.ink1
-    palette.base: theme.fill
-    palette.alternateBase: theme.fillHover
-    palette.text: theme.ink1
-    palette.placeholderText: theme.ink4
-    palette.button: theme.fill
-    palette.buttonText: theme.ink1
-    palette.mid: theme.ink3
-    palette.midlight: theme.hairline
-    palette.dark: theme.separator
-    palette.light: theme.overlay
-    palette.shadow: theme.shadow
-    palette.highlight: theme.accent
-    palette.highlightedText: theme.accentForeground
-    palette.link: theme.accentInk
-    palette.linkVisited: theme.accentSoft
-    palette.toolTipBase: theme.overlay
-    palette.toolTipText: theme.ink1
+    palette.window: AppTheme.ground
+    palette.windowText: AppTheme.ink1
+    palette.base: AppTheme.fill
+    palette.alternateBase: AppTheme.fillHover
+    palette.text: AppTheme.ink1
+    palette.placeholderText: AppTheme.ink4
+    palette.button: AppTheme.fill
+    palette.buttonText: AppTheme.ink1
+    palette.mid: AppTheme.ink3
+    palette.midlight: AppTheme.hairline
+    palette.dark: AppTheme.separator
+    palette.light: AppTheme.overlay
+    palette.shadow: AppTheme.shadow
+    palette.highlight: AppTheme.accent
+    palette.highlightedText: AppTheme.accentForeground
+    palette.link: AppTheme.accentInk
+    palette.linkVisited: AppTheme.accentSoft
+    palette.toolTipBase: AppTheme.overlay
+    palette.toolTipText: AppTheme.ink1
 
     property bool geometryReady: false
     property var pendingJump: null
     property bool pendingListen: false
+    property bool pendingVoicesOffline: false
     property string pendingCompanionQuestion: ""
+
+    function focusItemIsEditable(item) {
+        if (!item)
+            return false
+        const ti = item as TextInput
+        if (ti)
+            return !ti.readOnly
+        const te = item as TextEdit
+        if (te)
+            return !te.readOnly
+        return false
+    }
 
     function saveWindowGeometry() {
         if (!geometryReady)
@@ -61,9 +77,9 @@ ApplicationWindow {
                 windowSettings.height = height
         }
     }
-    onWidthChanged: if (geometryReady && visibility === Window.Windowed) geometryTimer.restart()
-    onHeightChanged: if (geometryReady && visibility === Window.Windowed) geometryTimer.restart()
-    onVisibilityChanged: if (geometryReady) saveWindowGeometry()
+    onWidthChanged: if (win.geometryReady && win.visibility === Window.Windowed) geometryTimer.restart()
+    onHeightChanged: if (win.geometryReady && win.visibility === Window.Windowed) geometryTimer.restart()
+    onVisibilityChanged: if (win.geometryReady) win.saveWindowGeometry()
     Timer {
         id: geometryTimer
         interval: 250
@@ -74,20 +90,20 @@ ApplicationWindow {
         // Restore persisted library preferences.
         const validSorts = ["recent", "title", "author", "series", "added", "progress"]
         if (validSorts.indexOf(librarySettings.sortOrder) >= 0)
-            library.works.sortOrder = librarySettings.sortOrder
-        library.works.grouped = librarySettings.grouped
+            AppLibrary.works.sortOrder = librarySettings.sortOrder
+        AppLibrary.works.grouped = librarySettings.grouped
         if (librarySettings.viewMode === "list" || librarySettings.viewMode === "grid")
             libraryView.viewMode = librarySettings.viewMode
         libraryView.sidebarCollapsed = librarySettings.sidebarCollapsed
         if (windowSettings.maximized)
             win.visibility = Window.Maximized
-        geometryReady = true
+        win.geometryReady = true
     }
 
     function quitApp() {
         win.saveWindowGeometry()
-        if (narration.active)
-            narration.stop()
+        if (AppNarration.active)
+            AppNarration.stop()
         Qt.quit()
     }
 
@@ -103,32 +119,32 @@ ApplicationWindow {
         win.hide()
         if (!backgroundTold) {
             backgroundTold = true
-            desktop.notify(qsTr("Clothbound keeps reading"),
-                           qsTr("Click here, the tray icon, or open Clothbound again to bring the book back. Media keys still control the voice."),
-                           true)
+            AppDesktop.notify(qsTr("Clothbound keeps reading"),
+                              qsTr("Click here, the tray icon, or open Clothbound again to bring the book back. Media keys still control the voice."),
+                              true)
         }
     }
     function showAgain() {
-        instance.bringBack()
+        AppInstance.bringBack()
     }
     Connections {
-        target: desktop
-        function onClicked(token) { instance.bringBack(token) }
+        target: AppDesktop
+        function onClicked(token) { AppInstance.bringBack(token) }
     }
     property bool wasNarrationActive: false
     function applyDefaultSleep() {
         const pref = listenSettings.defaultSleep
         if (pref === "chapter")
-            narration.sleepAtEndOfChapter()
+            AppNarration.sleepAtEndOfChapter()
         else if (pref === "15" || pref === "30" || pref === "60")
-            narration.sleepIn(parseInt(pref, 10))
+            AppNarration.sleepIn(parseInt(pref, 10))
     }
     Connections {
-        target: narration
+        target: AppNarration
         function onStateChanged() {
-            const active = narration.active
+            const active = AppNarration.active
             if (active && !win.wasNarrationActive && listenSettings.defaultSleep !== "off"
-                && narration.sleepSecondsLeft <= 0 && !narration.sleepAtChapterEnd) {
+                && AppNarration.sleepSecondsLeft <= 0 && !AppNarration.sleepAtChapterEnd) {
                 win.applyDefaultSleep()
             }
             win.wasNarrationActive = active
@@ -139,26 +155,26 @@ ApplicationWindow {
         }
     }
     Binding {
-        target: trayIcon
+        target: AppTrayIcon
         property: "visible"
-        value: !win.visible && narration.active
+        value: !win.visible && AppNarration.active
     }
     Binding {
-        target: trayIcon
+        target: AppTrayIcon
         property: "playing"
-        value: narration.playing
+        value: AppNarration.playing
     }
     Binding {
-        target: trayIcon
+        target: AppTrayIcon
         property: "tooltip"
-        value: narration.active ? qsTr("Clothbound is reading %1").arg(reader.title) : "Clothbound"
+        value: AppNarration.active ? qsTr("Clothbound is reading %1").arg(AppReader.title) : "Clothbound"
     }
     Connections {
-        target: trayIcon
+        target: AppTrayIcon
         function onActivated() { win.showAgain() }
-        function onTogglePlayRequested() { narration.toggle() }
-        function onNextRequested() { narration.nextParagraph() }
-        function onPreviousRequested() { narration.previousParagraph() }
+        function onTogglePlayRequested() { AppNarration.toggle() }
+        function onNextRequested() { AppNarration.nextParagraph() }
+        function onPreviousRequested() { AppNarration.previousParagraph() }
         function onQuitRequested() { win.quitApp() }
     }
 
@@ -166,30 +182,45 @@ ApplicationWindow {
     // True when the user stepped back to the Library while narration stays
     // playing in the background (mini-player style): reader remains live underneath.
     property bool browsingLibrary: false
-    readonly property bool readerOpen: reader.open && !browsingLibrary
+    readonly property bool readerOpen: AppReader.open && !browsingLibrary
     // Letters are text while any editable field or command palette has focus, not global shortcuts.
-    readonly property bool typing: libraryView.typing || commandPalette.open
-                                   || (activeFocusItem !== null && activeFocusItem.cursorPosition !== undefined && !activeFocusItem.readOnly)
+    readonly property bool typing: libraryView.typing || commandPalette.open || win.focusItemIsEditable(win.activeFocusItem)
     readonly property bool overlayOpen: helpVisible || libraryView.menuOpen || settingsView.open || welcome.open
                                         || commandPalette.open || libraryView.foldersOpen || libraryView.statsOpen
                                         || libraryView.collectionDialogOpen || libraryView.addUrlOpen
                                         || libraryView.catalogsOpen
     readonly property bool libraryKeys: !readerOpen && !typing && !overlayOpen && !libraryView.detailsOpen
 
+    function confirmDeepLinkAdd(url) {
+        const target = String(url || "").trim()
+        if (target === "")
+            return
+        if (win.readerOpen)
+            win.closeBook()
+        if (settingsView.open)
+            settingsView.close()
+        if (welcome.open)
+            welcome.close()
+        if (commandPalette.open)
+            commandPalette.close()
+        win.helpVisible = false
+        libraryView.openAddUrl(target, true)
+    }
+
     function returnToPlayingBook() {
-        if (!reader.open)
+        if (!AppReader.open)
             return
         browsingLibrary = false
         readerLoader.active = true
-        if (readerLoader.item)
-            readerLoader.item.focusPage()
+        if (readerLoader.loadedReader)
+            readerLoader.loadedReader.focusPage()
     }
     function openBook(bookId) {
-        if (browsingLibrary && reader.open && reader.bookId === bookId) {
+        if (browsingLibrary && AppReader.open && AppReader.bookId === bookId) {
             returnToPlayingBook()
             return
         }
-        const book = library.book(bookId)
+        const book = AppLibrary.book(bookId)
         if (!book.id)
             return
         if (book.problem !== "") {
@@ -199,8 +230,8 @@ ApplicationWindow {
         browsingLibrary = false
         if (pendingJump && pendingJump.bookId !== bookId)
             pendingJump = null
-        if (!reader.openBook(bookId)) {
-            toast.show(reader.errorString())
+        if (!AppReader.openBook(bookId)) {
+            toast.show(AppReader.errorString())
             return
         }
         // The reading surface starts loading with the first book and then
@@ -210,86 +241,111 @@ ApplicationWindow {
     function closeBook() {
         pendingJump = null
         pendingListen = false
+        pendingVoicesOffline = false
         pendingCompanionQuestion = ""
-        const id = reader.bookId
-        if (narration.active && !browsingLibrary && reader.open) {
-            if (readerLoader.item && typeof readerLoader.item.leaveForLibrary === "function")
-                readerLoader.item.leaveForLibrary()
+        const id = AppReader.bookId
+        if (AppNarration.active && !browsingLibrary && AppReader.open) {
+            if (readerLoader.loadedReader && typeof readerLoader.loadedReader.leaveForLibrary === "function")
+                readerLoader.loadedReader.leaveForLibrary()
             browsingLibrary = true
             libraryView.select(id)
             libraryView.focusGrid()
             return
         }
         browsingLibrary = false
-        if (readerLoader.item)
-            readerLoader.item.closeBook()
-        reader.close()
+        if (readerLoader.loadedReader)
+            readerLoader.loadedReader.closeBook()
+        AppReader.close()
         libraryView.select(id)
     }
     function startReaderListening() {
-        if (!readerLoader.item)
+        const rdr = readerLoader.loadedReader
+        if (!rdr)
             return
-        if (typeof readerLoader.item.startListening === "function")
-            readerLoader.item.startListening()
-        else if (typeof readerLoader.item.listen === "function")
-            readerLoader.item.listen()
+        if (typeof rdr.startListening === "function")
+            rdr.startListening()
+        else if (typeof rdr.listen === "function")
+            rdr.listen()
     }
     function openBookAndListen(bookId) {
-        if (reader.open && reader.bookId === bookId && readerLoader.item) {
+        if (AppReader.open && AppReader.bookId === bookId && readerLoader.loadedReader) {
             browsingLibrary = false
             startReaderListening()
             return
         }
         pendingListen = true
         openBook(bookId)
-        if (!reader.open || reader.bookId !== bookId) {
+        if (!AppReader.open || AppReader.bookId !== bookId) {
             pendingListen = false
             return
         }
-        if (reader.format === "pdf")
+        if (AppReader.format === "pdf")
+            Qt.callLater(flushPendingReaderActions)
+    }
+    function openBookVoicesOffline(bookId) {
+        const targetId = bookId > 0 ? bookId : (AppReader.open ? AppReader.bookId : AppLibrary.lastOpenedBook())
+        if (targetId <= 0)
+            return
+        if (AppReader.open && AppReader.bookId === targetId && readerLoader.loadedReader) {
+            browsingLibrary = false
+            readerLoader.loadedReader.showVoices(true)
+            return
+        }
+        pendingVoicesOffline = true
+        openBook(targetId)
+        if (!AppReader.open || AppReader.bookId !== targetId) {
+            pendingVoicesOffline = false
+            return
+        }
+        if (AppReader.format === "pdf")
             Qt.callLater(flushPendingReaderActions)
     }
     function askCompanion(question) {
         const q = (question || "").trim()
         if (q === "")
             return
-        const targetId = reader.open ? reader.bookId : library.lastOpenedBook()
+        const targetId = AppReader.open ? AppReader.bookId : AppLibrary.lastOpenedBook()
         if (targetId <= 0)
             return
-        if (reader.open && reader.bookId === targetId && readerLoader.item) {
+        if (AppReader.open && AppReader.bookId === targetId && readerLoader.loadedReader) {
             browsingLibrary = false
-            if (typeof readerLoader.item.askCompanion === "function") {
-                readerLoader.item.askCompanion(q)
+            if (typeof readerLoader.loadedReader.askCompanion === "function") {
+                readerLoader.loadedReader.askCompanion(q)
             } else {
-                readerLoader.item.showCompanion("ask")
-                companion.ask(q)
+                readerLoader.loadedReader.showCompanion("ask", false)
+                AppCompanion.ask(q)
             }
             return
         }
         pendingCompanionQuestion = q
         openBook(targetId)
-        if (!reader.open || reader.bookId !== targetId) {
+        if (!AppReader.open || AppReader.bookId !== targetId) {
             pendingCompanionQuestion = ""
             return
         }
-        if (reader.format === "pdf")
+        if (AppReader.format === "pdf")
             Qt.callLater(flushPendingReaderActions)
     }
     function flushPendingReaderActions() {
-        if (!reader.open || !readerLoader.item)
+        const rdr = readerLoader.loadedReader
+        if (!AppReader.open || !rdr)
             return
         if (pendingListen) {
             pendingListen = false
             startReaderListening()
         }
+        if (pendingVoicesOffline) {
+            pendingVoicesOffline = false
+            rdr.showVoices(true)
+        }
         if (pendingCompanionQuestion !== "") {
             const q = pendingCompanionQuestion
             pendingCompanionQuestion = ""
-            if (typeof readerLoader.item.askCompanion === "function") {
-                readerLoader.item.askCompanion(q)
+            if (typeof rdr.askCompanion === "function") {
+                rdr.askCompanion(q)
             } else {
-                readerLoader.item.showCompanion("ask")
-                companion.ask(q)
+                rdr.showCompanion("ask", false)
+                AppCompanion.ask(q)
             }
         }
     }
@@ -297,18 +353,18 @@ ApplicationWindow {
         visibility = visibility === Window.FullScreen ? Window.Windowed : Window.FullScreen
     }
     function jumpToMark(bookId, chapter, offset) {
-        if (reader.open && reader.bookId === bookId && readerLoader.item) {
+        if (AppReader.open && AppReader.bookId === bookId && readerLoader.loadedReader) {
             browsingLibrary = false
-            readerLoader.item.goTo({ chapter: chapter, offset: offset, instant: true })
+            readerLoader.loadedReader.goTo({ chapter: chapter, offset: offset, instant: true })
             return
         }
         pendingJump = { bookId: bookId, chapter: chapter, offset: offset }
         openBook(bookId)
-        if (!reader.open || reader.bookId !== bookId) {
+        if (!AppReader.open || AppReader.bookId !== bookId) {
             pendingJump = null
             return
         }
-        if (reader.format === "pdf") {
+        if (AppReader.format === "pdf") {
             Qt.callLater(flushPendingJump)
         }
     }
@@ -317,23 +373,24 @@ ApplicationWindow {
             return
         const targetChapter = Math.max(0, chapter || 0)
         const cleanQuote = (quote || "").replace(/\u2026+$/, "").replace(/\s+/g, " ").trim()
-        if (reader.open && reader.bookId === bookId && readerLoader.item) {
+        if (AppReader.open && AppReader.bookId === bookId && readerLoader.loadedReader) {
             browsingLibrary = false
             applyJump({ bookId: bookId, chapter: targetChapter, offset: 0, quote: cleanQuote })
             return
         }
         pendingJump = { bookId: bookId, chapter: targetChapter, offset: 0, quote: cleanQuote }
         openBook(bookId)
-        if (!reader.open || reader.bookId !== bookId) {
+        if (!AppReader.open || AppReader.bookId !== bookId) {
             pendingJump = null
             return
         }
-        if (reader.format === "pdf") {
+        if (AppReader.format === "pdf") {
             Qt.callLater(flushPendingJump)
         }
     }
     function applyJump(target) {
-        if (!target || !reader.open || !readerLoader.item)
+        const rdr = readerLoader.loadedReader
+        if (!target || !AppReader.open || !rdr)
             return
         const chapter = Math.max(0, target.chapter || 0)
         const offset = Math.max(0, target.offset || 0)
@@ -341,8 +398,8 @@ ApplicationWindow {
         const place = { chapter: chapter, offset: offset, instant: true }
         if (quote !== "") {
             place.snippet = quote.slice(0, 64)
-            if (reader.format === "pdf") {
-                const pageText = reader.pdfPageText(chapter)
+            if (AppReader.format === "pdf") {
+                const pageText = AppReader.pdfPageText(chapter)
                 const findQuoteSpan = (needle) => {
                     if (!needle || needle.length < 4 || !pageText)
                         return null
@@ -351,18 +408,18 @@ ApplicationWindow {
                     return match ? { chapter: chapter, start: match.index, end: match.index + match[0].length } : null
                 }
                 const hit = findQuoteSpan(quote.slice(0, 64)) || findQuoteSpan(quote.slice(0, 28))
-                readerLoader.item.goTo(place)
+                rdr.goTo(place)
                 if (hit) {
-                    readerLoader.item.js("clothbound.found(" + JSON.stringify([hit]) + "," + JSON.stringify(hit) + ")")
-                    readerLoader.item.foundChapter = chapter
+                    rdr.js("clothbound.found(" + JSON.stringify([hit]) + "," + JSON.stringify(hit) + ")")
+                    rdr.foundChapter = chapter
                 }
                 return
             }
         }
-        readerLoader.item.goTo(place)
+        rdr.goTo(place)
     }
     function flushPendingJump() {
-        if (!pendingJump || !reader.open || reader.bookId !== pendingJump.bookId || !readerLoader.item)
+        if (!pendingJump || !AppReader.open || AppReader.bookId !== pendingJump.bookId || !readerLoader.loadedReader)
             return
         const target = pendingJump
         pendingJump = null
@@ -370,13 +427,13 @@ ApplicationWindow {
     }
     function runPaletteAction(actionId) {
         if (actionId === "add-folder") {
-            picker.chooseFolders()
+            AppPicker.chooseFolders()
         } else if (actionId === "add-books") {
-            picker.chooseBooks()
+            AppPicker.chooseBooks()
         } else if (actionId === "add-url") {
             if (readerOpen)
                 closeBook()
-            libraryView.openAddUrl()
+            libraryView.openAddUrl("", false)
         } else if (actionId === "browse-catalogs") {
             if (readerOpen)
                 closeBook()
@@ -386,7 +443,7 @@ ApplicationWindow {
                 closeBook()
             libraryView.openFolders()
         } else if (actionId === "rescan") {
-            library.rescan()
+            AppLibrary.rescan()
             toast.show(qsTr("Scanning library…"))
         } else if (actionId === "stats") {
             if (readerOpen)
@@ -402,24 +459,26 @@ ApplicationWindow {
             if (!readerOpen)
                 libraryView.toggleGrouping()
         } else if (actionId === "continue-reading") {
-            const last = library.lastOpenedBook()
+            const last = AppLibrary.lastOpenedBook()
             if (last > 0)
                 openBook(last)
         } else if (actionId === "listen") {
-            if (readerOpen && readerLoader.item) {
-                readerLoader.item.listen()
+            if (readerOpen && readerLoader.loadedReader) {
+                readerLoader.loadedReader.listen()
             } else {
-                const last = library.lastOpenedBook()
+                const last = AppLibrary.lastOpenedBook()
                 if (last > 0)
                     openBookAndListen(last)
             }
+        } else if (actionId === "download-offline" || actionId === "export-m4b") {
+            openBookVoicesOffline(0)
         } else if (actionId === "toggle-theme") {
-            if (readerOpen && readerLoader.item) {
-                readerLoader.item.cycleTheme()
+            if (readerOpen && readerLoader.loadedReader) {
+                readerLoader.loadedReader.cycleTheme()
             } else {
                 const order = Themes.order
                 readingSettings.theme = order[(order.indexOf(readingSettings.theme) + 1) % order.length]
-                toast.show(qsTr("%1 theme").arg(Themes.name(readingSettings.theme)))
+                toast.show(qsTr("%1 theme").arg(Themes.name(readingSettings.theme, AppTheme.omarchyAvailable)))
             }
         } else if (actionId === "settings") {
             settingsView.open ? settingsView.close() : settingsView.show()
@@ -431,44 +490,42 @@ ApplicationWindow {
             helpVisible = !helpVisible
         } else if (actionId === "quit") {
             win.quitApp()
-        } else if (readerOpen && readerLoader.item) {
+        } else if (readerOpen && readerLoader.loadedReader) {
+            const rdr = readerLoader.loadedReader
             if (actionId === "search-book") {
-                readerLoader.item.searchBar.show()
+                rdr.searchBar.show()
             } else if (actionId === "go-to") {
-                Qt.callLater(() => { if (readerLoader.item) readerLoader.item.pageKey("g", 0) })
+                Qt.callLater(() => { if (readerLoader.loadedReader) readerLoader.loadedReader.pageKey("g", 0) })
             } else if (actionId === "contents") {
-                readerLoader.item.showContents()
+                rdr.showContents()
             } else if (actionId === "appearance") {
-                readerLoader.item.showAppearance()
+                rdr.showAppearance()
             } else if (actionId === "pdf-fit-page") {
-                readerLoader.item.setPdfFit("page", true)
+                rdr.setPdfFit("page", true)
             } else if (actionId === "pdf-fit-width") {
-                readerLoader.item.setPdfFit("width", true)
+                rdr.setPdfFit("width", true)
             } else if (actionId === "pdf-fit-actual") {
-                readerLoader.item.setPdfFit("actual", true)
+                rdr.setPdfFit("actual", true)
             } else if (actionId === "marks") {
-                readerLoader.item.showMarks()
+                rdr.showMarks()
             } else if (actionId === "bookmark") {
-                readerLoader.item.toggleBookmark()
+                rdr.toggleBookmark()
             } else if (actionId === "companion-ask") {
-                readerLoader.item.showCompanion("ask", true)
+                rdr.showCompanion("ask", true)
             } else if (actionId === "companion-prev") {
-                readerLoader.item.showCompanion("recap")
-                if (companion.feature !== "recap" || companion.problem !== "")
-                    companion.recap()
+                rdr.showCompanion("recap", false)
+                if (AppCompanion.feature !== "recap" || AppCompanion.problem !== "")
+                    AppCompanion.recap()
             } else if (actionId === "companion-people") {
-                readerLoader.item.showCompanion("whoswho")
-                companion.whosWho()
+                rdr.showCompanion("whoswho", false)
+                AppCompanion.whosWho()
             } else if (actionId === "voices") {
-                readerLoader.item.showVoices()
+                rdr.showVoices(false)
             } else if (actionId === "export-notes-file") {
-                const saved = marks.exportMarkdownToFile("", reader.title, reader.author, "obsidian")
-                if (saved !== "")
-                    toast.show(qsTr("Saved notes to %1").arg(saved))
-                else
-                    toast.show(qsTr("Could not save notes"))
+                const safeTitle = (AppReader.title || "notes").replace(/[\/\\:*?"<>|]/g, "_").trim() || "notes"
+                AppPicker.chooseSaveFile(qsTr("Export notes"), safeTitle + ".md", qsTr("Markdown"), ["*.md"], "palette-export-notes")
             } else if (actionId === "copy-notes") {
-                reader.copyText(marks.markdown(reader.title, reader.author))
+                AppReader.copyText(AppMarks.markdown(AppReader.title, AppReader.author))
                 toast.show(qsTr("Your marks are copied"))
             } else if (actionId === "close-book") {
                 closeBook()
@@ -477,16 +534,16 @@ ApplicationWindow {
     }
 
     Connections {
-        target: reader
+        target: AppReader
         function onLocationChanged() {
-            if (win.pendingJump && reader.relocationSeq > 0)
+            if (win.pendingJump && AppReader.relocationSeq > 0)
                 win.flushPendingJump()
-            if ((win.pendingListen || win.pendingCompanionQuestion !== "") && reader.relocationSeq > 0)
+            if ((win.pendingListen || win.pendingVoicesOffline || win.pendingCompanionQuestion !== "") && AppReader.relocationSeq > 0)
                 win.flushPendingReaderActions()
         }
     }
     Connections {
-        target: companion
+        target: AppCompanion
         function onOpenBookPassage(bookId, chapter, quote) {
             win.openBookPassage(bookId, chapter, quote)
         }
@@ -501,7 +558,7 @@ ApplicationWindow {
                    : commandPalette.show()
     }
     Shortcut { sequence: "?"; context: Qt.ApplicationShortcut; enabled: !win.typing; onActivated: win.helpVisible = !win.helpVisible }
-    Shortcut { sequence: "Q"; context: Qt.ApplicationShortcut; enabled: !win.typing; onActivated: win.quitApp() }
+    Shortcut { sequence: "Q"; context: Qt.ApplicationShortcut; enabled: !win.typing && !win.overlayOpen; onActivated: win.quitApp() }
     Shortcut { sequence: "Ctrl+Q"; context: Qt.ApplicationShortcut; onActivated: win.quitApp() }
     Shortcut { sequence: "Ctrl+W"; context: Qt.ApplicationShortcut; onActivated: win.close() }
     Shortcut { sequences: ["F", "F11"]; context: Qt.ApplicationShortcut; enabled: !win.typing; onActivated: win.toggleFullScreen() }
@@ -544,7 +601,7 @@ ApplicationWindow {
             } else {
                 if (win.readerOpen)
                     win.closeBook()
-                libraryView.openAddUrl()
+                libraryView.openAddUrl("", false)
             }
         }
     }
@@ -571,24 +628,24 @@ ApplicationWindow {
         onActivated: {
             if (toast.runAction())
                 return
-            if (win.readerOpen && readerLoader.item && marks.canUndo) {
-                const what = marks.undoText
-                marks.undo()
+            if (win.readerOpen && readerLoader.loadedReader && AppMarks.canUndo) {
+                const what = AppMarks.undoText
+                AppMarks.undo()
                 toast.show(qsTr("Undid: %1").arg(what))
             }
         }
     }
     Shortcut { sequences: ["Ctrl+,"]; context: Qt.ApplicationShortcut; onActivated: settingsView.open ? settingsView.close() : settingsView.show() }
-    function showSettings() { settingsView.show() }
+    function showSettings(tab) { tab ? settingsView.show(tab) : settingsView.show() }
     function showAiSettings() { settingsView.show("intelligence") }
 
     // --- Library ---------------------------------------------------------
     Shortcut { sequence: "/"; context: Qt.ApplicationShortcut; enabled: win.libraryKeys; onActivated: libraryView.focusSearch() }
-    Shortcut { sequence: "Ctrl+F"; context: Qt.ApplicationShortcut; enabled: !win.readerOpen && !commandPalette.open; onActivated: libraryView.focusSearch() }
-    Shortcut { sequence: "A"; context: Qt.ApplicationShortcut; enabled: win.libraryKeys; onActivated: picker.chooseFolders() }
-    Shortcut { sequence: "S"; context: Qt.ApplicationShortcut; enabled: win.libraryKeys && library.bookCount > 0; onActivated: libraryView.cycleSort() }
-    Shortcut { sequence: "G"; context: Qt.ApplicationShortcut; enabled: win.libraryKeys && library.bookCount > 0; onActivated: libraryView.toggleGrouping() }
-    Shortcut { sequence: "V"; context: Qt.ApplicationShortcut; enabled: win.libraryKeys && library.bookCount > 0; onActivated: libraryView.toggleViewMode() }
+    Shortcut { sequence: "Ctrl+F"; context: Qt.ApplicationShortcut; enabled: !win.readerOpen && !win.overlayOpen; onActivated: libraryView.focusSearch() }
+    Shortcut { sequence: "A"; context: Qt.ApplicationShortcut; enabled: win.libraryKeys; onActivated: AppPicker.chooseFolders() }
+    Shortcut { sequence: "S"; context: Qt.ApplicationShortcut; enabled: win.libraryKeys && AppLibrary.bookCount > 0; onActivated: libraryView.cycleSort() }
+    Shortcut { sequence: "G"; context: Qt.ApplicationShortcut; enabled: win.libraryKeys && AppLibrary.bookCount > 0; onActivated: libraryView.toggleGrouping() }
+    Shortcut { sequence: "V"; context: Qt.ApplicationShortcut; enabled: win.libraryKeys && AppLibrary.bookCount > 0; onActivated: libraryView.toggleViewMode() }
     Shortcut { sequence: "Ctrl+B"; context: Qt.ApplicationShortcut; enabled: !win.readerOpen && !win.overlayOpen; onActivated: libraryView.toggleSidebar() }
     Shortcut { sequence: "I"; context: Qt.ApplicationShortcut; enabled: win.libraryKeys; onActivated: libraryView.showDetails(libraryView.currentRow) }
     Shortcut { sequence: "H"; context: Qt.ApplicationShortcut; enabled: win.libraryKeys; onActivated: libraryView.moveSelection("left") }
@@ -600,11 +657,11 @@ ApplicationWindow {
         context: Qt.ApplicationShortcut
         enabled: win.libraryKeys
         onActivated: {
-            if (win.browsingLibrary && reader.open) {
+            if (win.browsingLibrary && AppReader.open) {
                 win.returnToPlayingBook()
                 return
             }
-            const last = library.lastOpenedBook()
+            const last = AppLibrary.lastOpenedBook()
             if (last > 0)
                 win.openBook(last)
             else
@@ -612,13 +669,13 @@ ApplicationWindow {
         }
     }
     // Background audio controls while browsing the Library.
-    Shortcut { sequence: "P"; context: Qt.ApplicationShortcut; enabled: !win.readerOpen && narration.active && !win.typing && !win.overlayOpen; onActivated: narration.toggle() }
-    Shortcut { sequence: "Shift+P"; context: Qt.ApplicationShortcut; enabled: !win.readerOpen && narration.active && !win.typing && !win.overlayOpen; onActivated: narration.stop() }
-    Shortcut { sequence: "Shift+Left"; context: Qt.ApplicationShortcut; enabled: !win.readerOpen && narration.active && !win.typing && !win.overlayOpen; onActivated: if (typeof narration.skipSeconds === "function") narration.skipSeconds(-15) }
-    Shortcut { sequence: "Shift+Right"; context: Qt.ApplicationShortcut; enabled: !win.readerOpen && narration.active && !win.typing && !win.overlayOpen; onActivated: if (typeof narration.skipSeconds === "function") narration.skipSeconds(15) }
-    Shortcut { sequence: "Media Play"; context: Qt.ApplicationShortcut; enabled: !win.readerOpen && narration.active; onActivated: narration.resume() }
-    Shortcut { sequence: "Media Pause"; context: Qt.ApplicationShortcut; enabled: !win.readerOpen && narration.active; onActivated: narration.pause() }
-    Shortcut { sequence: "Toggle Media Play/Pause"; context: Qt.ApplicationShortcut; enabled: !win.readerOpen && narration.active; onActivated: narration.toggle() }
+    Shortcut { sequence: "P"; context: Qt.ApplicationShortcut; enabled: !win.readerOpen && AppNarration.active && !win.typing && !win.overlayOpen; onActivated: AppNarration.toggle() }
+    Shortcut { sequence: "Shift+P"; context: Qt.ApplicationShortcut; enabled: !win.readerOpen && AppNarration.active && !win.typing && !win.overlayOpen; onActivated: AppNarration.stop() }
+    Shortcut { sequence: "Shift+Left"; context: Qt.ApplicationShortcut; enabled: !win.readerOpen && AppNarration.active && !win.typing && !win.overlayOpen; onActivated: AppNarration.skipSeconds(-15) }
+    Shortcut { sequence: "Shift+Right"; context: Qt.ApplicationShortcut; enabled: !win.readerOpen && AppNarration.active && !win.typing && !win.overlayOpen; onActivated: AppNarration.skipSeconds(15) }
+    Shortcut { sequence: "Media Play"; context: Qt.ApplicationShortcut; enabled: !win.readerOpen && AppNarration.active; onActivated: AppNarration.resume() }
+    Shortcut { sequence: "Media Pause"; context: Qt.ApplicationShortcut; enabled: !win.readerOpen && AppNarration.active; onActivated: AppNarration.pause() }
+    Shortcut { sequence: "Toggle Media Play/Pause"; context: Qt.ApplicationShortcut; enabled: !win.readerOpen && AppNarration.active; onActivated: AppNarration.toggle() }
 
     // Right-to-left languages mirror the window; the Translator sets the
     // application's layout direction.
@@ -631,32 +688,38 @@ ApplicationWindow {
         LibraryView {
             id: libraryView
             anchors.fill: parent
+            hostWindow: win
+            toastHost: toast
+            readerOpen: win.readerOpen
             bottomClearance: libraryListenBar.active ? Math.round(libraryListenBar.height) + 28 : 0
             property real viewReveal: win.readerOpen ? 0 : 1
             Behavior on viewReveal {
                 NumberAnimation {
-                    duration: theme.reducedMotion ? 90 : (win.readerOpen ? 180 : 220)
+                    duration: AppTheme.reducedMotion ? 90 : (win.readerOpen ? 180 : 220)
                     easing.type: Easing.OutCubic
                 }
             }
             opacity: viewReveal
-            scale: theme.reducedMotion ? 1.0 : (0.985 + 0.015 * viewReveal)
+            scale: AppTheme.reducedMotion ? 1.0 : (0.985 + 0.015 * viewReveal)
             visible: viewReveal > 0.01
             enabled: !win.readerOpen
             focus: !win.readerOpen
             onOpenBook: (bookId) => win.openBook(bookId)
             onListenBook: (bookId) => win.openBookAndListen(bookId)
+            onOfflineExportBook: (bookId) => win.openBookVoicesOffline(bookId)
             onPaletteRequested: (text) => text !== "" ? commandPalette.search(text) : commandPalette.show()
+            onSettingsRequested: (tab) => tab ? settingsView.show(tab) : settingsView.show()
         }
 
         Loader {
             id: readerLoader
             anchors.fill: parent
             active: false
+            readonly property EpubReader loadedReader: item as EpubReader
             property real readerReveal: win.readerOpen ? 1 : 0
             Behavior on readerReveal {
                 NumberAnimation {
-                    duration: theme.reducedMotion ? 90 : (win.readerOpen ? 210 : 170)
+                    duration: AppTheme.reducedMotion ? 90 : (win.readerOpen ? 210 : 170)
                     easing.type: win.readerOpen ? Easing.OutCubic : Easing.OutQuad
                 }
             }
@@ -664,8 +727,14 @@ ApplicationWindow {
             visible: readerReveal > 0.01
             enabled: win.readerOpen
             sourceComponent: EpubReader {
+                hostWindow: win
+                toastHost: toast
                 settings: readingSettings
+                onboardingSettings: onboarding
+                modalOpen: win.helpVisible || settingsView.open || welcome.open || commandPalette.open
                 onCloseRequested: win.closeBook()
+                onShowSettingsRequested: (tab) => tab ? settingsView.show(tab) : settingsView.show()
+                onListenInBackgroundRequested: win.listenInBackground()
             }
         }
 
@@ -673,18 +742,20 @@ ApplicationWindow {
         // active audiobook/narration session (cover & title jump back in).
         Loader {
             id: libraryListenBar
-            active: narration.active && !win.readerOpen && reader.open
-            readonly property var loaded: item
-            height: loaded ? loaded.height : 0
+            active: AppNarration.active && !win.readerOpen && AppReader.open
+            readonly property ListenBar loadedBar: item as ListenBar
+            height: loadedBar ? loadedBar.height : 0
             sourceComponent: ListenBar {
                 parent: root
                 z: 35
+                hostWindow: win
+                toastHost: toast
                 showBookInfo: true
-                look: ({ dark: !theme.light })
+                look: ({ dark: !AppTheme.light })
                 availableWidth: Math.max(320, root.width - 32)
-                property real showProgress: (narration.active && !win.readerOpen) ? 1 : 0
+                property real showProgress: (AppNarration.active && !win.readerOpen) ? 1 : 0
                 Behavior on showProgress {
-                    enabled: !theme.reducedMotion
+                    enabled: !AppTheme.reducedMotion
                     NumberAnimation { duration: 240; easing.type: Easing.OutQuart }
                 }
                 x: Math.round((root.width - width) / 2)
@@ -692,14 +763,15 @@ ApplicationWindow {
                 visible: showProgress > 0.005 && !settingsView.open && !welcome.open
                 onOpenBookRequested: win.returnToPlayingBook()
                 onFollowRequested: {
-                    narration.following = true
+                    AppNarration.following = true
                     win.returnToPlayingBook()
                 }
                 onVoiceRequested: {
                     win.returnToPlayingBook()
-                    if (readerLoader.item)
-                        readerLoader.item.showVoices()
+                    if (readerLoader.loadedReader)
+                        readerLoader.loadedReader.showVoices(false)
                 }
+                onListenInBackgroundRequested: win.listenInBackground()
             }
         }
 
@@ -710,37 +782,40 @@ ApplicationWindow {
             keys: ["text/uri-list"]
             onDropped: (event) => {
                 if (event.hasUrls) {
-                    library.addUrls(event.urls)
+                    AppLibrary.addUrls(event.urls)
                     event.acceptProposedAction()
                 }
             }
         }
         Rectangle {
+            id: dropOverlay
             anchors.fill: parent
             opacity: drop.containsDrag ? 1 : 0
             visible: opacity > 0.01
+            Accessible.role: Accessible.StaticText
+            Accessible.name: qsTr("Drop books or folders to add them")
             Behavior on opacity {
-                NumberAnimation { duration: theme.reducedMotion ? 80 : 150; easing.type: Easing.OutCubic }
+                NumberAnimation { duration: AppTheme.reducedMotion ? 80 : 150; easing.type: Easing.OutCubic }
             }
-            color: Ui.tint(theme.ground, 0.88)
+            color: Ui.tint(AppTheme.ground, 0.88)
             border.width: 3
-            border.color: theme.accent
+            border.color: AppTheme.accent
             z: 40
             Column {
                 anchors.centerIn: parent
                 spacing: 12
-                scale: theme.reducedMotion ? 1.0 : (0.96 + 0.04 * parent.opacity)
-                Glyph { anchors.horizontalCenter: parent.horizontalCenter; width: 48; height: 48; path: Icons.plus; color: theme.accentInk; stroke: 1.6 }
+                scale: AppTheme.reducedMotion ? 1.0 : (0.96 + 0.04 * dropOverlay.opacity)
+                Glyph { anchors.horizontalCenter: parent.horizontalCenter; width: 48; height: 48; path: Icons.plus; color: AppTheme.accentInk; stroke: 1.6 }
                 Label {
                     text: qsTr("Drop books or folders to add them")
-                    color: theme.ink1
+                    color: AppTheme.ink1
                     font.pixelSize: 18
                 }
             }
         }
 
         // Above everything, settings included. Lift cleanly above the reader's
-        // floating listening pill or bottom J3 first-book keybar when visible.
+        // floating listening pill or bottom first-book keybar when visible.
         Toast {
             id: toast
             z: 70
@@ -749,34 +824,48 @@ ApplicationWindow {
             bottomClearance: !readerSurfaceVisible
                            ? (libraryListenBar.active && !settingsView.open && !welcome.open
                               ? Math.round(libraryListenBar.height) + 28 : 28)
-                           : narration.active
-                             ? ((readerLoader.item && readerLoader.item.listenBar)
-                                ? Math.round(readerLoader.item.listenBar.height) + 28
+                           : AppNarration.active
+                             ? ((readerLoader.loadedReader && readerLoader.loadedReader.listenBar)
+                                ? Math.round(readerLoader.loadedReader.listenBar.height) + 28
                                 : 76)
-                           : (readerLoader.item && readerLoader.item.firstBookTipsActive ? 116 : 28)
+                           : (readerLoader.loadedReader && readerLoader.loadedReader.firstBookTipsActive ? 116 : 28)
         }
 
         Loader {
             id: settingsView
             anchors.fill: parent
             z: 55
-            active: false
-            readonly property var loaded: item
-            readonly property bool open: loaded ? !!loaded.open : false
+            property bool requestedOpen: false
+            readonly property SettingsView loadedView: item as SettingsView
+            readonly property bool open: loadedView ? loadedView.open : false
+            active: requestedOpen || (loadedView !== null && (loadedView.open || loadedView.opacity > 0.005))
             function show(which) {
-                active = true
-                if (loaded)
-                    loaded.show(which)
+                requestedOpen = true
+                if (loadedView)
+                    loadedView.show(which)
             }
             function close() {
-                if (loaded)
-                    loaded.close()
+                if (loadedView)
+                    loadedView.close()
+                else
+                    requestedOpen = false
             }
             sourceComponent: SettingsView {
                 anchors.fill: parent
+                hostWindow: win
+                toastHost: toast
+                libraryView: libraryView
+                readingSettings: readingSettings
+                listenSettings: listenSettings
+                onShowWelcomeRequested: (mode) => welcome.show(mode)
+                onDefaultSleepChanged: win.applyDefaultSleep()
                 onClosed: {
-                    if (win.readerOpen && readerLoader.item)
-                        readerLoader.item.focusPage()
+                    Qt.callLater(() => {
+                        if (!settingsView.open)
+                            settingsView.requestedOpen = false
+                    })
+                    if (win.readerOpen && readerLoader.loadedReader)
+                        readerLoader.loadedReader.focusPage()
                     else
                         libraryView.focusGrid()
                 }
@@ -787,25 +876,42 @@ ApplicationWindow {
             id: welcome
             anchors.fill: parent
             z: 58
-            active: false
-            readonly property var loaded: item
-            readonly property bool open: loaded ? !!loaded.open : false
+            property bool requestedOpen: false
+            readonly property Welcome loadedWelcome: item as Welcome
+            readonly property bool open: loadedWelcome ? loadedWelcome.open : false
+            active: requestedOpen || (loadedWelcome !== null && (loadedWelcome.open || loadedWelcome.opacity > 0.005))
             function show(mode) {
-                active = true
-                if (loaded)
-                    loaded.show(mode)
+                requestedOpen = true
+                if (loadedWelcome)
+                    loadedWelcome.show(mode)
             }
             function close() {
-                if (loaded)
-                    loaded.close()
+                if (loadedWelcome)
+                    loadedWelcome.close()
+                else
+                    requestedOpen = false
             }
             sourceComponent: Welcome {
                 anchors.fill: parent
-                onAddBooks: picker.chooseFolders()
+                onAddBooks: AppPicker.chooseFolders()
+                onBrowseCatalogs: {
+                    if (win.readerOpen)
+                        win.closeBook()
+                    libraryView.openCatalogs()
+                }
+                onAddFromUrl: {
+                    if (win.readerOpen)
+                        win.closeBook()
+                    libraryView.openAddUrl("", false)
+                }
                 onShowIntelligence: win.showAiSettings()
                 onClosed: {
-                    if (win.readerOpen && readerLoader.item)
-                        readerLoader.item.focusPage()
+                    Qt.callLater(() => {
+                        if (!welcome.open)
+                            welcome.requestedOpen = false
+                    })
+                    if (win.readerOpen && readerLoader.loadedReader)
+                        readerLoader.loadedReader.focusPage()
                     else
                         libraryView.focusGrid()
                 }
@@ -816,22 +922,25 @@ ApplicationWindow {
             id: commandPalette
             anchors.fill: parent
             z: 59
-            active: false
-            readonly property var loaded: item
-            readonly property bool open: loaded ? !!loaded.open : false
+            property bool requestedOpen: false
+            readonly property CommandPalette loadedPalette: item as CommandPalette
+            readonly property bool open: loadedPalette ? loadedPalette.open : false
+            active: requestedOpen || (loadedPalette !== null && (loadedPalette.open || loadedPalette.opacity > 0.005))
             function show() {
-                active = true
-                if (loaded)
-                    loaded.show()
+                requestedOpen = true
+                if (loadedPalette)
+                    loadedPalette.show()
             }
             function search(text) {
-                active = true
-                if (loaded)
-                    loaded.search(text)
+                requestedOpen = true
+                if (loadedPalette)
+                    loadedPalette.search(text)
             }
             function close() {
-                if (loaded)
-                    loaded.close()
+                if (loadedPalette)
+                    loadedPalette.close()
+                else
+                    requestedOpen = false
             }
             sourceComponent: CommandPalette {
                 anchors.fill: parent
@@ -840,19 +949,23 @@ ApplicationWindow {
                 viewMode: libraryView.viewMode
                 onOpenBook: (bookId) => win.openBook(bookId)
                 onJumpChapter: (chapter, fragment) => {
-                    if (win.readerOpen && readerLoader.item)
-                        readerLoader.item.goTo({ chapter: chapter, fragment: fragment, instant: true })
+                    if (win.readerOpen && readerLoader.loadedReader)
+                        readerLoader.loadedReader.goTo({ chapter: chapter, fragment: fragment, instant: true })
                 }
                 onJumpMark: (bookId, chapter, offset) => win.jumpToMark(bookId, chapter, offset)
                 onJumpTarget: (target) => {
-                    if (win.readerOpen && readerLoader.item)
-                        readerLoader.item.goTo(target)
+                    if (win.readerOpen && readerLoader.loadedReader)
+                        readerLoader.loadedReader.goTo(target)
                 }
                 onTriggerAction: (actionId) => win.runPaletteAction(actionId)
                 onAskCompanion: (question) => win.askCompanion(question)
                 onClosed: {
-                    if (win.readerOpen && readerLoader.item)
-                        readerLoader.item.focusPage()
+                    Qt.callLater(() => {
+                        if (!commandPalette.open)
+                            commandPalette.requestedOpen = false
+                    })
+                    if (win.readerOpen && readerLoader.loadedReader)
+                        readerLoader.loadedReader.focusPage()
                     else
                         libraryView.focusGrid()
                 }
@@ -871,7 +984,7 @@ ApplicationWindow {
                 enabled: win.helpVisible
                 Behavior on opacity {
                     NumberAnimation {
-                        duration: theme.reducedMotion ? 90 : (win.helpVisible ? 190 : 145)
+                        duration: AppTheme.reducedMotion ? 90 : (win.helpVisible ? 190 : 145)
                         easing.type: win.helpVisible ? Easing.OutCubic : Easing.OutQuad
                     }
                 }
@@ -884,7 +997,7 @@ ApplicationWindow {
     // Window geometry persisted across sessions.
     Settings {
         id: windowSettings
-        location: settingsUrl
+        location: AppRuntime.settingsUrl
         category: "window"
         property int width: 1280
         property int height: 840
@@ -894,7 +1007,7 @@ ApplicationWindow {
     // Library view preferences persisted across sessions.
     Settings {
         id: librarySettings
-        location: settingsUrl
+        location: AppRuntime.settingsUrl
         category: "library"
         property string sortOrder: "recent"
         property bool grouped: true
@@ -902,9 +1015,9 @@ ApplicationWindow {
         property bool sidebarCollapsed: false
     }
     Connections {
-        target: library.works
-        function onSortOrderChanged() { if (win.geometryReady) librarySettings.sortOrder = library.works.sortOrder }
-        function onGroupedChanged() { if (win.geometryReady) librarySettings.grouped = library.works.grouped }
+        target: AppLibrary.works
+        function onSortOrderChanged() { if (win.geometryReady) librarySettings.sortOrder = AppLibrary.works.sortOrder }
+        function onGroupedChanged() { if (win.geometryReady) librarySettings.grouped = AppLibrary.works.grouped }
     }
     Connections {
         target: libraryView
@@ -916,7 +1029,7 @@ ApplicationWindow {
     // saw (for What's new), and the tips already given, once each.
     Settings {
         id: onboarding
-        location: settingsUrl
+        location: AppRuntime.settingsUrl
         category: "onboarding"
         property bool welcomed: false
         property string version: ""
@@ -932,21 +1045,28 @@ ApplicationWindow {
         else
             toast.show(text, qsTr("Got it"), () => {})
     }
-    // A first launch is welcomed; a new version (for someone who has read
-    // with Clothbound before) gets What's new. Never pop over a CLI-opened book.
+    // A first launch is welcomed; a version bump only shows What's new when
+    // that release has dedicated highlights (never showing stale bullets on
+    // patch updates). Never pop over a CLI-opened book.
     function greet() {
         if (win.readerOpen)
             return
-        const version = Qt.application.version
-        if (!onboarding.welcomed && library.bookCount === 0)
+        const version = AppRuntime.version
+        if (!onboarding.welcomed && AppLibrary.bookCount === 0) {
             welcome.show("welcome")
-        else if (onboarding.version !== version)
-            welcome.show("whatsnew")
+        } else if (onboarding.version !== "" && onboarding.version !== version) {
+            welcome.requestedOpen = true
+            if (welcome.loadedWelcome && welcome.loadedWelcome.hasHighlightsFor(version)) {
+                welcome.loadedWelcome.show("whatsnew")
+            } else {
+                welcome.requestedOpen = false
+            }
+        }
         onboarding.welcomed = true
         onboarding.version = version
     }
     Timer {
-        running: !debugMode || Qt.application.arguments.indexOf("--greet") >= 0
+        running: !AppRuntime.debugMode || Qt.application.arguments.indexOf("--greet") >= 0
         interval: 700
         onTriggered: win.greet()
     }
@@ -955,7 +1075,7 @@ ApplicationWindow {
     // even before Settings › Voices is ever opened.
     Settings {
         id: listenSettings
-        location: settingsUrl
+        location: AppRuntime.settingsUrl
         category: "listen"
         property string defaultSleep: "off"
     }
@@ -963,7 +1083,7 @@ ApplicationWindow {
     // How pages look, kept between sessions in ~/.config/clothbound/settings.ini.
     Settings {
         id: readingSettings
-        location: settingsUrl
+        location: AppRuntime.settingsUrl
         category: "reading"
         property string theme: "paper"
         property string font: "Literata"
@@ -983,10 +1103,10 @@ ApplicationWindow {
     }
 
     Connections {
-        target: library
+        target: AppLibrary
         function onProblem(message) { toast.show(message) }
         function onBooksChanged() {
-            if (library.scanning && library.bookCount > 0 && !win.readerOpen)
+            if (AppLibrary.scanning && AppLibrary.bookCount > 0 && !win.readerOpen)
                 win.tip("books-arriving", qsTr("Open any book while the rest arrive."), qsTr("Enter"))
         }
         function onScanFinished(added, updated) {
@@ -995,8 +1115,17 @@ ApplicationWindow {
         }
     }
     Connections {
-        target: picker
-        function onChosen(urls) { library.addUrls(urls) }
+        target: AppPicker
+        function onChosen(urls) { AppLibrary.addUrls(urls) }
+        function onSaveFileChosen(url, tag) {
+            if (tag !== "palette-export-notes")
+                return
+            const saved = AppMarks.exportToFile(url.toString(), AppReader.title, AppReader.author, "obsidian")
+            if (saved !== "")
+                toast.show(qsTr("Saved notes to %1").arg(saved))
+            else
+                toast.show(qsTr("Could not save notes"))
+        }
         function onFailed(message) { toast.show(message) }
     }
 }

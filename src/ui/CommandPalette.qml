@@ -1,6 +1,9 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import ClothboundCore
 import "components"
 import "library"
 
@@ -10,7 +13,7 @@ import "components/Ui.js" as Ui
 
 // Go anywhere (Ctrl+K): 680 px spotlight palette with Everything / This book
 // scope switcher (Tab), cross-book full-text and meaning search with Literata
-// italic quotes, highlights & notes, and query-aware Do actions (07_command_palette).
+// italic quotes, highlights & notes, and query-aware Do actions.
 FocusScope {
     id: cmdPalette
 
@@ -41,13 +44,13 @@ FocusScope {
     property int asyncScopeBookId: 0
     property bool hasAsyncResults: false
 
-    readonly property int scopedBookId: reading ? reader.bookId : library.lastOpenedBook()
+    readonly property int scopedBookId: reading ? AppReader.bookId : AppLibrary.lastOpenedBook()
     readonly property bool canScopeBook: scopedBookId > 0
     readonly property string scopedBookTitle: {
-        if (reading && reader.title !== "")
-            return reader.title
+        if (reading && AppReader.title !== "")
+            return AppReader.title
         if (scopedBookId > 0) {
-            const b = library.book(scopedBookId)
+            const b = AppLibrary.book(scopedBookId)
             return b.title || ""
         }
         return ""
@@ -55,8 +58,61 @@ FocusScope {
     readonly property string refreshIcon: "M19 12 A7 7 0 1 1 16.95 7.05 M19 4.5 V8.5 H15"
     readonly property var swatches: Themes.swatches
 
+    ListModel {
+        id: resultsModel
+    }
+
+    function syncResultsModel(out) {
+        const len = out.length
+        for (let i = 0; i < len; ++i) {
+            const r = out[i]
+            const showSec = i === 0 || (out[i - 1].section || "") !== (r.section || "")
+            const entry = {
+                kind: String(r.kind || ""),
+                section: String(r.section || ""),
+                showSection: showSec,
+                title: String(r.title || ""),
+                subtitle: String(r.subtitle || ""),
+                hint: String(r.hint || ""),
+                glyph: String(r.glyph || ""),
+                cover: String(r.cover || ""),
+                author: String(r.author || ""),
+                bookTitle: String(r.bookTitle || ""),
+                format: String(r.format || ""),
+                markKind: String(r.markKind || ""),
+                markColor: String(r.color || "yellow"),
+                quote: !!r.quote
+            }
+            if (i < resultsModel.count) {
+                const cur = resultsModel.get(i)
+                if (cur.kind !== entry.kind || cur.section !== entry.section
+                    || cur.showSection !== entry.showSection || cur.title !== entry.title
+                    || cur.subtitle !== entry.subtitle || cur.hint !== entry.hint
+                    || cur.glyph !== entry.glyph || cur.cover !== entry.cover
+                    || cur.author !== entry.author || cur.bookTitle !== entry.bookTitle
+                    || cur.format !== entry.format || cur.markKind !== entry.markKind
+                    || cur.markColor !== entry.markColor || cur.quote !== entry.quote) {
+                    resultsModel.set(i, entry)
+                }
+            } else {
+                resultsModel.append(entry)
+            }
+        }
+        while (resultsModel.count > len)
+            resultsModel.remove(resultsModel.count - 1)
+    }
+
+    function bookMetaById(bookId) {
+        for (let i = 0; i < cachedBooks.length; ++i) {
+            const b = cachedBooks[i].book
+            if (b && b.id === bookId)
+                return b
+        }
+        return AppLibrary.book(bookId)
+    }
+
     function buildBookCache() {
-        const raw = library.allBooks() || []
+        const raw = AppLibrary.allBooks() || []
         const out = new Array(raw.length)
         for (let i = 0; i < raw.length; ++i) {
             const b = raw[i]
@@ -118,24 +174,24 @@ FocusScope {
 
     function requestAsyncSearch(parsed) {
         if (parsed.mode === "actions" || parsed.mode === "chapters") {
-            library.cancelPaletteSearch()
+            AppLibrary.cancelPaletteSearch()
             activeSearchRequestId = 0
             return
         }
         if (parsed.mode === "all" && parsed.q === "") {
             if (cachedMarks.length === 0) {
-                activeSearchRequestId = library.searchPaletteAsync("", scopedBookId, 0, 0, 30, 0, "all", "")
+                activeSearchRequestId = AppLibrary.searchPaletteAsync("", scopedBookId, 0, 0, 30, 0, "all", "")
             } else {
-                library.cancelPaletteSearch()
+                AppLibrary.cancelPaletteSearch()
                 activeSearchRequestId = 0
             }
             return
         }
         const maxBooks = (parsed.mode === "all" && !parsed.bookOnly) ? 6 : 0
-        const maxPassages = (parsed.mode === "all" && parsed.q.length >= 3 && libraryIndex.available) ? 6 : 0
+        const maxPassages = (parsed.mode === "all" && parsed.q.length >= 3 && AppLibraryIndex.available) ? 6 : 0
         const maxMarks = parsed.mode === "marks" ? 30 : 6
-        const idxPath = libraryIndex.available ? libraryIndex.path : ""
-        activeSearchRequestId = library.searchPaletteAsync(
+        const idxPath = AppLibraryIndex.available ? AppLibraryIndex.path : ""
+        activeSearchRequestId = AppLibrary.searchPaletteAsync(
             parsed.q, scopedBookId, maxBooks, maxPassages, maxMarks, parsed.scopeBookId, parsed.mode, idxPath)
     }
 
@@ -167,10 +223,12 @@ FocusScope {
         open = false
         searchDebounce.stop()
         meaningDebounce.stop()
-        library.cancelPaletteSearch()
+        AppLibrary.cancelPaletteSearch()
         resetAsyncSearch()
         cachedBooks = []
         cachedMarks = []
+        results = []
+        resultsModel.clear()
         closed()
     }
 
@@ -182,8 +240,8 @@ FocusScope {
     }
 
     function chapterLabel(book, chapterIdx) {
-        if (reading && book && book.id === reader.bookId) {
-            const title = reader.titleOfChapter(chapterIdx)
+        if (reading && book && book.id === AppReader.bookId) {
+            const title = AppReader.titleOfChapter(chapterIdx)
             if (title !== "")
                 return title
         }
@@ -263,56 +321,61 @@ FocusScope {
     }
 
     function voiceSubtitle() {
-        const name = narration.voiceName !== "" ? narration.voiceName : qsTr("Read aloud")
-        const isOffline = narration.voice.startsWith("builtin:") || narration.voice.startsWith("studio:")
-        const where = isOffline ? qsTr("on this computer") : qsTr("Gemini")
-        return narration.voiceName !== "" ? (name + " · " + where) : name
+        const name = AppNarration.voiceName !== "" ? AppNarration.voiceName : qsTr("Read aloud")
+        const isOffline = AppNarration.voice.startsWith("builtin:") || AppNarration.voice.startsWith("studio:")
+        const where = isOffline ? qsTr("on this computer") : (AppAi.providerName || qsTr("Cloud AI"))
+        return AppNarration.voiceName !== "" ? (name + " · " + where) : name
     }
 
     function buildActions() {
         const list = []
         if (reading) {
             list.push({ id: "search-book", title: qsTr("Search in book"), subtitle: qsTr("Find words or search by meaning"), hint: "/", glyph: Icons.search })
-            list.push({ id: "go-to", title: qsTr("Go to page or percentage…"), subtitle: reader.hasPageList ? qsTr("Jump by printed page or %") : qsTr("Jump by percentage"), hint: "G", glyph: Icons.page })
-            list.push({ id: "contents", title: qsTr("Table of contents"), subtitle: reader.title, hint: "T", glyph: Icons.contents })
-            list.push({ id: "marks", title: qsTr("Highlights, notes & bookmarks"), subtitle: qsTr("%Ln marks", "", marks.count), hint: "M", glyph: Icons.pen })
-            list.push({ id: "bookmark", title: qsTr("Toggle bookmark"), subtitle: reader.chapterTitle || reader.title, hint: "B", glyph: Icons.bookmark })
+            list.push({ id: "go-to", title: qsTr("Go to page or percentage…"), subtitle: AppReader.hasPageList ? qsTr("Jump by printed page or %") : qsTr("Jump by percentage"), hint: "G", glyph: Icons.page })
+            list.push({ id: "contents", title: qsTr("Table of contents"), subtitle: AppReader.title, hint: "T", glyph: Icons.contents })
+            list.push({ id: "marks", title: qsTr("Highlights, notes & bookmarks"), subtitle: qsTr("%Ln marks", "", AppMarks.count), hint: "M", glyph: Icons.pen })
+            list.push({ id: "bookmark", title: qsTr("Toggle bookmark"), subtitle: AppReader.chapterTitle || AppReader.title, hint: "B", glyph: Icons.bookmark })
             list.push({ id: "companion-ask", title: qsTr("Companion: Ask about this book"), subtitle: qsTr("Spoiler-free reading companion"), hint: "C", glyph: Icons.sparkle })
             list.push({ id: "companion-prev", title: qsTr("Companion: Previously…"), subtitle: qsTr("Recap the story up to your page"), hint: "", glyph: Icons.sparkle })
             list.push({ id: "companion-people", title: qsTr("Companion: Who's who"), subtitle: qsTr("Characters and places so far"), hint: "", glyph: Icons.sparkle })
-            list.push({ id: "voices", title: qsTr("Voice & narration panel"), subtitle: qsTr("Narrator, style, full cast, audiobook"), hint: "V", glyph: Icons.headphones })
-            list.push({ id: "listen", title: narration.active ? qsTr("Stop listening") : qsTr("Listen from here"), subtitle: voiceSubtitle(), hint: "P", glyph: Icons.headphones })
+            list.push({ id: "voices", title: qsTr("Choose narrator"), subtitle: voiceSubtitle(), hint: "V", glyph: Icons.headphones })
+            list.push({ id: "download-offline", title: qsTr("Download narration for offline"), subtitle: qsTr("Pre-render chapters for offline listening"), hint: "", glyph: Icons.download })
+            list.push({ id: "export-m4b", title: qsTr("Export M4B audiobook"), subtitle: qsTr("Save chapters as an M4B audiobook"), hint: "", glyph: Icons.disc })
+            list.push({ id: "listen", title: AppNarration.active ? qsTr("Stop listening") : qsTr("Listen from here"), subtitle: voiceSubtitle(), hint: "P", glyph: Icons.headphones })
             list.push({ id: "appearance", title: qsTr("Typography & appearance"), subtitle: qsTr("Typeface, spacing, margins, layout"), hint: "A", glyph: Icons.book })
-            if (reader.format === "pdf") {
+            if (AppReader.format === "pdf") {
                 list.push({ id: "pdf-fit-page", title: qsTr("PDF: Fit page"), subtitle: qsTr("Show the whole page inside the window"), hint: "0", glyph: Icons.page })
                 list.push({ id: "pdf-fit-width", title: qsTr("PDF: Fit width"), subtitle: qsTr("Fill the reading stage width and scroll"), hint: "W", glyph: Icons.columns })
                 list.push({ id: "pdf-fit-actual", title: qsTr("PDF: Actual size"), subtitle: qsTr("True 1:1 print scale"), hint: "1", glyph: Icons.zoomIn })
             }
-            list.push({ id: "toggle-theme", title: qsTr("Cycle reading theme"), subtitle: Themes.name(currentTheme), hint: "D", glyph: Icons.sun })
-            if (marks.count > 0) {
-                list.push({ id: "export-notes-file", title: qsTr("Export notes to Markdown file"), subtitle: qsTr("Obsidian & Readwise format"), hint: "", glyph: Icons.download })
+            list.push({ id: "toggle-theme", title: qsTr("Cycle reading theme"), subtitle: Themes.name(currentTheme, AppTheme.omarchyAvailable), hint: "D", glyph: Icons.sun })
+            if (AppMarks.count > 0) {
+                list.push({ id: "export-notes-file", title: qsTr("Export notes to Markdown file"), subtitle: qsTr("Obsidian & Markdown format"), hint: "", glyph: Icons.download })
                 list.push({ id: "copy-notes", title: qsTr("Copy notes as Markdown"), subtitle: qsTr("Copy all marks to clipboard"), hint: "", glyph: Icons.copy })
             }
             list.push({ id: "add-url", title: qsTr("Add from URL"), subtitle: qsTr("Save a web article, arXiv paper, EPUB, or PDF"), hint: "Ctrl ⇧ U", glyph: Icons.link })
             list.push({ id: "browse-catalogs", title: qsTr("Browse catalogs"), subtitle: qsTr("Public OPDS catalogs and your servers"), hint: "Ctrl ⇧ O", glyph: Icons.globe })
             list.push({ id: "close-book", title: qsTr("Back to library"), subtitle: qsTr("Close current book"), hint: "Esc", glyph: Icons.back })
         } else {
-            if (library.lastOpenedBook() > 0)
+            if (AppLibrary.lastOpenedBook() > 0) {
                 list.push({ id: "continue-reading", title: qsTr("Continue reading"), subtitle: qsTr("Resume your last opened book"), hint: "Space", glyph: Icons.book })
+                list.push({ id: "download-offline", title: qsTr("Download narration for offline"), subtitle: qsTr("Pre-render chapters for offline listening"), hint: "", glyph: Icons.download })
+                list.push({ id: "export-m4b", title: qsTr("Export M4B audiobook"), subtitle: qsTr("Save chapters as an M4B audiobook"), hint: "", glyph: Icons.disc })
+            }
             list.push({ id: "add-folder", title: qsTr("Add folder of books…"), subtitle: qsTr("Watch a folder for EPUB & PDF books"), hint: "A", glyph: Icons.folder })
             list.push({ id: "add-books", title: qsTr("Add individual books…"), subtitle: qsTr("Pick EPUB or PDF files"), hint: "", glyph: Icons.plus })
             list.push({ id: "add-url", title: qsTr("Add from URL"), subtitle: qsTr("Save a web article, arXiv paper, EPUB, or PDF"), hint: "Ctrl ⇧ U", glyph: Icons.link })
             list.push({ id: "browse-catalogs", title: qsTr("Browse catalogs"), subtitle: qsTr("Public OPDS catalogs and your servers"), hint: "Ctrl ⇧ O", glyph: Icons.globe })
-            list.push({ id: "manage-folders", title: qsTr("Manage watched folders…"), subtitle: qsTr("%1 watched").arg(library.folders.length), hint: "", glyph: Icons.folder })
+            list.push({ id: "manage-folders", title: qsTr("Manage watched folders…"), subtitle: qsTr("%1 watched").arg(AppLibrary.folders.length), hint: "", glyph: Icons.folder })
             list.push({ id: "rescan", title: qsTr("Rescan library"), subtitle: qsTr("Check watched folders for new or moved books"), hint: "", glyph: refreshIcon })
             list.push({ id: "toggle-view", title: viewMode === "grid" ? qsTr("Switch to list view") : qsTr("Switch to cover grid"), subtitle: qsTr("Library layout"), hint: "V", glyph: viewMode === "grid" ? Icons.list : Icons.grid })
             list.push({ id: "cycle-sort", title: qsTr("Cycle sort order"), subtitle: qsTr("Recent, title, author, series, added, progress"), hint: "S", glyph: Icons.sort })
-            list.push({ id: "toggle-grouping", title: library.works.grouped ? qsTr("Show every edition separately") : qsTr("Group editions together"), subtitle: qsTr("Edition grouping"), hint: "G", glyph: Icons.books })
-            list.push({ id: "toggle-theme", title: qsTr("Cycle reading theme"), subtitle: Themes.name(currentTheme), hint: "", glyph: Icons.sun })
+            list.push({ id: "toggle-grouping", title: AppLibrary.works.grouped ? qsTr("Show every edition separately") : qsTr("Group editions together"), subtitle: qsTr("Edition grouping"), hint: "G", glyph: Icons.books })
+            list.push({ id: "toggle-theme", title: qsTr("Cycle reading theme"), subtitle: Themes.name(currentTheme, AppTheme.omarchyAvailable), hint: "", glyph: Icons.sun })
         }
         list.push({ id: "stats", title: qsTr("Reading stats & insights"), subtitle: qsTr("Reading time, streak, and finished books"), hint: "", glyph: Icons.stats })
         list.push({ id: "settings", title: qsTr("Settings"), subtitle: qsTr("General, reading, voices, intelligence"), hint: "Ctrl ,", glyph: Icons.gear })
-        list.push({ id: "ai-settings", title: qsTr("Intelligence settings"), subtitle: qsTr("Gemini, local models, budget"), hint: "", glyph: Icons.sparkle })
+        list.push({ id: "ai-settings", title: qsTr("Intelligence settings"), subtitle: qsTr("Cloud AI, local models, budget"), hint: "", glyph: Icons.sparkle })
         list.push({ id: "fullscreen", title: qsTr("Toggle full screen"), subtitle: "", hint: "F", glyph: Icons.fullscreen })
         list.push({ id: "help", title: qsTr("Keyboard shortcuts"), subtitle: qsTr("View all keys"), hint: "?", glyph: Icons.keyboard })
         list.push({ id: "quit", title: qsTr("Quit Clothbound"), subtitle: "", hint: "Q", glyph: Icons.close })
@@ -336,7 +399,7 @@ FocusScope {
         if (q !== "")
             matchedActions.sort((a, b) => b.score - a.score || a.order - b.order)
 
-        // Dynamic query-aware Do actions (07_command_palette.html).
+        // Dynamic query-aware Do actions.
         let hasListen = false
         if (mode === "all" && q.length >= 2 && scopedBookId > 0) {
             out.push({
@@ -405,6 +468,7 @@ FocusScope {
             cover: b.cover || "",
             author: b.author || "",
             bookTitle: b.title || "",
+            format: b.format || "",
             quote: false,
         })
     }
@@ -423,28 +487,28 @@ FocusScope {
             const pctMatch = q.match(/^(\d+(?:[.,]\d+)?)\s*%$/)
             if (pctMatch) {
                 const frac = Math.max(0, Math.min(1, Number(pctMatch[1].replace(",", ".")) / 100))
-                const target = reader.targetForFraction(frac)
+                const target = AppReader.targetForFraction(frac)
                 if (target && target.chapter !== undefined) {
                     out.push({
                         kind: "target",
                         section: qsTr("Jump"),
                         title: qsTr("Go to %1%").arg(pctMatch[1]),
-                        subtitle: reader.titleOfChapter(target.chapter) || reader.title,
+                        subtitle: AppReader.titleOfChapter(target.chapter) || AppReader.title,
                         hint: "",
                         glyph: Icons.page,
                         target: target,
                         quote: false,
                     })
                 }
-            } else if (reader.hasPageList && /^(?:p(?:age)?\.?\s*)?([ivxlcdm]+|\d+)$/i.test(q)) {
+            } else if (AppReader.hasPageList && /^(?:p(?:age)?\.?\s*)?([ivxlcdm]+|\d+)$/i.test(q)) {
                 const lbl = q.replace(/^p(?:age)?\.?\s*/i, "")
-                const target = reader.targetForPageLabel(lbl)
+                const target = AppReader.targetForPageLabel(lbl)
                 if (target && target.chapter !== undefined) {
                     out.push({
                         kind: "target",
                         section: qsTr("Jump"),
                         title: qsTr("Go to page %1").arg(lbl),
-                        subtitle: reader.titleOfChapter(target.chapter) || reader.title,
+                        subtitle: AppReader.titleOfChapter(target.chapter) || AppReader.title,
                         hint: "",
                         glyph: Icons.page,
                         target: target,
@@ -455,13 +519,13 @@ FocusScope {
         }
 
         // Empty query or explicit `>` puts Do actions first; active queries
-        // prioritize Books / Passages / Meaning ahead of Do (07_command_palette).
+        // prioritize Books / Passages / Meaning ahead of Do.
         if (mode === "actions" || (mode === "all" && q === ""))
             appendActions(out, mode, q, normQ, qTokens)
 
         // Current book TOC chapters when reading.
         if (reading && (mode === "all" || mode === "chapters")) {
-            const toc = reader.contents || []
+            const toc = AppReader.contents || []
             const matchedChapters = []
             for (let i = 0; i < toc.length; ++i) {
                 const entry = toc[i]
@@ -481,7 +545,7 @@ FocusScope {
                     kind: "chapter",
                     section: qsTr("Chapters"),
                     title: entry.title,
-                    subtitle: entry.chapter === reader.chapter ? qsTr("Current chapter") : reader.title,
+                    subtitle: entry.chapter === AppReader.chapter ? qsTr("Current chapter") : AppReader.title,
                     hint: "",
                     glyph: Icons.contents,
                     chapter: entry.chapter,
@@ -494,7 +558,7 @@ FocusScope {
 
         // Books in library (skipped when scoped to "This book"): empty queries
         // render instantly from cachedBooks; active queries use off-GUI-thread
-        // library.searchPaletteAsync() results (with optional instant fallback
+        // AppLibrary.searchPaletteAsync() results (with optional instant fallback
         // for programmatic search(text) before the background worker delivers).
         if (mode === "all" && !bookOnly) {
             const bookCap = 6
@@ -521,7 +585,7 @@ FocusScope {
         }
 
         // Full-text passages from the library index ("In your books" / "In this book"),
-        // computed strictly off the GUI thread via library.searchPaletteAsync().
+        // computed strictly off the GUI thread via AppLibrary.searchPaletteAsync().
         if (mode === "all" && q.length >= 3 && hasAsyncResults && asyncMode === "all" &&
             asyncScopeBookId === scopeBookId) {
             for (let i = 0; i < asyncPassages.length; ++i) {
@@ -544,23 +608,42 @@ FocusScope {
                     cover: hit.cover || "",
                     author: hit.author || "",
                     bookTitle: bookTitle,
+                    format: hit.format || "",
                     quote: true,
                 })
             }
         }
 
-        // Passages close in meaning ("By meaning").
+        // Passages close in meaning ("By meaning") — strictly non-blocking:
+        // never performs synchronous SQLite passage reads on the GUI thread.
         if (mode === "all" && q.length >= 3 && q === meaningQuery) {
-            const shown = out.filter(r => r.kind === "text").map(r => r.bookId + ":" + r.chapter)
-            for (const hit of bookSearch.libraryResults) {
+            const shown = {}
+            for (let i = 0; i < out.length; ++i) {
+                if (out[i].kind === "text")
+                    shown[out[i].bookId + ":" + out[i].chapter] = true
+            }
+            const asyncSnippetByKey = {}
+            for (let i = 0; i < asyncPassages.length; ++i) {
+                const ap = asyncPassages[i]
+                const key = ap.bookId + ":" + ap.chapter
+                if (!asyncSnippetByKey[key] && ap.snippet)
+                    asyncSnippetByKey[key] = String(ap.snippet).replace(/[‹›]/g, "").trim()
+            }
+            const meaningHits = AppBookSearch.libraryResults || []
+            for (let i = 0; i < meaningHits.length; ++i) {
+                const hit = meaningHits[i]
                 if (bookOnly && hit.bookId !== scopedBookId)
                     continue
-                if (shown.indexOf(hit.bookId + ":" + hit.chapter) >= 0)
+                const key = hit.bookId + ":" + hit.chapter
+                if (shown[key])
                     continue
-                const book = library.book(hit.bookId)
-                const text = libraryIndex.passage(hit.bookId, hit.chapter, hit.start, Math.min(hit.end, hit.start + 160))
-                if (!book.id || text === "")
+                const book = bookMetaById(hit.bookId)
+                if (!book || !book.id)
                     continue
+                const asyncText = String(hit.snippet || hit.text || asyncSnippetByKey[key] || "").trim()
+                const subtitleText = asyncText !== ""
+                    ? qsTr("“%1”").arg(asyncText)
+                    : qsTr("Matching passage in %1").arg(chapterLabel(book, hit.chapter))
                 out.push({
                     kind: "text",
                     section: qsTr("By meaning"),
@@ -568,13 +651,14 @@ FocusScope {
                     chapter: hit.chapter,
                     offset: hit.start,
                     title: book.title + " · " + chapterLabel(book, hit.chapter),
-                    subtitle: qsTr("“%1…”").arg(text),
+                    subtitle: subtitleText,
                     hint: "",
                     glyph: Icons.sparkle,
                     cover: book.cover || "",
                     author: book.author || "",
                     bookTitle: book.title || "",
-                    quote: true,
+                    format: book.format || "",
+                    quote: asyncText !== "",
                 })
             }
         }
@@ -619,6 +703,7 @@ FocusScope {
             appendActions(out, mode, q, normQ, qTokens)
 
         results = out
+        syncResultsModel(out)
         selectedIndex = out.length > 0 ? 0 : -1
         list.currentIndex = selectedIndex
     }
@@ -674,14 +759,14 @@ FocusScope {
         interval: 450
         onTriggered: {
             const q = input.text.trim()
-            if (q.length >= 3 && !/^[>#@"]/.test(q) && bookSearch.canSearchByMeaning && bookSearch.booksPrepared > 0) {
+            if (q.length >= 3 && !/^[>#@"]/.test(q) && AppBookSearch.canSearchByMeaning && AppBookSearch.booksPrepared > 0) {
                 cmdPalette.meaningQuery = q
-                bookSearch.searchLibrary(q)
+                AppBookSearch.searchLibrary(q)
             }
         }
     }
     Connections {
-        target: library
+        target: AppLibrary
         function onPaletteSearchReady(requestId, payload) {
             if (!cmdPalette.open || requestId !== cmdPalette.activeSearchRequestId)
                 return
@@ -703,7 +788,7 @@ FocusScope {
         }
     }
     Connections {
-        target: bookSearch
+        target: AppBookSearch
         function onLibraryResultsChanged() {
             if (cmdPalette.open)
                 cmdPalette.composeResults(cmdPalette.parsePaletteQuery(), false)
@@ -712,11 +797,13 @@ FocusScope {
 
     visible: opacity > 0
     onVisibleChanged: {
-        if (!visible && !open)
-            results = []
+        if (!cmdPalette.visible && !cmdPalette.open) {
+            cmdPalette.results = []
+            resultsModel.clear()
+        }
     }
     opacity: open ? 1 : 0
-    Behavior on opacity { NumberAnimation { duration: theme.reducedMotion ? 0 : 140; easing.type: Easing.OutCubic } }
+    Behavior on opacity { NumberAnimation { duration: AppTheme.reducedMotion ? 0 : 140; easing.type: Easing.OutCubic } }
     Accessible.role: Accessible.Dialog
     Accessible.name: qsTr("Search everything")
 
@@ -758,7 +845,7 @@ FocusScope {
     // Scrim
     Rectangle {
         anchors.fill: parent
-        color: theme.scrim
+        color: AppTheme.scrim
         MouseArea {
             anchors.fill: parent
             acceptedButtons: Qt.AllButtons
@@ -774,32 +861,32 @@ FocusScope {
         y: Math.max(44, Math.min(112, parent.height * 0.14))
         width: Math.min(parent.width - 48, 680)
         height: Math.min(parent.height - y - 40, header.height + 1 + bodyHeight + footer.height + 1)
-        readonly property real bodyHeight: cmdPalette.results.length > 0
+        readonly property real bodyHeight: resultsModel.count > 0
             ? Math.min(Math.max(list.contentHeight, 60), Math.max(220, cmdPalette.height * 0.54))
             : 84
-        scale: cmdPalette.open || theme.reducedMotion ? 1.0 : 0.98
+        scale: cmdPalette.open || AppTheme.reducedMotion ? 1.0 : 0.98
         Behavior on scale {
-            enabled: !theme.reducedMotion
+            enabled: !AppTheme.reducedMotion
             NumberAnimation { duration: 160; easing.type: Easing.OutQuart }
         }
 
-        // Deep floating shadow (0 30px 90px rgba(0,0,0,0.6)).
+        // Deep floating shadow.
         Rectangle {
             anchors.fill: parent
             anchors.topMargin: 18
             anchors.margins: -8
             radius: card.radius > 0 ? card.radius + 8 : 0
-            color: theme.shadow
+            color: AppTheme.shadow
             opacity: 0.55
         }
 
         Rectangle {
             id: card
             anchors.fill: parent
-            radius: Ui.radius(14, theme.radius)
-            color: theme.raised
+            radius: Ui.radius(14, AppTheme.radius)
+            color: AppTheme.raised
             border.width: 1
-            border.color: Ui.tint(theme.ink1, 0.10)
+            border.color: Ui.tint(AppTheme.ink1, 0.10)
             clip: true
 
             MouseArea {
@@ -824,16 +911,16 @@ FocusScope {
                     Layout.preferredHeight: 18
                     stroke: 2
                     path: Icons.search
-                    color: theme.ink3
+                    color: AppTheme.ink3
                 }
 
                 TextInput {
                     id: input
                     Layout.fillWidth: true
                     Layout.alignment: Qt.AlignVCenter
-                    color: theme.ink1
-                    selectionColor: Ui.tint(theme.accent, 0.35)
-                    selectedTextColor: theme.ink1
+                    color: AppTheme.ink1
+                    selectionColor: Ui.tint(AppTheme.accent, 0.35)
+                    selectedTextColor: AppTheme.ink1
                     font.pixelSize: 17
                     clip: true
                     selectByMouse: true
@@ -848,7 +935,7 @@ FocusScope {
                         text: cmdPalette.reading
                             ? qsTr("Jump to book, passage, chapter, or action…")
                             : qsTr("Search books, passages, notes, or actions…")
-                        color: theme.ink4
+                        color: AppTheme.ink4
                         font.pixelSize: 17
                         elide: Text.ElideRight
                     }
@@ -860,7 +947,7 @@ FocusScope {
                     Layout.preferredHeight: 26
                     tabFocusable: false
                     glyph: Icons.close
-                    tone: theme.ink3
+                    tone: AppTheme.ink3
                     tip: qsTr("Clear")
                     onClicked: {
                         input.text = ""
@@ -892,7 +979,7 @@ FocusScope {
                 anchors.left: parent.left
                 anchors.right: parent.right
                 height: 1
-                color: Ui.tint(theme.ink1, 0.07)
+                color: Ui.tint(AppTheme.ink1, 0.07)
             }
 
             // Empty query-no-match state
@@ -903,13 +990,13 @@ FocusScope {
                 anchors.right: parent.right
                 horizontalAlignment: Text.AlignHCenter
                 verticalAlignment: Text.AlignVCenter
-                visible: cmdPalette.results.length === 0
+                visible: resultsModel.count === 0
                 text: qsTr("No matching books, passages, or actions")
-                color: theme.ink3
+                color: AppTheme.ink3
                 font.pixelSize: 13
             }
 
-            // Results list
+            // Results list backed by diffed ListModel
             ListView {
                 id: list
                 anchors.top: topDivider.bottom
@@ -921,25 +1008,38 @@ FocusScope {
                 topMargin: 4
                 bottomMargin: 8
                 clip: true
-                visible: cmdPalette.results.length > 0
+                visible: resultsModel.count > 0
                 boundsBehavior: Flickable.StopAtBounds
-                model: cmdPalette.results
+                model: resultsModel
                 currentIndex: cmdPalette.selectedIndex
                 Accessible.role: Accessible.List
                 ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
                 delegate: Column {
                     id: rowItem
-                    required property var modelData
                     required property int index
-                    readonly property bool showSection: index === 0 || cmdPalette.results[index - 1].section !== modelData.section
-                    readonly property bool selected: index === cmdPalette.selectedIndex
-                    readonly property bool isBookOrPassage: modelData.kind === "book" || modelData.kind === "text"
-                    readonly property bool isHighlight: modelData.kind === "mark" && modelData.markKind === "highlight"
-                    readonly property string badgeText: selected ? qsTr("Enter") : (modelData.hint || "")
+                    required property string kind
+                    required property string section
+                    required property bool showSection
+                    required property string title
+                    required property string subtitle
+                    required property string hint
+                    required property string glyph
+                    required property string cover
+                    required property string author
+                    required property string bookTitle
+                    required property string format
+                    required property string markKind
+                    required property string markColor
+                    required property bool quote
+
+                    readonly property bool selected: rowItem.index === cmdPalette.selectedIndex
+                    readonly property bool isBookOrPassage: rowItem.kind === "book" || rowItem.kind === "text"
+                    readonly property bool isHighlight: rowItem.kind === "mark" && rowItem.markKind === "highlight"
+                    readonly property string badgeText: rowItem.selected ? qsTr("Enter") : rowItem.hint
                     width: list.width
 
-                    // Sentence-case 11/600 section heading (07_command_palette).
+                    // Sentence-case 11/600 section heading.
                     Label {
                         visible: rowItem.showSection
                         width: parent.width
@@ -947,8 +1047,8 @@ FocusScope {
                         rightPadding: 10
                         topPadding: rowItem.index === 0 ? 6 : 12
                         bottomPadding: 4
-                        text: rowItem.modelData.section
-                        color: theme.ink4
+                        text: rowItem.section
+                        color: AppTheme.ink4
                         font.pixelSize: 11
                         font.weight: Font.DemiBold
                         font.letterSpacing: 0.22
@@ -957,20 +1057,20 @@ FocusScope {
                     Rectangle {
                         id: rowBg
                         width: parent.width
-                        height: (rowItem.modelData.subtitle || "") !== "" ? 46 : 38
-                        radius: Ui.radius(8, theme.radius)
-                        color: rowItem.selected ? Ui.tint(theme.accent, theme.light ? 0.14 : 0.16)
-                             : rowHover.hovered ? Ui.tint(theme.ink1, 0.05) : "transparent"
+                        height: rowItem.subtitle !== "" ? 46 : 38
+                        radius: Ui.radius(8, AppTheme.radius)
+                        color: rowItem.selected ? Ui.tint(AppTheme.accent, AppTheme.light ? 0.14 : 0.16)
+                             : rowHover.hovered ? Ui.tint(AppTheme.ink1, 0.05) : "transparent"
                         Accessible.role: Accessible.ListItem
                         Accessible.selected: rowItem.selected
                         Accessible.name: {
                             const parts = []
-                            if (rowItem.modelData.section)
-                                parts.push(rowItem.modelData.section)
-                            if (rowItem.modelData.title)
-                                parts.push(rowItem.modelData.title)
-                            if (rowItem.modelData.subtitle)
-                                parts.push(rowItem.modelData.subtitle)
+                            if (rowItem.section !== "")
+                                parts.push(rowItem.section)
+                            if (rowItem.title !== "")
+                                parts.push(rowItem.title)
+                            if (rowItem.subtitle !== "")
+                                parts.push(rowItem.subtitle)
                             return parts.join(", ")
                         }
 
@@ -989,17 +1089,18 @@ FocusScope {
                                 CoverImage {
                                     anchors.fill: parent
                                     visible: rowItem.isBookOrPassage
-                                    radius: Ui.radius(6, theme.radius)
-                                    source: rowItem.modelData.cover || ""
-                                    title: rowItem.modelData.bookTitle || rowItem.modelData.title || ""
-                                    author: rowItem.modelData.author || ""
+                                    radius: Ui.radius(6, AppTheme.radius)
+                                    source: rowItem.cover
+                                    title: rowItem.bookTitle !== "" ? rowItem.bookTitle : rowItem.title
+                                    author: rowItem.author
+                                    format: rowItem.format
                                 }
 
                                 Rectangle {
                                     anchors.fill: parent
                                     visible: !rowItem.isBookOrPassage
-                                    radius: Ui.radius(6, theme.radius)
-                                    color: Ui.tint(theme.ink1, 0.08)
+                                    radius: Ui.radius(6, AppTheme.radius)
+                                    color: Ui.tint(AppTheme.ink1, 0.08)
 
                                     Rectangle {
                                         anchors.centerIn: parent
@@ -1007,7 +1108,7 @@ FocusScope {
                                         width: 4
                                         height: 16
                                         radius: 2
-                                        color: cmdPalette.swatches[rowItem.modelData.color] || cmdPalette.swatches.yellow
+                                        color: cmdPalette.swatches[rowItem.markColor] || cmdPalette.swatches.yellow
                                     }
 
                                     Glyph {
@@ -1015,9 +1116,9 @@ FocusScope {
                                         visible: !rowItem.isHighlight
                                         width: 14
                                         height: 14
-                                        path: rowItem.modelData.glyph || Icons.book
-                                        color: (rowItem.modelData.kind === "action" || rowItem.modelData.kind === "ask" || rowItem.selected)
-                                               ? theme.accentInk : theme.ink2
+                                        path: rowItem.glyph !== "" ? rowItem.glyph : Icons.book
+                                        color: (rowItem.kind === "action" || rowItem.kind === "ask" || rowItem.selected)
+                                               ? AppTheme.accentInk : AppTheme.ink2
                                     }
                                 }
                             }
@@ -1030,21 +1131,21 @@ FocusScope {
                                 Label {
                                     id: rowTitle
                                     Layout.fillWidth: true
-                                    text: rowItem.modelData.title || ""
+                                    text: rowItem.title
                                     textFormat: Text.PlainText
-                                    color: theme.ink1
+                                    color: AppTheme.ink1
                                     font.pixelSize: 13
                                     font.weight: Font.Medium
                                     elide: Text.ElideRight
                                 }
                                 Label {
                                     Layout.fillWidth: true
-                                    visible: (rowItem.modelData.subtitle || "") !== ""
-                                    text: rowItem.modelData.subtitle || ""
+                                    visible: rowItem.subtitle !== ""
+                                    text: rowItem.subtitle
                                     textFormat: Text.PlainText
-                                    color: theme.ink3
-                                    font.family: rowItem.modelData.quote ? "Literata" : rowTitle.font.family
-                                    font.italic: !!rowItem.modelData.quote
+                                    color: AppTheme.ink3
+                                    font.family: rowItem.quote ? "Literata" : rowTitle.font.family
+                                    font.italic: rowItem.quote
                                     font.pixelSize: 12
                                     elide: Text.ElideRight
                                 }
@@ -1060,7 +1161,7 @@ FocusScope {
                         HoverHandler {
                             id: rowHover
                             cursorShape: Qt.PointingHandCursor
-                            onHoveredChanged: if (hovered) cmdPalette.selectedIndex = rowItem.index
+                            onHoveredChanged: if (rowHover.hovered) cmdPalette.selectedIndex = rowItem.index
                         }
                         TapHandler {
                             onTapped: cmdPalette.activate(rowItem.index)
@@ -1075,7 +1176,7 @@ FocusScope {
                 anchors.left: parent.left
                 anchors.right: parent.right
                 height: 1
-                color: Ui.tint(theme.ink1, 0.07)
+                color: Ui.tint(AppTheme.ink1, 0.07)
             }
 
             // 38 px footer with bold key hints and calm scope tagline.
@@ -1093,21 +1194,21 @@ FocusScope {
 
                     Row {
                         spacing: 4
-                        Label { text: "↑ ↓"; color: theme.ink2; font.pixelSize: 11; font.weight: Font.DemiBold }
-                        Label { text: qsTr("move"); color: theme.ink4; font.pixelSize: 11 }
+                        Label { text: "↑ ↓"; color: AppTheme.ink2; font.pixelSize: 11; font.weight: Font.DemiBold }
+                        Label { text: qsTr("move"); color: AppTheme.ink4; font.pixelSize: 11 }
                     }
                     Row {
                         spacing: 4
-                        Label { text: qsTr("Enter"); color: theme.ink2; font.pixelSize: 11; font.weight: Font.DemiBold }
-                        Label { text: qsTr("open"); color: theme.ink4; font.pixelSize: 11 }
+                        Label { text: qsTr("Enter"); color: AppTheme.ink2; font.pixelSize: 11; font.weight: Font.DemiBold }
+                        Label { text: qsTr("open"); color: AppTheme.ink4; font.pixelSize: 11 }
                     }
                     Row {
                         visible: cmdPalette.canScopeBook
                         spacing: 4
-                        Label { text: qsTr("Tab"); color: theme.ink2; font.pixelSize: 11; font.weight: Font.DemiBold }
+                        Label { text: qsTr("Tab"); color: AppTheme.ink2; font.pixelSize: 11; font.weight: Font.DemiBold }
                         Label {
                             text: cmdPalette.scope === "book" ? qsTr("everything") : qsTr("this book")
-                            color: theme.ink4
+                            color: AppTheme.ink4
                             font.pixelSize: 11
                         }
                     }
@@ -1118,7 +1219,7 @@ FocusScope {
                 Label {
                     Layout.rightMargin: 18
                     text: qsTr("Books, passages, your notes, and anything Clothbound can do")
-                    color: theme.ink4
+                    color: AppTheme.ink4
                     font.pixelSize: 11
                     elide: Text.ElideRight
                     Layout.maximumWidth: card.width * 0.52

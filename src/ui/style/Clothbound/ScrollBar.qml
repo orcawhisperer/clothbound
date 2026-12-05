@@ -1,5 +1,8 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Templates as T
+import ClothboundCore
 
 // A thin overlay scrollbar that shows while scrolling or hovered.
 T.ScrollBar {
@@ -22,12 +25,12 @@ T.ScrollBar {
         opacity: control.policy === T.ScrollBar.AlwaysOn || (control.active && control.size < 1.0)
                  ? (control.pressed ? 0.75 : control.hovered ? 0.6 : 0.42) : 0
         Behavior on opacity {
-            enabled: !theme.reducedMotion
-            NumberAnimation { duration: theme.reducedMotion ? 0 : 180 }
+            enabled: !AppTheme.reducedMotion
+            NumberAnimation { duration: AppTheme.reducedMotion ? 0 : 180 }
         }
         Behavior on implicitWidth {
-            enabled: !theme.reducedMotion
-            NumberAnimation { duration: theme.reducedMotion ? 0 : 100 }
+            enabled: !AppTheme.reducedMotion
+            NumberAnimation { duration: AppTheme.reducedMotion ? 0 : 100 }
         }
     }
 }

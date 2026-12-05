@@ -1,16 +1,19 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Shapes
+import ClothboundCore
 import "components"
 
 import "components/Icons.js" as Icons
 import "components/Ui.js" as Ui
 
-// First-launch 800×480 split welcome dialog (08_welcome.html): a 320 px warm
-// paper illustration pane on the left for all three steps, and Literata 30 px
-// titles, tactile keycaps, and ghost Skip / secondary action / primary CTA on
-// the right. Also serves the post-update "What's new" card.
+// First-launch 800×480 split welcome dialog: a 320 px warm paper illustration
+// pane on the left for all three steps, and Literata 30 px titles, tactile
+// keycaps, and ghost Skip / secondary action / primary CTA on the right.
+// Also serves the version-keyed post-update "What's new" card.
 FocusScope {
     id: welcome
 
@@ -18,9 +21,12 @@ FocusScope {
     // "welcome" or "whatsnew".
     property string mode: "welcome"
     property int page: 0
+    property bool awaitingFolderPick: false
 
     signal closed()
     signal addBooks()
+    signal browseCatalogs()
+    signal addFromUrl()
     signal showIntelligence()
 
     readonly property var pages: [
@@ -48,32 +54,56 @@ FocusScope {
         {
             kicker: qsTr("Going further"),
             title: qsTr("A companion that never reads ahead"),
-            lead: qsTr("Ask about the book, recap where you left off, see who's who. With Gemini and your own key, or a model on this computer."),
+            lead: qsTr("Ask about the book, recap where you left off, see who's who. With Cloud AI and your own key, or a model on this computer."),
             points: [
                 { key: "C", text: qsTr("Open the companion. It knows the book only up to your page.") },
-                { key: "✦", text: qsTr("Settings › Intelligence sets up a model here, or finds yours.") }
+                { key: "✦", text: qsTr("Settings › Intelligence sets up a model here, or connects OpenAI, Anthropic, Gemini, or OpenRouter.") }
             ],
             action: qsTr("Set up Intelligence")
         }
     ]
-    readonly property var news: [
-        qsTr("Add from URL (Ctrl+Shift+U): save web articles offline as EPUBs on a new Articles shelf, or fetch arXiv papers, EPUBs, and PDFs directly."),
-        qsTr("OPDS catalogs (Ctrl+Shift+O): browse free public-domain libraries or connect your own Calibre-Web, Kavita, or Komga server."),
-        qsTr("Adaptive Story & Study Companion (C) with Smart Scope, offline LaTeX math, spoken replies, and a resizable panel."),
-        qsTr("Visual PDF Snip & Explain (X) with Gemini or local Ollama vision models, plus Quick-Look citation peek and BibTeX/APA copy."),
-        qsTr("Built-in local MCP server (clothbound mcp) so your own coding or research agents can search your offline library privately."),
-        qsTr("Zero-flash page turns, soft page-turn sound, slim floating listening pill, and snappy scroll physics.")
-    ]
+
+    readonly property var releaseHighlights: ({
+        "0.6.0": [
+            qsTr("Unified Cloud AI: connect OpenAI, Anthropic, Gemini, or OpenRouter with your own key, or run models privately on this computer."),
+            qsTr("Offline narration pre-download & M4B audiobook export directly from the Narrator panel (V), plus Flatpak-safe save pickers."),
+            qsTr("Inline non-destructive metadata & custom cover editing in Book Details, plus browser-capture confirmation for clothbound:// links."),
+            qsTr("Portable folder backup & sync (Syncthing, Nextcloud, Git) with optional KOReader sidecar bridge and Obsidian vault export."),
+            qsTr("Native C++ AOT QML compilation, faster virtualized lists, dark-styled PDF cover cards, and RTL layout polish.")
+        ],
+        "0.5.2": [
+            qsTr("Unified Cloud AI support (OpenAI, Anthropic, Gemini, OpenRouter) alongside local Ollama and LM Studio servers."),
+            qsTr("Offline narration pre-download & M4B audiobook export in the Narrator panel (V), plus inline metadata & custom cover editing."),
+            qsTr("Portable folder backup & sync (Syncthing, Nextcloud, Git) with opt-in KOReader sidecar bridge and Obsidian vault export."),
+            qsTr("Add from URL (Ctrl+Shift+U) with browser-capture confirmation and OPDS catalogs (Ctrl+Shift+O)."),
+            qsTr("Adaptive Story & Study Companion (C) with Smart Scope, offline LaTeX math, spoken replies, and visual PDF Snip & Explain (X).")
+        ]
+    })
+
+    function hasHighlightsFor(ver) {
+        const key = String(ver || "").trim()
+        return key !== "" && !!releaseHighlights[key] && releaseHighlights[key].length > 0
+    }
+
+    readonly property var activeHighlights: {
+        const key = String(AppRuntime.version || "").trim()
+        if (releaseHighlights[key] && releaseHighlights[key].length > 0)
+            return releaseHighlights[key]
+        const keys = Object.keys(releaseHighlights)
+        return keys.length > 0 ? releaseHighlights[keys[0]] : []
+    }
 
     function show(which) {
         mode = which
         page = 0
+        awaitingFolderPick = false
         open = true
         forceActiveFocus()
     }
     function close() {
         if (!open)
             return
+        awaitingFolderPick = false
         open = false
         closed()
     }
@@ -84,21 +114,39 @@ FocusScope {
             close()
     }
 
+    // Advance Step 0 only after the user actually chooses one or more folders
+    // in the portal picker (never advancing if the picker was cancelled).
+    Connections {
+        target: AppPicker
+        function onChosen(urls) {
+            if (welcome.open && welcome.mode === "welcome" && welcome.page === 0 && welcome.awaitingFolderPick) {
+                welcome.awaitingFolderPick = false
+                if (urls && urls.length > 0)
+                    welcome.next()
+            }
+        }
+        function onFailed(message) {
+            welcome.awaitingFolderPick = false
+        }
+    }
+
     visible: opacity > 0
     opacity: open ? 1 : 0
-    Behavior on opacity { NumberAnimation { duration: theme.reducedMotion ? 0 : 150; easing.type: Easing.OutCubic } }
+    Behavior on opacity { NumberAnimation { duration: AppTheme.reducedMotion ? 0 : 150; easing.type: Easing.OutCubic } }
+    Accessible.role: Accessible.Dialog
+    Accessible.name: card.current ? card.current.title : qsTr("What's new")
 
-    Keys.onEscapePressed: close()
-    Keys.onReturnPressed: next()
-    Keys.onEnterPressed: next()
-    Keys.onSpacePressed: next()
-    Keys.onRightPressed: next()
-    Keys.onLeftPressed: if (page > 0) page--
+    Keys.onEscapePressed: welcome.close()
+    Keys.onReturnPressed: welcome.next()
+    Keys.onEnterPressed: welcome.next()
+    Keys.onSpacePressed: welcome.next()
+    Keys.onRightPressed: welcome.next()
+    Keys.onLeftPressed: if (welcome.page > 0) welcome.page--
 
     // Scrim
     Rectangle {
         anchors.fill: parent
-        color: theme.scrim
+        color: AppTheme.scrim
         MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons; onWheel: (wheel) => wheel.accepted = true }
     }
 
@@ -110,9 +158,9 @@ FocusScope {
         width: split ? Math.min(800, parent.width - 48) : Math.min(560, parent.width - 48)
         height: split ? Math.min(480, parent.height - 48)
                       : Math.min(parent.height - 48, Math.max(400, copyBody.implicitHeight + footer.implicitHeight + 92))
-        scale: welcome.open || theme.reducedMotion ? 1.0 : 0.98
+        scale: welcome.open || AppTheme.reducedMotion ? 1.0 : 0.98
         Behavior on scale {
-            enabled: !theme.reducedMotion
+            enabled: !AppTheme.reducedMotion
             NumberAnimation { duration: 180; easing.type: Easing.OutQuart }
         }
 
@@ -124,24 +172,25 @@ FocusScope {
                 { spread: 12, yOff: 15, alpha: 0.08 }
             ]
             Rectangle {
+                id: shadowLayer
                 required property var modelData
-                x: -modelData.spread
-                y: modelData.yOff
-                width: frame.width + modelData.spread * 2
-                height: frame.height + modelData.spread
-                radius: card.radius > 0 ? card.radius + modelData.spread : 0
-                color: theme.shadow
-                opacity: modelData.alpha
+                x: -shadowLayer.modelData.spread
+                y: shadowLayer.modelData.yOff
+                width: frame.width + shadowLayer.modelData.spread * 2
+                height: frame.height + shadowLayer.modelData.spread
+                radius: card.radius > 0 ? card.radius + shadowLayer.modelData.spread : 0
+                color: AppTheme.shadow
+                opacity: shadowLayer.modelData.alpha
             }
         }
 
         Rectangle {
             id: card
             anchors.fill: parent
-            radius: Ui.radius(16, theme.radius)
-            color: theme.raised
+            radius: Ui.radius(16, AppTheme.radius)
+            color: AppTheme.raised
             border.width: 1
-            border.color: Ui.tint(theme.ink1, 0.09)
+            border.color: Ui.tint(AppTheme.ink1, 0.09)
             clip: true
 
             readonly property var current: welcome.mode === "welcome" ? welcome.pages[welcome.page] : null
@@ -219,7 +268,7 @@ FocusScope {
                                 preferredRendererType: Shape.CurveRenderer
                                 ShapePath {
                                     strokeWidth: 0
-                                    fillColor: theme.accent
+                                    fillColor: AppTheme.accent
                                     PathSvg { path: "M0 0 H22 V32 L11 23 L0 32 Z" }
                                 }
                             }
@@ -278,7 +327,7 @@ FocusScope {
                                             width: parent.width * 0.52
                                             height: 4
                                             radius: 2
-                                            color: theme.accent
+                                            color: AppTheme.accent
                                             opacity: 0.9
                                         }
                                         Rectangle {
@@ -320,7 +369,7 @@ FocusScope {
                                 width: parent.width
                                 height: activeQuote.implicitHeight + 6
                                 radius: 4
-                                color: theme.accentRead
+                                color: AppTheme.accentRead
 
                                 Label {
                                     id: activeQuote
@@ -370,14 +419,14 @@ FocusScope {
                                     width: 26
                                     height: 26
                                     radius: 13
-                                    color: theme.accent
+                                    color: AppTheme.accent
                                     Glyph {
                                         anchors.centerIn: parent
                                         width: 12
                                         height: 12
                                         filled: true
                                         path: Icons.playSolid
-                                        color: theme.accentOn
+                                        color: AppTheme.accentOn
                                     }
                                 }
 
@@ -386,13 +435,14 @@ FocusScope {
                                 Repeater {
                                     model: [10, 18, 24, 14, 20, 8, 16, 22, 12]
                                     delegate: Rectangle {
+                                        id: eqBar
                                         required property int modelData
                                         required property int index
                                         anchors.verticalCenter: parent.verticalCenter
                                         width: 3
-                                        height: modelData
+                                        height: eqBar.modelData
                                         radius: 1.5
-                                        color: index < 6 ? "#CFC9BE" : "#6E6A63"
+                                        color: eqBar.index < 6 ? "#CFC9BE" : "#6E6A63"
                                     }
                                 }
                             }
@@ -415,7 +465,7 @@ FocusScope {
                                 strokeColor: "#26221D"
                                 strokeWidth: 0.9
                                 joinStyle: ShapePath.RoundJoin
-                                fillColor: theme.accentRead
+                                fillColor: AppTheme.accentRead
                                 PathSvg { path: "M48 12 L55.2 32.8 L76 40 L55.2 47.2 L48 68 L40.8 47.2 L20 40 L40.8 32.8 Z" }
                             }
                             ShapePath {
@@ -453,7 +503,7 @@ FocusScope {
                                 Label {
                                     id: cloudPillLbl
                                     anchors.centerIn: parent
-                                    text: qsTr("Gemini, your key")
+                                    text: qsTr("Cloud AI, your key")
                                     color: "#6A4410"
                                     font.pixelSize: 11
                                     font.weight: Font.DemiBold
@@ -490,7 +540,7 @@ FocusScope {
                             Label {
                                 Layout.fillWidth: true
                                 text: card.current ? card.current.kicker : qsTr("What's new")
-                                color: theme.accentInk
+                                color: AppTheme.accentInk
                                 font.pixelSize: 11
                                 font.weight: Font.DemiBold
                                 font.capitalization: Font.AllUppercase
@@ -499,8 +549,8 @@ FocusScope {
 
                             Label {
                                 Layout.fillWidth: true
-                                text: card.current ? card.current.title : qsTr("What's new in Clothbound %1").arg(Qt.application.version)
-                                color: theme.ink1
+                                text: card.current ? card.current.title : qsTr("What's new in Clothbound %1").arg(AppRuntime.version)
+                                color: AppTheme.ink1
                                 font.family: "Literata"
                                 font.pixelSize: card.current ? 30 : 24
                                 font.weight: Font.Medium
@@ -513,7 +563,7 @@ FocusScope {
                                 Layout.fillWidth: true
                                 visible: !!card.current
                                 text: card.current ? card.current.lead : ""
-                                color: theme.quote
+                                color: AppTheme.quote
                                 font.pixelSize: 14
                                 lineHeight: 1.5
                                 wrapMode: Text.Wrap
@@ -529,6 +579,7 @@ FocusScope {
                                 Repeater {
                                     model: card.current ? card.current.points : []
                                     delegate: RowLayout {
+                                        id: pointRow
                                         required property var modelData
                                         Layout.fillWidth: true
                                         spacing: 12
@@ -536,13 +587,13 @@ FocusScope {
                                         KeyHint {
                                             Layout.alignment: Qt.AlignTop
                                             Layout.topMargin: 1
-                                            text: modelData.key
+                                            text: pointRow.modelData.key
                                             keycap: true
                                         }
                                         Label {
                                             Layout.fillWidth: true
-                                            text: modelData.text
-                                            color: theme.ink2
+                                            text: pointRow.modelData.text
+                                            color: AppTheme.ink2
                                             font.pixelSize: 13
                                             lineHeight: 1.48
                                             wrapMode: Text.Wrap
@@ -551,7 +602,34 @@ FocusScope {
                                 }
                             }
 
-                            // Post-update "What's new" points (preserved Clothbound feature).
+                            // Step 0 quick-start alternatives for readers without local files yet.
+                            Flow {
+                                visible: welcome.mode === "welcome" && welcome.page === 0
+                                Layout.fillWidth: true
+                                Layout.topMargin: 4
+                                spacing: 8
+
+                                TextButton {
+                                    size: "compact"
+                                    glyph: Icons.globe
+                                    text: qsTr("Browse free catalogs")
+                                    onClicked: {
+                                        welcome.close()
+                                        welcome.browseCatalogs()
+                                    }
+                                }
+                                TextButton {
+                                    size: "compact"
+                                    glyph: Icons.link
+                                    text: qsTr("Add from URL")
+                                    onClicked: {
+                                        welcome.close()
+                                        welcome.addFromUrl()
+                                    }
+                                }
+                            }
+
+                            // Post-update "What's new" points keyed by release version.
                             ColumnLayout {
                                 visible: !card.current
                                 Layout.fillWidth: true
@@ -559,8 +637,9 @@ FocusScope {
                                 spacing: 10
 
                                 Repeater {
-                                    model: !card.current ? welcome.news : []
+                                    model: !card.current ? welcome.activeHighlights : []
                                     delegate: RowLayout {
+                                        id: newsRow
                                         required property string modelData
                                         Layout.fillWidth: true
                                         spacing: 10
@@ -570,12 +649,12 @@ FocusScope {
                                             Layout.preferredWidth: 6
                                             Layout.preferredHeight: 6
                                             radius: 3
-                                            color: theme.accent
+                                            color: AppTheme.accent
                                         }
                                         Label {
                                             Layout.fillWidth: true
-                                            text: modelData
-                                            color: theme.ink2
+                                            text: newsRow.modelData
+                                            color: AppTheme.ink2
                                             font.pixelSize: 13
                                             lineHeight: 1.45
                                             wrapMode: Text.Wrap
@@ -604,13 +683,14 @@ FocusScope {
                             Repeater {
                                 model: welcome.pages.length
                                 delegate: Rectangle {
+                                    id: stepDot
                                     required property int index
-                                    width: index === welcome.page ? 18 : 6
+                                    width: stepDot.index === welcome.page ? 18 : 6
                                     height: 6
                                     radius: 3
-                                    color: index === welcome.page ? theme.accent : Ui.tint(theme.ink1, 0.22)
+                                    color: stepDot.index === welcome.page ? AppTheme.accent : Ui.tint(AppTheme.ink1, 0.22)
                                     Behavior on width {
-                                        enabled: !theme.reducedMotion
+                                        enabled: !AppTheme.reducedMotion
                                         NumberAnimation { duration: 150 }
                                     }
                                 }
@@ -630,8 +710,8 @@ FocusScope {
                             text: card.current ? card.current.action : ""
                             onClicked: {
                                 if (welcome.page === 0) {
+                                    welcome.awaitingFolderPick = true
                                     welcome.addBooks()
-                                    welcome.next()
                                 } else {
                                     welcome.close()
                                     welcome.showIntelligence()

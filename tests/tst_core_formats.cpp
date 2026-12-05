@@ -7,6 +7,7 @@
 #include "app/notifier.h"
 #include "app/pointerdriver.h"
 #include "app/portalfilepicker.h"
+#include "app/qmlsingletons.h"
 #include "app/systemcheck.h"
 #include "app/theme.h"
 #include "app/translator.h"
@@ -997,11 +998,14 @@ void ClothboundTests::coverProviderBakesCornersAndSpineCrease() {
     wideSrc.fill(QColor(110, 150, 200));
     QVERIFY(wideSrc.save(widePath, "PNG"));
 
+    Theme themeObj;
+    ClothboundQml::ScopedOverrides qmlScope;
+    qmlScope.services.theme = &themeObj;
+    qmlScope.runtime.setHasCoverProvider(true);
+    qmlScope.runtime.setSettingsUrl(QUrl::fromLocalFile(dir.filePath(QStringLiteral("settings.ini"))));
+
     QQmlEngine engine;
     engine.addImageProvider(QStringLiteral("cover"), new CoverProvider);
-    Theme themeObj;
-    engine.rootContext()->setContextProperty(QStringLiteral("theme"), &themeObj);
-    engine.rootContext()->setContextProperty(QStringLiteral("hasCoverProvider"), true);
     QList<QQmlError> warnings;
     QObject::connect(&engine, &QQmlEngine::warnings, &engine,
                      [&](const QList<QQmlError> &errs) { warnings.append(errs); });
@@ -2470,8 +2474,8 @@ void ClothboundTests::wave5PdfLineBandsAndRealPageTurnSfx() {
         QVERIFY(apFile.open(QIODevice::ReadOnly));
         const QString apQml = QString::fromUtf8(apFile.readAll());
         QVERIFY(apQml.contains(QStringLiteral("qsTr(\"Page-turn sound\")")));
-        QVERIFY(apQml.contains(QStringLiteral("readingSettings.pageTurnSound")));
-        QVERIFY(apQml.contains(QStringLiteral("reader.playPageTurn(1)")));
+        QVERIFY(apQml.contains(QStringLiteral("panel.settings.pageTurnSound")));
+        QVERIFY(apQml.contains(QStringLiteral("AppReader.playPageTurn(1)")));
     }
 }
 
@@ -2643,10 +2647,10 @@ Item {
     QFile erFile(srcRoot + QStringLiteral("/ui/reader/EpubReader.qml"));
     QVERIFY(erFile.open(QIODevice::ReadOnly));
     const QString erQml = QString::fromUtf8(erFile.readAll());
-    QVERIFY(erQml.contains(QStringLiteral("appearance.open ? appearance.close() : view.showAppearance()")));
-    QVERIFY(erQml.contains(QStringLiteral("contents.open ? contents.close() : view.showContents()")));
-    QVERIFY(erQml.contains(QStringLiteral("marksPanel.open ? marksPanel.close() : view.showMarks()")));
-    QVERIFY(erQml.contains(QStringLiteral("voicePanel.open ? voicePanel.close() : view.showVoices()")));
+    QVERIFY(erQml.contains(QStringLiteral("view.appearance.open ? view.appearance.close() : view.showAppearance()")));
+    QVERIFY(erQml.contains(QStringLiteral("view.contents.open ? view.contents.close() : view.showContents()")));
+    QVERIFY(erQml.contains(QStringLiteral("view.marksPanel.open ? view.marksPanel.close() : view.showMarks()")));
+    QVERIFY(erQml.contains(QStringLiteral("view.voicePanel.open ? view.voicePanel.close() : view.showVoices()")));
 
     // Wave 6 TrayIcon checks: FLATPAK_ID icon, RTL/LTR menuTextDirection, and live retranslate revision bump.
     {
@@ -3335,12 +3339,21 @@ void ClothboundTests::opdsCoverProviderWiring() {
     QVERIFY(appContextCpp.contains(QStringLiteral("m_opds = std::make_unique<OpdsClient>(")));
     QVERIFY(appContextCpp.contains(
         QStringLiteral("engine.addImageProvider(QStringLiteral(\"opdscover\"), new OpdsCoverProvider(m_opds.get()));")));
-    QVERIFY(appContextCpp.contains(QStringLiteral("setContextProperty(QStringLiteral(\"syncBridge\"), m_syncBridge.get())")));
+    QVERIFY(!appContextCpp.contains(QStringLiteral("setContextProperty")));
+    QFile singletonsH(srcRoot + QStringLiteral("/app/qmlsingletons.h"));
+    QVERIFY(singletonsH.open(QIODevice::ReadOnly));
+    QVERIFY(QString::fromUtf8(singletonsH.readAll()).contains(QStringLiteral("QML_NAMED_ELEMENT(AppSync)")));
+    QFile singletonsCpp(srcRoot + QStringLiteral("/app/qmlsingletons.cpp"));
+    QVERIFY(singletonsCpp.open(QIODevice::ReadOnly));
+    QVERIFY(QString::fromUtf8(singletonsCpp.readAll()).contains(QStringLiteral("&AppContext::syncBridge")));
 
     QFile catalogsFile(srcRoot + QStringLiteral("/ui/library/CatalogsSheet.qml"));
     QVERIFY(catalogsFile.open(QIODevice::ReadOnly));
-    const QString catalogsQml = QString::fromUtf8(catalogsFile.readAll());
-    QVERIFY(catalogsQml.count(QStringLiteral("opds.coverImageUrl(")) >= 2);
+    QString catalogsQml = QString::fromUtf8(catalogsFile.readAll());
+    QFile entryListFile(srcRoot + QStringLiteral("/ui/library/CatalogsEntryList.qml"));
+    if (entryListFile.open(QIODevice::ReadOnly))
+        catalogsQml += QString::fromUtf8(entryListFile.readAll());
+    QVERIFY(catalogsQml.count(QStringLiteral("AppOpds.coverImageUrl(")) >= 2);
     QVERIFY(!catalogsQml.contains(QStringLiteral("source: entryWrap.modelData.thumbnailUrl")));
     QVERIFY(!catalogsQml.contains(QStringLiteral("source: navRow.isBookNav ? (entryWrap.modelData.thumbnailUrl")));
 }

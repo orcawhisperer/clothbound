@@ -1,6 +1,9 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Shapes
 import QtQuick.Templates as T
+import ClothboundCore
 
 // A select: a quiet button showing the choice, opening a menu-like list.
 T.ComboBox {
@@ -16,12 +19,22 @@ T.ComboBox {
     hoverEnabled: true
     font.pixelSize: 13
     opacity: enabled ? 1 : 0.45
+    readonly property int maxPopupHeight: Window.window ? Window.window.height : 600
 
     delegate: ItemDelegate {
         required property var model
         required property int index
-        width: ListView.view.width
-        text: model[control.textRole]
+        width: ListView.view ? ListView.view.width : control.width
+        text: {
+            if (control.textRole) {
+                const byRole = model[control.textRole]
+                if (byRole !== undefined && byRole !== null)
+                    return String(byRole)
+                if (model.modelData !== undefined && model.modelData !== null && model.modelData[control.textRole] !== undefined)
+                    return String(model.modelData[control.textRole])
+            }
+            return model.modelData !== undefined && model.modelData !== null ? String(model.modelData) : String(model)
+        }
         highlighted: control.highlightedIndex === index
         font.weight: control.currentIndex === index ? Font.DemiBold : Font.Normal
     }
@@ -64,24 +77,31 @@ T.ComboBox {
     background: Rectangle {
         implicitWidth: 140
         implicitHeight: 32
-        radius: Math.min(7, theme.radius)
+        radius: Math.min(7, AppTheme.radius)
         color: control.down || control.hovered ? control.palette.alternateBase : control.palette.button
         border.width: control.visualFocus ? 2 : 1
         border.color: control.visualFocus ? control.palette.highlight : control.palette.midlight
     }
 
     popup: T.Popup {
+        id: comboPopup
         y: control.height + 4
         width: Math.max(control.width, 160)
-        height: Math.min(contentItem.implicitHeight + topPadding + bottomPadding,
-                         (Window.window ? Window.window.height : 600) - topMargin - bottomMargin)
+        height: Math.min(comboPopup.contentItem.implicitHeight + comboPopup.topPadding + comboPopup.bottomPadding,
+                         control.maxPopupHeight - comboPopup.topMargin - comboPopup.bottomMargin)
         topMargin: 6
         bottomMargin: 6
         padding: 5
         palette: control.palette
 
-        enter: Transition { NumberAnimation { property: "opacity"; from: 0; to: 1; duration: 110 } }
-        exit: Transition { NumberAnimation { property: "opacity"; from: 1; to: 0; duration: 80 } }
+        enter: Transition {
+            enabled: !AppTheme.reducedMotion
+            NumberAnimation { property: "opacity"; from: 0; to: 1; duration: AppTheme.reducedMotion ? 0 : 110 }
+        }
+        exit: Transition {
+            enabled: !AppTheme.reducedMotion
+            NumberAnimation { property: "opacity"; from: 1; to: 0; duration: AppTheme.reducedMotion ? 0 : 80 }
+        }
 
         contentItem: ListView {
             clip: true
@@ -93,7 +113,7 @@ T.ComboBox {
         }
 
         background: Rectangle {
-            radius: Math.min(10, theme.radius)
+            radius: Math.min(10, AppTheme.radius)
             color: control.palette.light
             border.width: 1
             border.color: control.palette.dark

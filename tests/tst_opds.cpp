@@ -24,6 +24,7 @@
 #include <memory>
 
 #include "ai/keystore.h"
+#include "app/qmlsingletons.h"
 #include "app/theme.h"
 #include "app/translator.h"
 #include "library/library.h"
@@ -832,15 +833,18 @@ void OpdsTests::catalogsSheetQmlSmokeTest() {
         const QString cid = opds.addCatalog(QStringLiteral("Smoke Server"), server.url(QStringLiteral("/opds2")));
         QVERIFY(!cid.isEmpty());
 
+        ClothboundQml::ScopedOverrides qmlScope;
+        qmlScope.services.theme = &theme;
+        qmlScope.services.translator = &translator;
+        qmlScope.services.library = &lib;
+        qmlScope.services.opds = &opds;
+        qmlScope.runtime.setSettingsUrl(QUrl::fromLocalFile(dir.filePath(QStringLiteral("settings.ini"))));
+
         QQmlEngine engine;
         const QString repoSrc = QFileInfo(QFileInfo(QString::fromUtf8(__FILE__)).absoluteDir()
                                               .filePath(QStringLiteral("../src"))).canonicalFilePath();
         engine.addImportPath(repoSrc + QStringLiteral("/ui/style"));
         engine.addImageProvider(QStringLiteral("opdscover"), new OpdsCoverProvider(&opds));
-        engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
-        engine.rootContext()->setContextProperty(QStringLiteral("translator"), &translator);
-        engine.rootContext()->setContextProperty(QStringLiteral("library"), &lib);
-        engine.rootContext()->setContextProperty(QStringLiteral("opds"), &opds);
 
         QList<QQmlError> warnings;
         QObject::connect(&engine, &QQmlEngine::warnings, &engine,

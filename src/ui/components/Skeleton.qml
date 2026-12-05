@@ -1,4 +1,7 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
+import ClothboundCore
 
 import "Ui.js" as Ui
 
@@ -8,12 +11,12 @@ Rectangle {
 
     property bool shimmer: true
 
-    radius: Math.min(6, theme.radius)
+    radius: Math.min(6, AppTheme.radius)
     color: Ui.tint(palette.windowText, 0.06)
     clip: true
 
     Rectangle {
-        visible: skeleton.shimmer && !theme.reducedMotion
+        visible: skeleton.shimmer && !AppTheme.reducedMotion
         width: skeleton.width * 0.6
         height: skeleton.height
         gradient: Gradient {
@@ -23,7 +26,7 @@ Rectangle {
             GradientStop { position: 1; color: "transparent" }
         }
         XAnimator on x {
-            running: skeleton.shimmer && skeleton.visible && !theme.reducedMotion
+            running: skeleton.shimmer && skeleton.visible && !AppTheme.reducedMotion
             from: -skeleton.width * 0.6
             to: skeleton.width
             duration: 1400

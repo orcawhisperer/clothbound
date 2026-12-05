@@ -9,10 +9,12 @@
 #include "ai/illustrator.h"
 #include "ai/keystore.h"
 #include "ai/localsetup.h"
+#include "app/qmlsingletons.h"
 #include "app/theme.h"
 #include "app/translator.h"
 #include "audio/audiocache.h"
 #include "audio/narration.h"
+#include "audio/speechplayer.h"
 #include "formats/bookscheme.h"
 #include "formats/coverprovider.h"
 #include "library/library.h"
@@ -735,14 +737,19 @@ private slots:
         QFile qmlFile(srcRoot + QStringLiteral("/ui/CommandPalette.qml"));
         QVERIFY(qmlFile.open(QIODevice::ReadOnly));
         const QString cpQml = QString::fromUtf8(qmlFile.readAll());
-        QVERIFY2(cpQml.contains(QStringLiteral("library.searchPaletteAsync(")),
-                 "CommandPalette.qml must dispatch search via library.searchPaletteAsync()");
+        QVERIFY2(cpQml.contains(QStringLiteral("AppLibrary.searchPaletteAsync(")),
+                 "CommandPalette.qml must dispatch search via AppLibrary.searchPaletteAsync()");
         QVERIFY2(cpQml.contains(QStringLiteral("onPaletteSearchReady(")),
                  "CommandPalette.qml must receive async results via onPaletteSearchReady()");
-        QVERIFY2(!cpQml.contains(QStringLiteral("libraryIndex.search(")),
-                 "CommandPalette.qml must not call synchronous libraryIndex.search() on GUI thread");
-        QVERIFY2(!cpQml.contains(QStringLiteral("marks.searchAll(")),
-                 "CommandPalette.qml must not call synchronous marks.searchAll() on GUI thread");
+        QVERIFY2(!cpQml.contains(QStringLiteral("AppLibraryIndex.search(")) &&
+                     !cpQml.contains(QStringLiteral("libraryIndex.search(")),
+                 "CommandPalette.qml must not call synchronous LibraryIndex.search() on GUI thread");
+        QVERIFY2(!cpQml.contains(QStringLiteral("AppLibraryIndex.passage(")) &&
+                     !cpQml.contains(QStringLiteral("libraryIndex.passage(")),
+                 "CommandPalette.qml must not call synchronous LibraryIndex.passage() on GUI thread");
+        QVERIFY2(!cpQml.contains(QStringLiteral("AppMarks.searchAll(")) &&
+                     !cpQml.contains(QStringLiteral("marks.searchAll(")),
+                 "CommandPalette.qml must not call synchronous Marks.searchAll() on GUI thread");
 
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
@@ -778,26 +785,30 @@ private slots:
         AiServices ai(&gemini, &keys, library.database().connectionName());
         AudioCache audioCache(dir.filePath(QStringLiteral("audio")), library.database().connectionName());
         Narration narration(&ai, &audioCache, &reader, &library);
+        narration.m_player->setHeadless(true);
         Companion companion(&ai, &reader, library.database().connectionName());
         Illustrator illustrator(&ai, &reader, library.database().connectionName(), dir.filePath(QStringLiteral("pics")));
         LocalSetup localSetup(&ai);
         Theme theme(dir.filePath(QStringLiteral("no-omarchy")));
         Translator translator;
 
+        ClothboundQml::ScopedOverrides qmlScope;
+        qmlScope.services.theme = &theme;
+        qmlScope.services.translator = &translator;
+        qmlScope.services.library = &library;
+        qmlScope.services.libraryIndex = &libraryIndex;
+        qmlScope.services.reader = &reader;
+        qmlScope.services.marks = &marks;
+        qmlScope.services.bookSearch = &bookSearch;
+        qmlScope.services.ai = &ai;
+        qmlScope.services.narration = &narration;
+        qmlScope.services.companion = &companion;
+        qmlScope.services.illustrator = &illustrator;
+        qmlScope.services.localSetup = &localSetup;
+        qmlScope.runtime.setSettingsUrl(QUrl::fromLocalFile(dir.filePath(QStringLiteral("settings.ini"))));
+
         QQmlEngine engine;
         engine.addImportPath(srcRoot + QStringLiteral("/ui/style"));
-        engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
-        engine.rootContext()->setContextProperty(QStringLiteral("translator"), &translator);
-        engine.rootContext()->setContextProperty(QStringLiteral("library"), &library);
-        engine.rootContext()->setContextProperty(QStringLiteral("libraryIndex"), &libraryIndex);
-        engine.rootContext()->setContextProperty(QStringLiteral("reader"), &reader);
-        engine.rootContext()->setContextProperty(QStringLiteral("marks"), &marks);
-        engine.rootContext()->setContextProperty(QStringLiteral("bookSearch"), &bookSearch);
-        engine.rootContext()->setContextProperty(QStringLiteral("ai"), &ai);
-        engine.rootContext()->setContextProperty(QStringLiteral("narration"), &narration);
-        engine.rootContext()->setContextProperty(QStringLiteral("companion"), &companion);
-        engine.rootContext()->setContextProperty(QStringLiteral("illustrator"), &illustrator);
-        engine.rootContext()->setContextProperty(QStringLiteral("localSetup"), &localSetup);
 
         QList<QQmlError> warnings;
         QObject::connect(&engine, &QQmlEngine::warnings, &engine,

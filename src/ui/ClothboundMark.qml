@@ -1,5 +1,8 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Shapes
+import ClothboundCore
 
 // Clothbound's hardcover-and-ribbon geometric mark: compact (20–22 px) for the
 // sidebar brand header, or `wireframe: true` (72 px) with subtle spine and
@@ -9,8 +12,8 @@ Item {
 
     property bool wireframe: false
     property real size: 22
-    property color color: theme.accent
-    property color strokeColor: wireframe ? theme.ink4 : theme.accentInk
+    property color color: AppTheme.accent
+    property color strokeColor: wireframe ? AppTheme.ink4 : AppTheme.accentInk
 
     implicitWidth: size
     implicitHeight: size
@@ -55,7 +58,7 @@ Item {
         ShapePath {
             strokeColor: mark.wireframe ? mark.color : mark.strokeColor
             strokeWidth: mark.wireframe ? 0.9 : 1.4
-            fillColor: mark.wireframe ? theme.accentSoft : mark.color
+            fillColor: mark.wireframe ? AppTheme.accentSoft : mark.color
             capStyle: ShapePath.RoundCap
             joinStyle: ShapePath.RoundJoin
             PathSvg { path: "M12.5 2 V11 L14.5 9.2 L16.5 11 V2 Z" }

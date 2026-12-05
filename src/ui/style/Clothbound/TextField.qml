@@ -1,5 +1,8 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Templates as T
+import ClothboundCore
 
 // A text field: a quiet fill with a hairline, the accent ring when focused.
 T.TextField {
@@ -40,7 +43,7 @@ T.TextField {
     background: Rectangle {
         implicitWidth: 200
         implicitHeight: 32
-        radius: Math.min(7, theme.radius)
+        radius: Math.min(7, AppTheme.radius)
         color: control.palette.base
         border.width: control.activeFocus ? 2 : 1
         border.color: control.activeFocus ? control.palette.highlight : control.palette.midlight

@@ -1,5 +1,8 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Templates as T
+import ClothboundCore
 
 // A small, quick label: the overlay colour with a hairline, never a slab.
 T.ToolTip {
@@ -18,12 +21,12 @@ T.ToolTip {
     closePolicy: T.Popup.CloseOnEscape | T.Popup.CloseOnPressOutsideParent | T.Popup.CloseOnReleaseOutsideParent
 
     enter: Transition {
-        enabled: !theme.reducedMotion
-        NumberAnimation { property: "opacity"; from: 0; to: 1; duration: theme.reducedMotion ? 0 : 90 }
+        enabled: !AppTheme.reducedMotion
+        NumberAnimation { property: "opacity"; from: 0; to: 1; duration: AppTheme.reducedMotion ? 0 : 90 }
     }
     exit: Transition {
-        enabled: !theme.reducedMotion
-        NumberAnimation { property: "opacity"; from: 1; to: 0; duration: theme.reducedMotion ? 0 : 90 }
+        enabled: !AppTheme.reducedMotion
+        NumberAnimation { property: "opacity"; from: 1; to: 0; duration: AppTheme.reducedMotion ? 0 : 90 }
     }
 
     contentItem: Text {
@@ -35,7 +38,7 @@ T.ToolTip {
     }
 
     background: Rectangle {
-        radius: Math.min(6, theme.radius)
+        radius: Math.min(6, AppTheme.radius)
         color: control.palette.toolTipBase
         border.width: 1
         border.color: control.palette.dark

@@ -1,5 +1,8 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Templates as T
+import ClothboundCore
 
 // A slim track filling with the accent; a gliding segment when indeterminate.
 T.ProgressBar {
@@ -21,20 +24,20 @@ T.ProgressBar {
             radius: 2
             color: control.palette.highlight
             Behavior on width {
-                enabled: !theme.reducedMotion
-                NumberAnimation { duration: theme.reducedMotion ? 0 : 160 }
+                enabled: !AppTheme.reducedMotion
+                NumberAnimation { duration: AppTheme.reducedMotion ? 0 : 160 }
             }
         }
         Rectangle {
             id: glide
             visible: control.indeterminate
-            x: theme.reducedMotion ? (parent.width - width) / 2 : 0
+            x: AppTheme.reducedMotion ? (parent.width - width) / 2 : 0
             width: parent.width * 0.3
             height: parent.height
             radius: 2
             color: control.palette.highlight
             XAnimator on x {
-                running: control.indeterminate && control.visible && !theme.reducedMotion
+                running: control.indeterminate && control.visible && !AppTheme.reducedMotion
                 from: -glide.width
                 to: glide.parent.width
                 duration: 1100

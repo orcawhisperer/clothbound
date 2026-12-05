@@ -450,9 +450,9 @@ int main(int argc, char *argv[]) {
                 },
                 Qt::DirectConnection);
         }
-        // While debugging, a pointer that --run can move.
-        if (debugEnabled())
-            engine.rootContext()->setContextProperty(QStringLiteral("pointer"), new PointerDriver(window, &app));
+        // While debugging, expose a pointer driver via AppRuntime.pointer for --run.
+        if (debugEnabled() && ctx.runtime())
+            ctx.runtime()->setPointer(new PointerDriver(window, &app));
     }
 
     const QStringList steps = args.values(runOption);

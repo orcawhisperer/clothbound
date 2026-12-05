@@ -1,16 +1,19 @@
+pragma ComponentBehavior: Bound
+
 import QtCore
 import QtQml
 import QtQuick
 import QtQuick.Controls
+import ClothboundCore
 
 import "Icons.js" as Icons
 import "Ui.js" as Ui
 
 // The shell of a side panel: slides in from its edge over the page on a
 // critically damped curve (~260 ms, fade under reduced motion), with a title,
-// close button (Esc), hairline edge, soft shadow, and tactile inner-edge drag
-// resize handle (double-click resets to defaultWidth). Content goes inside
-// below the header; `headerExtra` sits beside the title.
+// close button (Esc), hairline edge, soft shadow, RTL mirroring, and tactile
+// inner-edge drag resize handle (double-click resets to defaultWidth).
+// Content goes inside below the header; `headerExtra` sits beside the title.
 FocusScope {
     id: panel
 
@@ -27,6 +30,8 @@ FocusScope {
     property real preferredWidth: defaultWidth
     readonly property real effectiveMaxWidth: Math.min(maxWidth, parent && parent.width > 0 ? Math.max(minWidth, Math.floor(parent.width * 0.65)) : maxWidth)
     readonly property bool resizing: resizeHandle.active
+    // Physical left/right edge respects RTL layout mirroring cleanly.
+    readonly property bool onLeft: LayoutMirroring.enabled ? !leftEdge : leftEdge
     property Settings persistedSettings: null
     property alias headerExtra: extra.data
     default property alias content: body.data
@@ -66,23 +71,23 @@ FocusScope {
         closed()
     }
 
-    onPersistKeyChanged: loadPersistedWidth()
+    onPersistKeyChanged: panel.loadPersistedWidth()
     onOpenChanged: {
-        if (!open) {
+        if (!panel.open) {
             resizeHandle.active = false
             resizeHandle.moved = false
             if (resetWidthAnim.running) {
                 resetWidthAnim.stop()
-                preferredWidth = resetWidthAnim.to
+                panel.preferredWidth = resetWidthAnim.to
             }
         }
     }
 
     Instantiator {
-        active: panel.persistKey !== "" && typeof settingsUrl !== "undefined" && String(settingsUrl) !== ""
+        active: panel.persistKey !== "" && AppRuntime.settingsUrl.toString() !== ""
         delegate: Settings {
             id: panelSettings
-            location: settingsUrl
+            location: AppRuntime.settingsUrl
             category: "ui"
             Component.onCompleted: {
                 panel.persistedSettings = panelSettings
@@ -99,7 +104,7 @@ FocusScope {
         id: resetWidthAnim
         target: panel
         property: "preferredWidth"
-        duration: theme.reducedMotion ? 0 : 180
+        duration: AppTheme.reducedMotion ? 0 : 180
         easing.type: Easing.OutCubic
     }
 
@@ -107,36 +112,38 @@ FocusScope {
     property real slideProgress: open ? 1 : 0
     Behavior on slideProgress {
         NumberAnimation {
-            duration: theme.reducedMotion ? 110 : (panel.open ? 260 : 210)
+            duration: AppTheme.reducedMotion ? 110 : (panel.open ? 260 : 210)
             easing.type: panel.open ? Easing.OutQuint : Easing.OutCubic
         }
     }
     readonly property real travel: width + 24
-    x: theme.reducedMotion
-       ? (leftEdge ? 0 : (parent ? parent.width - width : 0))
-       : (leftEdge ? -travel * (1 - slideProgress)
-                   : (parent ? parent.width - width + travel * (1 - slideProgress) : 0))
-    opacity: theme.reducedMotion ? slideProgress : Math.min(1, slideProgress * 2.5)
+    x: AppTheme.reducedMotion
+       ? (onLeft ? 0 : (parent ? parent.width - width : 0))
+       : (onLeft ? -travel * (1 - slideProgress)
+                 : (parent ? parent.width - width + travel * (1 - slideProgress) : 0))
+    opacity: AppTheme.reducedMotion ? slideProgress : Math.min(1, slideProgress * 2.5)
     visible: slideProgress > 0.005
-    Keys.onEscapePressed: close()
+    Accessible.role: Accessible.Pane
+    Accessible.name: title
+    Keys.onEscapePressed: panel.close()
 
     // A soft shadow toward the page, fading smoothly with drawer travel.
     Rectangle {
-        x: panel.leftEdge ? parent.width : -width
+        x: panel.onLeft ? parent.width : -width
         width: 18
         height: parent.height
         opacity: panel.slideProgress
         gradient: Gradient {
             orientation: Gradient.Horizontal
-            GradientStop { position: panel.leftEdge ? 0 : 1; color: Ui.tint("#000000", theme.light ? 0.08 : 0.28) }
-            GradientStop { position: panel.leftEdge ? 1 : 0; color: "transparent" }
+            GradientStop { position: panel.onLeft ? 0 : 1; color: Ui.tint("#000000", AppTheme.light ? 0.08 : 0.28) }
+            GradientStop { position: panel.onLeft ? 1 : 0; color: "transparent" }
         }
     }
     Rectangle {
         anchors.fill: parent
         color: panel.surfaceColor
         Rectangle {
-            x: panel.leftEdge ? parent.width - 1 : 0
+            x: panel.onLeft ? parent.width - 1 : 0
             width: 1
             height: parent.height
             color: panel.edgeColor
@@ -158,7 +165,7 @@ FocusScope {
         property real startParentX: 0
         property real startWidth: panel.defaultWidth
 
-        x: panel.leftEdge ? parent.width - 4 : -4
+        x: panel.onLeft ? parent.width - 4 : -4
         y: 0
         width: 8
         height: parent.height
@@ -173,47 +180,47 @@ FocusScope {
             if (!panel.parent)
                 return
             resetWidthAnim.stop()
-            const pt = mapToItem(panel.parent, mouse.x, mouse.y)
-            startParentX = pt.x
-            startWidth = panel.width
-            moved = false
-            active = true
+            const pt = resizeHandle.mapToItem(panel.parent, mouse.x, mouse.y)
+            resizeHandle.startParentX = pt.x
+            resizeHandle.startWidth = panel.width
+            resizeHandle.moved = false
+            resizeHandle.active = true
         }
         onPositionChanged: (mouse) => {
-            if (!active || !pressed || !panel.parent)
+            if (!resizeHandle.active || !resizeHandle.pressed || !panel.parent)
                 return
-            const pt = mapToItem(panel.parent, mouse.x, mouse.y)
-            const delta = panel.leftEdge ? (pt.x - startParentX) : (startParentX - pt.x)
-            if (!moved && Math.abs(delta) < 1)
+            const pt = resizeHandle.mapToItem(panel.parent, mouse.x, mouse.y)
+            const delta = panel.onLeft ? (pt.x - resizeHandle.startParentX) : (resizeHandle.startParentX - pt.x)
+            if (!resizeHandle.moved && Math.abs(delta) < 1)
                 return
-            moved = true
-            const clamped = Math.max(panel.minWidth, Math.min(panel.effectiveMaxWidth, Math.round(startWidth + delta)))
+            resizeHandle.moved = true
+            const clamped = Math.max(panel.minWidth, Math.min(panel.effectiveMaxWidth, Math.round(resizeHandle.startWidth + delta)))
             panel.preferredWidth = clamped
         }
         onReleased: {
-            if (!active)
+            if (!resizeHandle.active)
                 return
-            const didMove = moved
-            active = false
-            moved = false
+            const didMove = resizeHandle.moved
+            resizeHandle.active = false
+            resizeHandle.moved = false
             if (didMove)
                 panel.persistWidth(panel.width)
         }
         onCanceled: {
-            if (!active)
+            if (!resizeHandle.active)
                 return
-            const didMove = moved
-            active = false
-            moved = false
+            const didMove = resizeHandle.moved
+            resizeHandle.active = false
+            resizeHandle.moved = false
             if (didMove)
                 panel.persistWidth(panel.width)
         }
         onDoubleClicked: {
-            active = false
-            moved = false
+            resizeHandle.active = false
+            resizeHandle.moved = false
             const target = Math.max(panel.minWidth, Math.min(panel.effectiveMaxWidth, panel.defaultWidth))
             panel.persistWidth(target)
-            if (theme.reducedMotion) {
+            if (AppTheme.reducedMotion) {
                 panel.preferredWidth = target
             } else {
                 resetWidthAnim.stop()
@@ -231,7 +238,7 @@ FocusScope {
             color: panel.accentTone
             opacity: resizeHandle.active ? 0.8 : (resizeHandle.containsMouse ? 0.45 : 0)
             Behavior on opacity {
-                enabled: !theme.reducedMotion
+                enabled: !AppTheme.reducedMotion
                 NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
             }
         }

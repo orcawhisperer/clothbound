@@ -1,5 +1,8 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Templates as T
+import ClothboundCore
 
 T.Menu {
     id: control
@@ -16,19 +19,19 @@ T.Menu {
     delegate: MenuItem {}
 
     enter: Transition {
-        enabled: !theme.reducedMotion
-        NumberAnimation { property: "opacity"; from: 0; to: 1; duration: theme.reducedMotion ? 0 : 110; easing.type: Easing.OutCubic }
-        NumberAnimation { property: "scale"; from: theme.reducedMotion ? 1 : 0.97; to: 1; duration: theme.reducedMotion ? 0 : 130; easing.type: Easing.OutCubic }
+        enabled: !AppTheme.reducedMotion
+        NumberAnimation { property: "opacity"; from: 0; to: 1; duration: AppTheme.reducedMotion ? 0 : 110; easing.type: Easing.OutCubic }
+        NumberAnimation { property: "scale"; from: AppTheme.reducedMotion ? 1 : 0.97; to: 1; duration: AppTheme.reducedMotion ? 0 : 130; easing.type: Easing.OutCubic }
     }
     exit: Transition {
-        enabled: !theme.reducedMotion
-        NumberAnimation { property: "opacity"; from: 1; to: 0; duration: theme.reducedMotion ? 0 : 80 }
+        enabled: !AppTheme.reducedMotion
+        NumberAnimation { property: "opacity"; from: 1; to: 0; duration: AppTheme.reducedMotion ? 0 : 80 }
     }
 
     contentItem: ListView {
         implicitHeight: contentHeight
         model: control.contentModel
-        interactive: Window.window ? contentHeight + control.topPadding + control.bottomPadding > control.height : false
+        interactive: control.Window.window ? contentHeight + control.topPadding + control.bottomPadding > control.height : false
         clip: true
         currentIndex: control.currentIndex
         T.ScrollIndicator.vertical: ScrollIndicator {}
@@ -36,7 +39,7 @@ T.Menu {
 
     background: Rectangle {
         implicitWidth: 200
-        radius: Math.min(10, theme.radius)
+        radius: Math.min(10, AppTheme.radius)
         color: control.palette.light
         border.width: 1
         border.color: control.palette.dark
@@ -51,6 +54,6 @@ T.Menu {
         }
     }
 
-    T.Overlay.modal: Rectangle { color: theme.scrim }
+    T.Overlay.modal: Rectangle { color: AppTheme.scrim }
     T.Overlay.modeless: Rectangle { color: "transparent" }
 }

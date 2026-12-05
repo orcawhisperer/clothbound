@@ -1,5 +1,8 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
+import ClothboundCore
 
 import "Ui.js" as Ui
 
@@ -26,7 +29,7 @@ Rectangle {
 
     implicitWidth: keycap ? Math.max(28, label.implicitWidth + 12) : Math.max(18, label.implicitWidth + 10)
     implicitHeight: keycap ? 22 : 18
-    radius: Ui.radius(keycap ? 5 : 4, theme.radius)
+    radius: Ui.radius(keycap ? 5 : 4, AppTheme.radius)
     color: fillTone
     border.width: 1
     border.color: borderTone
@@ -52,6 +55,6 @@ Rectangle {
         color: hint.textTone
         font.pixelSize: 11
         font.weight: hint.keycap ? Font.DemiBold : Font.Medium
-        font.features: { "tnum": 1 }
+        font.features: ({ "tnum": 1 })
     }
 }

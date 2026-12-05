@@ -1,5 +1,8 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Templates as T
+import ClothboundCore
 
 T.ItemDelegate {
     id: control
@@ -24,7 +27,7 @@ T.ItemDelegate {
 
     background: Rectangle {
         implicitHeight: 28
-        radius: Math.min(6, theme.radius)
+        radius: Math.min(6, AppTheme.radius)
         color: control.highlighted ? control.palette.highlight
              : control.down ? control.palette.button
              : control.hovered ? control.palette.alternateBase : "transparent"

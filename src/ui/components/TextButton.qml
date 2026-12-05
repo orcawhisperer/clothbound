@@ -1,5 +1,8 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
+import ClothboundCore
 
 import "Ui.js" as Ui
 
@@ -29,10 +32,11 @@ AbstractButton {
     hoverEnabled: true
     focusPolicy: Qt.TabFocus
     opacity: enabled ? 1 : 0.42
+    Accessible.role: Accessible.Button
     Accessible.name: text
 
     background: Rectangle {
-        radius: Ui.radius(7, theme.radius)
+        radius: Ui.radius(7, AppTheme.radius)
         color: button.primary
              ? (button.enabled && button.pressed ? Qt.darker(button.accentColor, 1.12)
                 : button.enabled && button.hovered ? Qt.lighter(button.accentColor, 1.06) : button.accentColor)
@@ -41,13 +45,13 @@ AbstractButton {
                 : button.enabled && button.hovered ? Ui.tint(button.inkColor, 0.08) : "transparent")
              : (button.enabled && button.pressed ? Ui.tint(button.inkColor, 0.16)
                 : button.enabled && button.hovered ? Ui.tint(button.inkColor, 0.12) : Ui.tint(button.inkColor, 0.08))
-        Behavior on color { ColorAnimation { duration: 100 } }
+        Behavior on color { enabled: !AppTheme.reducedMotion; ColorAnimation { duration: 100 } }
 
         Rectangle {
             anchors.fill: parent
             anchors.margins: -3
             visible: button.visualFocus
-            radius: Ui.radius(10, theme.radius)
+            radius: Ui.radius(10, AppTheme.radius)
             color: "transparent"
             border.width: 2
             border.color: button.accentColor

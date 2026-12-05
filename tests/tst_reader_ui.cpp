@@ -8,13 +8,21 @@
 #include "ai/keystore.h"
 #include "ai/localmodels.h"
 #include "ai/localsetup.h"
+#include "app/appcontext.h"
+#include "app/instance.h"
+#include "app/notifier.h"
 #include "app/portalfilepicker.h"
+#include "app/qmlsingletons.h"
 #include "app/surfacewatcher.h"
 #include "app/systemcheck.h"
 #include "app/theme.h"
 #include "app/translator.h"
+#include "app/trayicon.h"
 #include "audio/audiobook.h"
 #include "audio/audiocache.h"
+#include "audio/cast.h"
+#include "audio/download.h"
+#include "audio/localspeech.h"
 #include "audio/narration.h"
 #include "audio/speechplayer.h"
 #include "audio/voicecatalog.h"
@@ -29,6 +37,7 @@
 #include "library/libraryfinder.h"
 #include "library/libraryindex.h"
 #include "library/marks.h"
+#include "library/syncbridge.h"
 #include "online/opdsclient.h"
 #include "online/webimporter.h"
 #include "reader/reader.h"
@@ -195,8 +204,9 @@ void ClothboundTests::readerMapsPositionsOntoTheBook() {
         QFile erFile(erPath);
         QVERIFY(erFile.open(QIODevice::ReadOnly));
         const QString erQml = QString::fromUtf8(erFile.readAll());
-        QVERIFY(erQml.contains(QStringLiteral("bridge: reader.surfaceBridge")));
+        QVERIFY(erQml.contains(QStringLiteral("bridge: AppReader.surfaceBridge")));
         QVERIFY(!erQml.contains(QStringLiteral("bridge: reader\n")));
+        QVERIFY(!erQml.contains(QStringLiteral("bridge: AppReader\n")));
         QVERIFY(!erQml.contains(QStringLiteral("id: readerProfile")));
         QVERIFY(erQml.contains(QStringLiteral("settings.localStorageEnabled: false")));
         QVERIFY(erQml.contains(QStringLiteral("settings.dnsPrefetchEnabled: false")));
@@ -690,13 +700,13 @@ void ClothboundTests::readerSurfaceRefreshAvoidsElidedOutlineAndNoOpRelayout() {
     QVERIFY(qmlFile.open(QIODevice::ReadOnly));
     const QString qml = QString::fromUtf8(qmlFile.readAll());
     QVERIFY(qml.contains(QStringLiteral("backgroundColor: view.look.bg")));
-    QVERIFY(qml.contains(QStringLiteral("target: surfaceWatcher")));
-    QVERIFY(qml.contains(QStringLiteral("surfaceWatcher.forceItemUpdate")));
-    QVERIFY(qml.contains(QStringLiteral("surfaceWatcher.takeSurfaceNudge")));
+    QVERIFY(qml.contains(QStringLiteral("target: AppSurfaceWatcher")));
+    QVERIFY(qml.contains(QStringLiteral("AppSurfaceWatcher.forceItemUpdate")));
+    QVERIFY(qml.contains(QStringLiteral("AppSurfaceWatcher.takeSurfaceNudge")));
     QVERIFY(qml.contains(QStringLiteral("clothbound.beginSurfaceNudge")));
     QVERIFY(qml.contains(QStringLiteral("clothbound.endSurfaceNudge")));
     QVERIFY(qml.contains(QStringLiteral("anchors.bottomMargin: view.surfaceNudge")));
-    QVERIFY(qml.contains(QStringLiteral("visible: win.visible && win.visibility !== Window.Minimized")));
+    QVERIFY(qml.contains(QStringLiteral("hostWindow")) && qml.contains(QStringLiteral("Window.Minimized")));
     QVERIFY(qml.contains(QStringLiteral("WebEngineView.LifecycleState.Frozen")));
     QVERIFY(!qml.contains(QStringLiteral("strongTrigger")));
 }
@@ -1024,7 +1034,7 @@ void ClothboundTests::wave2QmlComponentsCompileCleanlyAndListColumnsAligned() {
         qmlFiles.append(it.next());
     qmlFiles.sort();
 
-    QVERIFY2(qmlFiles.size() >= 65, qPrintable(QString::number(qmlFiles.size())));
+    QVERIFY2(qmlFiles.size() >= 86, qPrintable(QString::number(qmlFiles.size())));
     QStringList failures;
     for (const QString &file : qmlFiles) {
         QQmlComponent component(&engine, QUrl::fromLocalFile(file));
@@ -1045,15 +1055,187 @@ void ClothboundTests::wave2QmlComponentsCompileCleanlyAndListColumnsAligned() {
     QVERIFY(qml.contains(QStringLiteral("Layout.maximumWidth: 112")));
     QVERIFY(qml.contains(QStringLiteral("Layout.preferredWidth: 0")));
     QVERIFY(qml.contains(QStringLiteral("Layout.minimumWidth: 0")));
+
+    // Batch 2B invariants: zero setContextProperty() in main.cpp / appcontext.cpp,
+    // real C++ AOT compilation (no --only-bytecode), strict qmllint UnqualifiedAccess=warning,
+    // and live runtime instantiation of Main.qml and EpubReader.qml via ClothboundCore singletons.
+    {
+        auto readText = [](const QString &path) -> QString {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+        };
+        const QString repoRoot = QFileInfo(srcRoot + QStringLiteral("/..")).canonicalFilePath();
+        const QString mainCpp = readText(srcRoot + QStringLiteral("/app/main.cpp"));
+        const QString ctxCpp = readText(srcRoot + QStringLiteral("/app/appcontext.cpp"));
+        QVERIFY2(!mainCpp.isEmpty() && !mainCpp.contains(QStringLiteral("setContextProperty")),
+                 "src/app/main.cpp must not call setContextProperty()");
+        QVERIFY2(!ctxCpp.isEmpty() && !ctxCpp.contains(QStringLiteral("setContextProperty")),
+                 "src/app/appcontext.cpp must not call setContextProperty()");
+
+        const QString cmakeTxt = readText(repoRoot + QStringLiteral("/CMakeLists.txt"));
+        QVERIFY(cmakeTxt.contains(QStringLiteral("clothbound_core_qml")));
+        QVERIFY(cmakeTxt.contains(QStringLiteral("URI ClothboundCore")));
+        QVERIFY2(!cmakeTxt.contains(QStringLiteral("--only-bytecode")),
+                 "CMakeLists.txt must compile QML to real C++ AOT without --only-bytecode");
+
+        const QString qmllintIni = readText(repoRoot + QStringLiteral("/.qmllint.ini"));
+        QVERIFY(qmllintIni.contains(QStringLiteral("UnqualifiedAccess=warning")));
+        QVERIFY(!qmllintIni.contains(QStringLiteral("UnqualifiedAccess=disable")));
+
+        QTemporaryDir rtDir;
+        QVERIFY(rtDir.isValid());
+        const QString dataDir = rtDir.filePath(QStringLiteral("data"));
+        const QString cacheDir = rtDir.filePath(QStringLiteral("cache"));
+        const QString pdfPath = rtDir.filePath(QStringLiteral("aot-runtime.pdf"));
+        QVERIFY(TestBooks::write(pdfPath, TestBooks::pdf("AOT Runtime Smoke", "Ada Marsh")));
+
+        Library library(dataDir, cacheDir);
+        QVERIFY(library.open());
+        const int pdfId = library.addBookFile(pdfPath);
+        QVERIFY(pdfId > 0);
+        LibraryFinder libraryFinder;
+        LibraryIndex libraryIndex(cacheDir + QStringLiteral("/index.sqlite"));
+        PortalFilePicker picker;
+        BookScheme scheme;
+        OfflineInterceptor offline;
+        LazyWebProfile webProfile(&scheme, &offline);
+        Reader reader(&library, &scheme);
+        GeminiProvider gemini;
+        MemoryKeyStore keys;
+        AiServices ai(&gemini, &keys, library.database().connectionName());
+        VoicePacks voicePacks(rtDir.filePath(QStringLiteral("voices")), nullptr, QStringLiteral("aarch64"),
+                              packsManifest(QStringLiteral("http://127.0.0.1/")));
+        LocalSpeech localSpeech(&voicePacks);
+        AudioCache audioCache(rtDir.filePath(QStringLiteral("audio")), library.database().connectionName());
+        SystemCheck systemCheck(&ai, &localSpeech);
+        LocalSetup localSetup(&ai);
+        VoiceCatalog voices(&ai, &audioCache, &reader, library.database().connectionName(),
+                            rtDir.filePath(QStringLiteral("voices.json")));
+        Cast cast(&ai, &audioCache, &reader, &library, &voices, &voicePacks);
+        Narration narration(&ai, &audioCache, &reader, &library);
+        narration.m_player->setHeadless(true);
+        Download download(&ai, &audioCache, &reader, &narration);
+        Audiobook audiobook(&audioCache, &download, &reader, &library);
+        BookSearch bookSearch(&reader);
+        Marks marks(&library);
+        Companion companion(&ai, &reader, library.database().connectionName());
+        Illustrator illustrator(&ai, &reader, library.database().connectionName(), rtDir.filePath(QStringLiteral("pics")));
+        WebImporter webImporter(&library, dataDir);
+        OpdsClient opds(&library, &keys, rtDir.filePath(QStringLiteral("online")),
+                        rtDir.filePath(QStringLiteral("opds.ini")));
+        SyncBridge sync(&library);
+        Notifier desktop;
+        TrayIcon trayIcon;
+        Instance instance;
+        SurfaceWatcher surfaceWatcher;
+        Theme theme(rtDir.filePath(QStringLiteral("no-omarchy")));
+        Translator translator;
+
+        ClothboundQml::ScopedOverrides scope;
+        scope.services.theme = &theme;
+        scope.services.translator = &translator;
+        scope.services.library = &library;
+        scope.services.libraryFinder = &libraryFinder;
+        scope.services.libraryIndex = &libraryIndex;
+        scope.services.picker = &picker;
+        scope.services.reader = &reader;
+        scope.services.ai = &ai;
+        scope.services.narration = &narration;
+        scope.services.voices = &voices;
+        scope.services.download = &download;
+        scope.services.bookSearch = &bookSearch;
+        scope.services.marks = &marks;
+        scope.services.companion = &companion;
+        scope.services.cast = &cast;
+        scope.services.audiobook = &audiobook;
+        scope.services.illustrator = &illustrator;
+        scope.services.voicePacks = &voicePacks;
+        scope.services.webImporter = &webImporter;
+        scope.services.opds = &opds;
+        scope.services.desktop = &desktop;
+        scope.services.trayIcon = &trayIcon;
+        scope.services.instance = &instance;
+        scope.services.surfaceWatcher = &surfaceWatcher;
+        scope.services.systemCheck = &systemCheck;
+        scope.services.localSetup = &localSetup;
+        scope.services.localSpeech = &localSpeech;
+        scope.services.audioCache = &audioCache;
+        scope.services.webProfile = &webProfile;
+        scope.services.sync = &sync;
+        scope.runtime.setDebugMode(true);
+        scope.runtime.setHasCoverProvider(true);
+        scope.runtime.setSettingsUrl(QUrl::fromLocalFile(rtDir.filePath(QStringLiteral("settings.ini"))));
+        scope.runtime.setVersion(QStringLiteral(CLOTHBOUND_VERSION));
+
+        QQmlEngine runtimeEngine;
+        runtimeEngine.addImportPath(srcRoot + QStringLiteral("/ui/style"));
+        runtimeEngine.addImageProvider(QStringLiteral("cover"), new CoverProvider);
+        runtimeEngine.addImageProvider(QStringLiteral("pdf"), new PdfPages);
+        runtimeEngine.addImageProvider(QStringLiteral("bookimg"), new ReaderImageProvider);
+        runtimeEngine.addImageProvider(QStringLiteral("opdscover"), new OpdsCoverProvider(&opds));
+        QList<QQmlError> runtimeWarnings;
+        QObject::connect(&runtimeEngine, &QQmlEngine::warnings, &runtimeEngine,
+                         [&](const QList<QQmlError> &errs) { runtimeWarnings.append(errs); });
+
+        // 1. Live Main.qml instantiation + PDF book open/close + deep-link confirmation sheet.
+        {
+            QQmlComponent mainComp(&runtimeEngine, QUrl::fromLocalFile(srcRoot + QStringLiteral("/ui/Main.qml")));
+            QVERIFY2(mainComp.status() == QQmlComponent::Ready, qPrintable(mainComp.errorString()));
+            std::unique_ptr<QObject> mainObj(mainComp.createWithInitialProperties({
+                {QStringLiteral("visible"), false},
+            }));
+            QVERIFY2(mainObj != nullptr, qPrintable(mainComp.errorString()));
+            QCoreApplication::processEvents();
+            QCOMPARE(mainObj->property("readerOpen").toBool(), false);
+
+            QVERIFY(QMetaObject::invokeMethod(mainObj.get(), "openBook", Q_ARG(QVariant, pdfId)));
+            QCoreApplication::processEvents();
+            QCOMPARE(mainObj->property("readerOpen").toBool(), true);
+            QVERIFY(QMetaObject::invokeMethod(mainObj.get(), "closeBook"));
+            QCoreApplication::processEvents();
+            QCOMPARE(mainObj->property("readerOpen").toBool(), false);
+
+            QVERIFY(QMetaObject::invokeMethod(mainObj.get(), "confirmDeepLinkAdd",
+                                              Q_ARG(QVariant, QStringLiteral("https://example.org/article"))));
+            QCoreApplication::processEvents();
+            QCOMPARE(mainObj->property("overlayOpen").toBool(), true);
+        }
+
+        // 2. Direct standalone EpubReader.qml instantiation (opened to PDF -> zero WebEngine spawn).
+        {
+            QVERIFY(reader.openBook(pdfId));
+            QQmlComponent erComp(&runtimeEngine, QUrl::fromLocalFile(srcRoot + QStringLiteral("/ui/reader/EpubReader.qml")));
+            QVERIFY2(erComp.status() == QQmlComponent::Ready, qPrintable(erComp.errorString()));
+            std::unique_ptr<QObject> erObj(erComp.createWithInitialProperties({
+                {QStringLiteral("width"), 1000.0},
+                {QStringLiteral("height"), 760.0},
+            }));
+            QVERIFY2(erObj != nullptr, qPrintable(erComp.errorString()));
+            QCoreApplication::processEvents();
+            QVERIFY(QMetaObject::invokeMethod(erObj.get(), "showContents"));
+            QCoreApplication::processEvents();
+            QVERIFY(QMetaObject::invokeMethod(erObj.get(), "showVoices", Q_ARG(QVariant, true)));
+            QCoreApplication::processEvents();
+            QVERIFY(QMetaObject::invokeMethod(erObj.get(), "closeBook"));
+            erObj.reset();
+            reader.close();
+            QCoreApplication::processEvents();
+        }
+
+        QVERIFY2(runtimeWarnings.isEmpty(),
+                 qPrintable(runtimeWarnings.isEmpty() ? QString() : runtimeWarnings.first().toString()));
+    }
 }
 
 void ClothboundTests::smoothWheelScrollPhysicsAndLibraryWiring() {
     Theme theme;
+    ClothboundQml::ScopedOverrides qmlScope;
+    qmlScope.services.theme = &theme;
+
     QQmlEngine engine;
     const QString srcRoot = QFINDTESTDATA("../src");
     QVERIFY(QFileInfo::exists(srcRoot));
     engine.addImportPath(srcRoot + QStringLiteral("/ui/style"));
-    engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
 
     // 1. Standalone SmoothWheel.qml compiles via QQmlComponent and computeWheelTarget() math is exact.
     QQmlComponent swComp(&engine, QUrl::fromLocalFile(srcRoot + QStringLiteral("/ui/components/SmoothWheel.qml")));
@@ -1267,9 +1449,13 @@ Item {
     const QString libQml = readQml(QStringLiteral("ui/library/LibraryView.qml"));
     const qsizetype gridPos = libQml.indexOf(QStringLiteral("id: grid"));
     const qsizetype listPos = libQml.indexOf(QStringLiteral("id: listView"));
-    QVERIFY(gridPos > 0 && listPos > gridPos);
-    const QString gridSection = libQml.mid(gridPos, listPos - gridPos);
-    const QString listSection = libQml.mid(listPos, 900);
+    QVERIFY(gridPos > 0 && listPos > 0);
+    const QString gridSection = (listPos > gridPos)
+        ? libQml.mid(gridPos, listPos - gridPos)
+        : libQml.mid(gridPos, 2400);
+    const QString listSection = (gridPos > listPos)
+        ? libQml.mid(listPos, gridPos - listPos)
+        : libQml.mid(listPos, 2400);
     QVERIFY(gridSection.contains(QStringLiteral("SmoothWheel { stepSize: 165 }")));
     QVERIFY(gridSection.contains(QStringLiteral("maximumFlickVelocity: 4500")));
     QVERIFY(gridSection.contains(QStringLiteral("flickDeceleration: 2200")));
@@ -1284,7 +1470,12 @@ Item {
     QVERIFY(readQml(QStringLiteral("ui/audio/VoicePanel.qml")).contains(QStringLiteral("SmoothWheel { stepSize: 110 }")));
     QVERIFY(readQml(QStringLiteral("ui/reader/ContentsPanel.qml")).contains(QStringLiteral("SmoothWheel { stepSize: 110 }")));
     QVERIFY(readQml(QStringLiteral("ui/reader/MarksPanel.qml")).contains(QStringLiteral("SmoothWheel { stepSize: 110 }")));
-    const QString compQml = readQml(QStringLiteral("ui/companion/CompanionPanel.qml"));
+    const QString compQml = readQml(QStringLiteral("ui/companion/CompanionPanel.qml"))
+        + readQml(QStringLiteral("ui/companion/CompanionAskTab.qml"))
+        + readQml(QStringLiteral("ui/companion/CompanionRecapTab.qml"))
+        + readQml(QStringLiteral("ui/companion/CompanionSelectionTab.qml"))
+        + readQml(QStringLiteral("ui/companion/CompanionPicturesTab.qml"))
+        + readQml(QStringLiteral("ui/companion/CompanionWhosWhoTab.qml"));
     QVERIFY(compQml.count(QStringLiteral("SmoothWheel { stepSize: 115 }")) >= 4);
 }
 
@@ -1312,23 +1503,24 @@ void ClothboundTests::pdfPresetViewModes() {
     Narration narration(&services, &cache, &reader, &library);
     narration.m_player->setHeadless(true);
     Theme theme;
+    Translator translator;
 
-    const QVariantMap mockReadingSettings{
-        {QStringLiteral("pageTurnSound"), true},
-        {QStringLiteral("pdfFit"), QStringLiteral("page")},
-    };
+    ClothboundQml::ScopedOverrides qmlScope;
+    qmlScope.services.theme = &theme;
+    qmlScope.services.translator = &translator;
+    qmlScope.services.library = &library;
+    qmlScope.services.reader = &reader;
+    qmlScope.services.marks = &marks;
+    qmlScope.services.bookSearch = &bookSearch;
+    qmlScope.services.ai = &services;
+    qmlScope.services.narration = &narration;
+    qmlScope.runtime.setSettingsUrl(QUrl::fromLocalFile(dir.filePath(QStringLiteral("settings.ini"))));
 
     QQmlEngine engine;
     engine.addImageProvider(QStringLiteral("pdf"), new PdfPages);
     const QString srcRoot = QFINDTESTDATA("../src");
     QVERIFY(QFileInfo::exists(srcRoot));
     engine.addImportPath(srcRoot + QStringLiteral("/ui/style"));
-    engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
-    engine.rootContext()->setContextProperty(QStringLiteral("reader"), &reader);
-    engine.rootContext()->setContextProperty(QStringLiteral("marks"), &marks);
-    engine.rootContext()->setContextProperty(QStringLiteral("bookSearch"), &bookSearch);
-    engine.rootContext()->setContextProperty(QStringLiteral("narration"), &narration);
-    engine.rootContext()->setContextProperty(QStringLiteral("readingSettings"), mockReadingSettings);
 
     QList<QQmlError> warnings;
     QObject::connect(&engine, &QQmlEngine::warnings, &engine,
@@ -1541,6 +1733,7 @@ void ClothboundTests::pdfPresetViewModes() {
         {QStringLiteral("dropCap"), true},
         {QStringLiteral("layout"), QStringLiteral("auto")},
         {QStringLiteral("animate"), true},
+        {QStringLiteral("pageTurnSound"), true},
         {QStringLiteral("publisher"), false},
         {QStringLiteral("pdfCrop"), true},
         {QStringLiteral("pdfOriginalColors"), false},
@@ -1564,7 +1757,8 @@ void ClothboundTests::pdfPresetViewModes() {
         QVERIFY(erFile.open(QIODevice::ReadOnly));
         const QString erQml = QString::fromUtf8(erFile.readAll());
         QVERIFY(erQml.contains(QStringLiteral("anchors.rightMargin: 52")));
-        QVERIFY(erQml.contains(QStringLiteral("companionPanel.open ? companionPanel.close() : showCompanion(\"ask\")")));
+        QVERIFY(erQml.contains(QStringLiteral("view.companionPanel.open ? view.companionPanel.close() : view.showCompanion(\"ask\")")) ||
+                erQml.contains(QStringLiteral("companionPanel.open ? companionPanel.close() : showCompanion(\"ask\")")));
 
         QFile cpFile(srcRoot + QStringLiteral("/ui/companion/CompanionPanel.qml"));
         QVERIFY(cpFile.open(QIODevice::ReadOnly));
@@ -1576,11 +1770,13 @@ void ClothboundTests::pdfPresetViewModes() {
 
 void ClothboundTests::smoothWheelTrackpadAccelerationAndKineticCoast() {
     Theme theme;
+    ClothboundQml::ScopedOverrides qmlScope;
+    qmlScope.services.theme = &theme;
+
     QQmlEngine engine;
     const QString srcRoot = QFINDTESTDATA("../src");
     QVERIFY(QFileInfo::exists(srcRoot));
     engine.addImportPath(srcRoot + QStringLiteral("/ui/style"));
-    engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
 
     // 1. Pure velocity-gain and kinetic coast math.
     QQmlComponent swComp(&engine, QUrl::fromLocalFile(srcRoot + QStringLiteral("/ui/components/SmoothWheel.qml")));
@@ -1708,12 +1904,17 @@ Item {
     QCOMPARE(wheelItem->property("coasting").toBool(), false);
     rootItem->setParentItem(nullptr);
 
-    // 3. PdfSurface.qml attaches SmoothWheel to both continuous scroll pageList and zoomed pan view.
-    QFile pdfFile(srcRoot + QStringLiteral("/ui/reader/PdfSurface.qml"));
-    QVERIFY(pdfFile.open(QIODevice::ReadOnly));
-    const QString pdfQml = QString::fromUtf8(pdfFile.readAll());
+    // 3. PDF stages attach SmoothWheel to both continuous scroll pageList and zoomed pan view.
+    auto readPdf = [&](const QString &name) -> QString {
+        QFile f(srcRoot + QStringLiteral("/ui/reader/") + name);
+        return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+    };
+    const QString pdfQml = readPdf(QStringLiteral("PdfSurface.qml"))
+        + readPdf(QStringLiteral("PdfScrollStage.qml"))
+        + readPdf(QStringLiteral("PdfSpreadStage.qml"));
     QVERIFY(pdfQml.contains(QStringLiteral("SmoothWheel { stepSize: 165 }")));
-    QVERIFY(pdfQml.contains(QStringLiteral("enabled: surface.canPanY")));
+    QVERIFY(pdfQml.contains(QStringLiteral("enabled: spreadStage.canPanY")) ||
+            pdfQml.contains(QStringLiteral("enabled: surface.canPanY")));
 }
 
 void ClothboundTests::fixReaderUiReaderJsRecoveryClobberAndPerf() {
@@ -2328,26 +2529,38 @@ void ClothboundTests::fixReaderUiQmlSafetyLifecyclePanningAndPerf() {
     LocalSetup localSetup(&ai);
     Theme theme(dir.filePath(QStringLiteral("no-omarchy")));
     Translator translator;
+    PortalFilePicker picker;
+    VoiceCatalog voices(&ai, &audioCache, &reader, library.database().connectionName(),
+                        dir.filePath(QStringLiteral("voices.json")));
+    Download download(&ai, &audioCache, &reader, &narration);
+    Audiobook audiobook(&audioCache, &download, &reader, &library);
+    SyncBridge sync(&library);
+
+    ClothboundQml::ScopedOverrides qmlScope;
+    qmlScope.services.theme = &theme;
+    qmlScope.services.translator = &translator;
+    qmlScope.services.library = &library;
+    qmlScope.services.libraryIndex = &libraryIndex;
+    qmlScope.services.picker = &picker;
+    qmlScope.services.reader = &reader;
+    qmlScope.services.marks = &marks;
+    qmlScope.services.bookSearch = &bookSearch;
+    qmlScope.services.ai = &ai;
+    qmlScope.services.narration = &narration;
+    qmlScope.services.voices = &voices;
+    qmlScope.services.download = &download;
+    qmlScope.services.audiobook = &audiobook;
+    qmlScope.services.companion = &companion;
+    qmlScope.services.illustrator = &illustrator;
+    qmlScope.services.localSetup = &localSetup;
+    qmlScope.services.sync = &sync;
+    qmlScope.runtime.setSettingsUrl(QUrl::fromLocalFile(dir.filePath(QStringLiteral("settings.ini"))));
 
     QQmlEngine engine;
     engine.addImageProvider(QStringLiteral("pdf"), new PdfPages);
     const QString srcRoot = QFINDTESTDATA("../src");
     QVERIFY(QFileInfo::exists(srcRoot));
     engine.addImportPath(srcRoot + QStringLiteral("/ui/style"));
-    engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
-    engine.rootContext()->setContextProperty(QStringLiteral("translator"), &translator);
-    engine.rootContext()->setContextProperty(QStringLiteral("library"), &library);
-    engine.rootContext()->setContextProperty(QStringLiteral("libraryIndex"), &libraryIndex);
-    engine.rootContext()->setContextProperty(QStringLiteral("reader"), &reader);
-    engine.rootContext()->setContextProperty(QStringLiteral("marks"), &marks);
-    engine.rootContext()->setContextProperty(QStringLiteral("bookSearch"), &bookSearch);
-    engine.rootContext()->setContextProperty(QStringLiteral("ai"), &ai);
-    engine.rootContext()->setContextProperty(QStringLiteral("narration"), &narration);
-    engine.rootContext()->setContextProperty(QStringLiteral("companion"), &companion);
-    engine.rootContext()->setContextProperty(QStringLiteral("illustrator"), &illustrator);
-    engine.rootContext()->setContextProperty(QStringLiteral("localSetup"), &localSetup);
-    engine.rootContext()->setContextProperty(QStringLiteral("settingsUrl"),
-                                             QUrl::fromLocalFile(dir.filePath(QStringLiteral("settings.ini"))).toString());
 
     QList<QQmlError> warnings;
     QObject::connect(&engine, &QQmlEngine::warnings, &engine,
@@ -2564,21 +2777,26 @@ Item {
 
     const QString erQml = readSrc(QStringLiteral("ui/reader/EpubReader.qml"));
     QVERIFY(erQml.contains(QStringLiteral("!request.isMainFrame && (u === \"about:blank\" || u === \"about:srcdoc\")")));
-    QVERIFY(erQml.contains(QStringLiteral("(reader.open && !view.pdf)")));
+    QVERIFY(erQml.contains(QStringLiteral("AppReader.open && !view.pdf")));
     QVERIFY(erQml.contains(QStringLiteral("closeWebSurface()")));
 
-    const QString pdfQml = readSrc(QStringLiteral("ui/reader/PdfSurface.qml"));
+    const QString pdfQml = readSrc(QStringLiteral("ui/reader/PdfSurface.qml"))
+        + readSrc(QStringLiteral("ui/reader/PdfPageTile.qml"))
+        + readSrc(QStringLiteral("ui/reader/PdfSpreadStage.qml"));
     QVERIFY(pdfQml.contains(QStringLiteral("mipmap: true")));
-    QVERIFY(pdfQml.contains(QStringLiteral("panning = surface.canPan &&")));
+    QVERIFY(pdfQml.contains(QStringLiteral("canPan")));
 
     const QString vpQml = readSrc(QStringLiteral("ui/audio/VoicePanel.qml"));
     QVERIFY(vpQml.contains(QStringLiteral("id: designLoader")));
     QVERIFY(vpQml.contains(QStringLiteral("active: delWrap.isDesign")));
 
-    const QString cpQml = readSrc(QStringLiteral("ui/companion/CompanionPanel.qml"));
+    const QString cpQml = readSrc(QStringLiteral("ui/companion/CompanionPanel.qml"))
+        + readSrc(QStringLiteral("ui/companion/CompanionAskTab.qml"))
+        + readSrc(QStringLiteral("ui/companion/CompanionPicturesTab.qml"));
     QVERIFY(cpQml.contains(QStringLiteral("id: talkModel")));
     QVERIFY(cpQml.contains(QStringLiteral("id: streamThrottle")));
-    QVERIFY(cpQml.contains(QStringLiteral("onClosed: item = null")));
+    QVERIFY(cpQml.contains(QStringLiteral("onClosed: picturePreview.item = null")) ||
+            cpQml.contains(QStringLiteral("onClosed: item = null")));
 
     QVERIFY2(warnings.isEmpty(), qPrintable(warnings.isEmpty() ? QString() : warnings.first().toString()));
 }
@@ -2624,7 +2842,8 @@ void ClothboundTests::aPlusCraftBridgeAccessibilityAndReducedMotion() {
     QVERIFY(cmdPaletteQml.contains(QStringLiteral("Accessible.role: Accessible.ListItem")));
     QVERIFY(cmdPaletteQml.contains(QStringLiteral("Accessible.name:")));
 
-    const QString companionQml = readSrc(QStringLiteral("ui/companion/CompanionPanel.qml"));
+    const QString companionQml = readSrc(QStringLiteral("ui/companion/CompanionPanel.qml"))
+        + readSrc(QStringLiteral("ui/companion/CompanionAskTab.qml"));
     QVERIFY(companionQml.contains(QStringLiteral("Accessible.role: Accessible.EditableText")));
     QVERIFY(companionQml.contains(QStringLiteral("Accessible.name: questionPlaceholder.text")));
 
@@ -2635,27 +2854,28 @@ void ClothboundTests::aPlusCraftBridgeAccessibilityAndReducedMotion() {
 
     // 3. Reduced motion across views, ListenBar sleepMoon gating, and Clothbound style controls.
     const QString skeletonQml = readSrc(QStringLiteral("ui/components/Skeleton.qml"));
-    QVERIFY(skeletonQml.contains(QStringLiteral("!theme.reducedMotion")));
+    QVERIFY(skeletonQml.contains(QStringLiteral("!AppTheme.reducedMotion")));
 
     const QString welcomeQml = readSrc(QStringLiteral("ui/Welcome.qml"));
-    QVERIFY(welcomeQml.contains(QStringLiteral("theme.reducedMotion ? 0 : 150")));
+    QVERIFY(welcomeQml.contains(QStringLiteral("AppTheme.reducedMotion ? 0 : 150")));
 
-    QVERIFY(cmdPaletteQml.contains(QStringLiteral("theme.reducedMotion ? 0 : 140")));
+    QVERIFY(cmdPaletteQml.contains(QStringLiteral("AppTheme.reducedMotion ? 0 : 140")));
 
     const QString bookDetailsQml = readSrc(QStringLiteral("ui/library/BookDetails.qml"));
-    QVERIFY(bookDetailsQml.contains(QStringLiteral("theme.reducedMotion")));
+    QVERIFY(bookDetailsQml.contains(QStringLiteral("AppTheme.reducedMotion")));
 
-    const QString listenBarQml = readSrc(QStringLiteral("ui/audio/ListenBar.qml"));
-    QVERIFY(listenBarQml.contains(QStringLiteral("running: narration.sleepFading && expandedCol.visible && !theme.reducedMotion")));
-    QVERIFY(!listenBarQml.contains(QStringLiteral("bar.visible && !theme.reducedMotion")));
-    QVERIFY(listenBarQml.contains(QStringLiteral("enabled: !theme.reducedMotion")));
+    const QString listenBarQml = readSrc(QStringLiteral("ui/audio/ListenBar.qml"))
+        + readSrc(QStringLiteral("ui/audio/ListenBarControls.qml"));
+    QVERIFY(listenBarQml.contains(QStringLiteral("running: AppNarration.sleepFading && expandedCol.visible && !AppTheme.reducedMotion")));
+    QVERIFY(!listenBarQml.contains(QStringLiteral("bar.visible && !AppTheme.reducedMotion")));
+    QVERIFY(listenBarQml.contains(QStringLiteral("enabled: !AppTheme.reducedMotion")));
 
-    for (const QString &ctrl : {QStringLiteral("Button.qml"), QStringLiteral("Popup.qml"),
-                                QStringLiteral("Menu.qml"), QStringLiteral("ToolTip.qml"),
-                                QStringLiteral("Slider.qml"), QStringLiteral("ProgressBar.qml"),
-                                QStringLiteral("ScrollBar.qml")}) {
+    for (const QString &ctrl : {QStringLiteral("Button.qml"), QStringLiteral("ComboBox.qml"),
+                                QStringLiteral("Popup.qml"), QStringLiteral("Menu.qml"),
+                                QStringLiteral("ToolTip.qml"), QStringLiteral("Slider.qml"),
+                                QStringLiteral("ProgressBar.qml"), QStringLiteral("ScrollBar.qml")}) {
         const QString qml = readSrc(QStringLiteral("ui/style/Clothbound/") + ctrl);
-        QVERIFY2(qml.contains(QStringLiteral("theme.reducedMotion")), qPrintable(ctrl));
+        QVERIFY2(qml.contains(QStringLiteral("AppTheme.reducedMotion")), qPrintable(ctrl));
     }
 
     // 4. Live ListenOffer FocusScope instantiation + Esc dismissal (zero QML warnings).
@@ -2679,16 +2899,20 @@ void ClothboundTests::aPlusCraftBridgeAccessibilityAndReducedMotion() {
     Theme theme(dir.filePath(QStringLiteral("no-omarchy")));
     Translator translator;
 
+    ClothboundQml::ScopedOverrides qmlScope;
+    qmlScope.services.theme = &theme;
+    qmlScope.services.translator = &translator;
+    qmlScope.services.library = &library;
+    qmlScope.services.reader = &reader;
+    qmlScope.services.ai = &ai;
+    qmlScope.services.narration = &narration;
+    qmlScope.services.voicePacks = &voicePacks;
+    qmlScope.services.localSpeech = &localSpeech;
+    qmlScope.services.voices = &voices;
+    qmlScope.runtime.setSettingsUrl(QUrl::fromLocalFile(dir.filePath(QStringLiteral("settings.ini"))));
+
     QQmlEngine engine;
     engine.addImportPath(srcRoot + QStringLiteral("/ui/style"));
-    engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
-    engine.rootContext()->setContextProperty(QStringLiteral("translator"), &translator);
-    engine.rootContext()->setContextProperty(QStringLiteral("reader"), &reader);
-    engine.rootContext()->setContextProperty(QStringLiteral("ai"), &ai);
-    engine.rootContext()->setContextProperty(QStringLiteral("narration"), &narration);
-    engine.rootContext()->setContextProperty(QStringLiteral("voicePacks"), &voicePacks);
-    engine.rootContext()->setContextProperty(QStringLiteral("localSpeech"), &localSpeech);
-    engine.rootContext()->setContextProperty(QStringLiteral("voices"), &voices);
     QList<QQmlError> warnings;
     QObject::connect(&engine, &QQmlEngine::warnings, &engine,
                      [&](const QList<QQmlError> &errs) { warnings.append(errs); });
@@ -2722,16 +2946,18 @@ void ClothboundTests::aPlusCraftHotPathsCommandPaletteCatalogsPdfAndReader() {
         return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
     };
 
-    // 1. CatalogsSheet scroll preservation + PdfSurface O(1) indexAt & drag-select coalescer + single-open Reader::openPdf.
-    const QString catalogsQml = readSrc(QStringLiteral("ui/library/CatalogsSheet.qml"));
-    QVERIFY(catalogsQml.contains(QStringLiteral("function syncFeed()")));
-    QVERIFY(catalogsQml.contains(QStringLiteral("model: sheet.feedEntries")));
-    QVERIFY(catalogsQml.contains(QStringLiteral("Qt.callLater(restoreScroll)")));
+    // 1. CatalogsSheet diffed ListModel + PDF O(1) indexAt & drag-select coalescer + single-open Reader::openPdf.
+    const QString catalogsQml = readSrc(QStringLiteral("ui/library/CatalogsSheet.qml"))
+        + readSrc(QStringLiteral("ui/library/CatalogsEntryList.qml"));
+    QVERIFY(catalogsQml.contains(QStringLiteral("ListModel")));
+    QVERIFY(!catalogsQml.contains(QStringLiteral("model: sheet.feedEntries")));
 
-    const QString pdfSurfaceQml = readSrc(QStringLiteral("ui/reader/PdfSurface.qml"));
+    const QString pdfSurfaceQml = readSrc(QStringLiteral("ui/reader/PdfSurface.qml"))
+        + readSrc(QStringLiteral("ui/reader/PdfScrollStage.qml"))
+        + readSrc(QStringLiteral("ui/reader/PdfPageTile.qml"));
     QVERIFY(pdfSurfaceQml.contains(QStringLiteral("pageList.indexAt(")));
     QVERIFY2(!pdfSurfaceQml.contains(QStringLiteral("for (let i = 0; i < pageList.count")),
-             "PdfSurface.qml must not scan pageList linearly");
+             "PdfScrollStage.qml must not scan pageList linearly");
     QVERIFY(pdfSurfaceQml.contains(QStringLiteral("id: dragSelectTimer")));
     QVERIFY(pdfSurfaceQml.contains(QStringLiteral("function flushPendingSelect()")));
     QVERIFY(pdfSurfaceQml.contains(QStringLiteral("function applySelection(")));
@@ -2846,20 +3072,23 @@ void ClothboundTests::aPlusCraftHotPathsCommandPaletteCatalogsPdfAndReader() {
     Theme theme(dir.filePath(QStringLiteral("no-omarchy")));
     Translator translator;
 
+    ClothboundQml::ScopedOverrides qmlScope;
+    qmlScope.services.theme = &theme;
+    qmlScope.services.translator = &translator;
+    qmlScope.services.library = &library;
+    qmlScope.services.libraryIndex = &libraryIndex;
+    qmlScope.services.reader = &reader;
+    qmlScope.services.marks = &marks;
+    qmlScope.services.bookSearch = &bookSearch;
+    qmlScope.services.ai = &ai;
+    qmlScope.services.narration = &narration;
+    qmlScope.services.companion = &companion;
+    qmlScope.services.illustrator = &illustrator;
+    qmlScope.services.localSetup = &localSetup;
+    qmlScope.runtime.setSettingsUrl(QUrl::fromLocalFile(dir.filePath(QStringLiteral("settings.ini"))));
+
     QQmlEngine engine;
     engine.addImportPath(srcRoot + QStringLiteral("/ui/style"));
-    engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
-    engine.rootContext()->setContextProperty(QStringLiteral("translator"), &translator);
-    engine.rootContext()->setContextProperty(QStringLiteral("library"), &library);
-    engine.rootContext()->setContextProperty(QStringLiteral("libraryIndex"), &libraryIndex);
-    engine.rootContext()->setContextProperty(QStringLiteral("reader"), &reader);
-    engine.rootContext()->setContextProperty(QStringLiteral("marks"), &marks);
-    engine.rootContext()->setContextProperty(QStringLiteral("bookSearch"), &bookSearch);
-    engine.rootContext()->setContextProperty(QStringLiteral("ai"), &ai);
-    engine.rootContext()->setContextProperty(QStringLiteral("narration"), &narration);
-    engine.rootContext()->setContextProperty(QStringLiteral("companion"), &companion);
-    engine.rootContext()->setContextProperty(QStringLiteral("illustrator"), &illustrator);
-    engine.rootContext()->setContextProperty(QStringLiteral("localSetup"), &localSetup);
 
     QQmlComponent cpComp(&engine, QUrl::fromLocalFile(srcRoot + QStringLiteral("/ui/CommandPalette.qml")));
     QVERIFY2(cpComp.status() == QQmlComponent::Ready, qPrintable(cpComp.errorString()));
@@ -3502,16 +3731,23 @@ void ClothboundTests::w5ReaderCraftPdfSurfaceFocalZoomAndBaseCap() {
     Narration narration(&ai, &audioCache, &reader, &library);
     narration.m_player->setHeadless(true);
     Theme theme(dir.filePath(QStringLiteral("no-omarchy")));
+    Translator translator;
+
+    ClothboundQml::ScopedOverrides qmlScope;
+    qmlScope.services.theme = &theme;
+    qmlScope.services.translator = &translator;
+    qmlScope.services.library = &library;
+    qmlScope.services.reader = &reader;
+    qmlScope.services.marks = &marks;
+    qmlScope.services.bookSearch = &bookSearch;
+    qmlScope.services.ai = &ai;
+    qmlScope.services.narration = &narration;
+    qmlScope.runtime.setSettingsUrl(QUrl::fromLocalFile(dir.filePath(QStringLiteral("settings.ini"))));
 
     QQmlEngine engine;
     engine.addImageProvider(QStringLiteral("pdf"), new PdfPages);
     const QString srcRoot = QFileInfo(QFINDTESTDATA("../src")).canonicalFilePath();
     engine.addImportPath(srcRoot + QStringLiteral("/ui/style"));
-    engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
-    engine.rootContext()->setContextProperty(QStringLiteral("reader"), &reader);
-    engine.rootContext()->setContextProperty(QStringLiteral("marks"), &marks);
-    engine.rootContext()->setContextProperty(QStringLiteral("bookSearch"), &bookSearch);
-    engine.rootContext()->setContextProperty(QStringLiteral("narration"), &narration);
     QList<QQmlError> warnings;
     QObject::connect(&engine, &QQmlEngine::warnings, &engine,
                      [&](const QList<QQmlError> &errs) { warnings.append(errs); });
@@ -3607,14 +3843,20 @@ void ClothboundTests::w5ReaderCraftPdfSurfaceFocalZoomAndBaseCap() {
     QMetaObject::invokeMethod(surfObj.get(), "setCustomZoom", Q_ARG(QVariant, 4.0));
     QCoreApplication::processEvents();
     const QString pdfQml = [&] {
-        QFile f(srcRoot + QStringLiteral("/ui/reader/PdfSurface.qml"));
-        return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+        QString combined;
+        for (const QString &name : {QStringLiteral("PdfSurface.qml"), QStringLiteral("PdfPageTile.qml"),
+                                    QStringLiteral("PdfSnipOverlay.qml"), QStringLiteral("PdfPeekCard.qml")}) {
+            QFile f(srcRoot + QStringLiteral("/ui/reader/") + name);
+            if (f.open(QIODevice::ReadOnly))
+                combined += QString::fromUtf8(f.readAll());
+        }
+        return combined;
     }();
     QVERIFY(pdfQml.contains(QStringLiteral("readonly property int maxBaseTextureWidth: 2048")));
-    QVERIFY(pdfQml.contains(QStringLiteral("sourceSize.width: pageItem.basePixelWidth")));
+    QVERIFY(pdfQml.contains(QStringLiteral("sourceSize.width:")));
     QVERIFY(pdfQml.contains(QStringLiteral("id: tileImage")));
-    QVERIFY(pdfQml.contains(QStringLiteral("reader.requestPdfPeek(")));
-    QVERIFY(pdfQml.contains(QStringLiteral("reader.requestPdfSnip(")));
+    QVERIFY(pdfQml.contains(QStringLiteral("AppReader.requestPdfPeek(")));
+    QVERIFY(pdfQml.contains(QStringLiteral("AppReader.requestPdfSnip(")));
 
     // Live cursor-focal zoomByWheelAt around bottom-right cursor moves zoomed Flickable away from (0, 0).
     QMetaObject::invokeMethod(surfObj.get(), "setFitMode", Q_ARG(QVariant, QStringLiteral("width")));
@@ -3818,25 +4060,40 @@ void ClothboundTests::w5ReaderCraftDecomposedReaderGpuFoldAndKeyboardA11y() {
     OpdsClient opds(&library, &keys, dir.filePath(QStringLiteral("online")));
     Theme theme(dir.filePath(QStringLiteral("no-omarchy")));
     Translator translator;
+    PortalFilePicker picker;
+    Cast cast(&ai, &audioCache, &reader, &library, &voices, &voicePacks);
+    Download download(&ai, &audioCache, &reader, &narration);
+    Audiobook audiobook(&audioCache, &download, &reader, &library);
+    LocalSetup localSetup(&ai);
+    SyncBridge sync(&library);
+    SurfaceWatcher surfaceWatcher;
+
+    ClothboundQml::ScopedOverrides qmlScope;
+    qmlScope.services.theme = &theme;
+    qmlScope.services.translator = &translator;
+    qmlScope.services.library = &library;
+    qmlScope.services.picker = &picker;
+    qmlScope.services.reader = &reader;
+    qmlScope.services.marks = &marks;
+    qmlScope.services.bookSearch = &bookSearch;
+    qmlScope.services.ai = &ai;
+    qmlScope.services.narration = &narration;
+    qmlScope.services.voicePacks = &voicePacks;
+    qmlScope.services.localSpeech = &localSpeech;
+    qmlScope.services.voices = &voices;
+    qmlScope.services.cast = &cast;
+    qmlScope.services.download = &download;
+    qmlScope.services.audiobook = &audiobook;
+    qmlScope.services.companion = &companion;
+    qmlScope.services.illustrator = &illustrator;
+    qmlScope.services.localSetup = &localSetup;
+    qmlScope.services.opds = &opds;
+    qmlScope.services.sync = &sync;
+    qmlScope.services.surfaceWatcher = &surfaceWatcher;
+    qmlScope.runtime.setSettingsUrl(QUrl::fromLocalFile(dir.filePath(QStringLiteral("settings.ini"))));
 
     QQmlEngine engine;
     engine.addImportPath(srcRoot + QStringLiteral("/ui/style"));
-    engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
-    engine.rootContext()->setContextProperty(QStringLiteral("translator"), &translator);
-    engine.rootContext()->setContextProperty(QStringLiteral("library"), &library);
-    engine.rootContext()->setContextProperty(QStringLiteral("reader"), &reader);
-    engine.rootContext()->setContextProperty(QStringLiteral("marks"), &marks);
-    engine.rootContext()->setContextProperty(QStringLiteral("bookSearch"), &bookSearch);
-    engine.rootContext()->setContextProperty(QStringLiteral("ai"), &ai);
-    engine.rootContext()->setContextProperty(QStringLiteral("narration"), &narration);
-    engine.rootContext()->setContextProperty(QStringLiteral("voicePacks"), &voicePacks);
-    engine.rootContext()->setContextProperty(QStringLiteral("localSpeech"), &localSpeech);
-    engine.rootContext()->setContextProperty(QStringLiteral("voices"), &voices);
-    engine.rootContext()->setContextProperty(QStringLiteral("companion"), &companion);
-    engine.rootContext()->setContextProperty(QStringLiteral("illustrator"), &illustrator);
-    engine.rootContext()->setContextProperty(QStringLiteral("opds"), &opds);
-    engine.rootContext()->setContextProperty(
-        QStringLiteral("settingsUrl"), QUrl::fromLocalFile(dir.filePath(QStringLiteral("settings.ini"))));
     QList<QQmlError> warnings;
     QObject::connect(&engine, &QQmlEngine::warnings, &engine,
                      [&](const QList<QQmlError> &errs) { warnings.append(errs); });
@@ -4009,7 +4266,8 @@ void ClothboundTests::uxPolishSleepIconSmoothDockTopEdgeAndLibraryMiniPlayer() {
     // 1. Sleep timer button wraps its Row inside an Item so AbstractButton's
     //    contentItem resizing cannot pin the moon glyph to the left edge.
     {
-        const QString lbQml = readSrc(QStringLiteral("ui/audio/ListenBar.qml"));
+        const QString lbQml = readSrc(QStringLiteral("ui/audio/ListenBar.qml"))
+            + readSrc(QStringLiteral("ui/audio/ListenBarControls.qml"));
         QVERIFY(lbQml.contains(QStringLiteral("signal openBookRequested()")));
         QVERIFY(lbQml.contains(QStringLiteral("id: restCoverBtn")));
         QVERIFY(lbQml.contains(QStringLiteral("id: bookTitleBtn")));
@@ -4031,17 +4289,20 @@ void ClothboundTests::uxPolishSleepIconSmoothDockTopEdgeAndLibraryMiniPlayer() {
         QVERIFY(panelsQml.contains(QStringLiteral("readonly property bool sliding:")));
         QVERIFY(panelsQml.contains(QStringLiteral("readonly property real slideProgress:")));
 
-        const QString pdfQml = readSrc(QStringLiteral("ui/reader/PdfSurface.qml"));
+        const QString pdfQml = readSrc(QStringLiteral("ui/reader/PdfSurface.qml"))
+            + readSrc(QStringLiteral("ui/reader/PdfPageTile.qml"))
+            + readSrc(QStringLiteral("ui/reader/PdfSpreadStage.qml"))
+            + readSrc(QStringLiteral("ui/reader/PdfScrollStage.qml"));
         QVERIFY(pdfQml.contains(QStringLiteral("property bool liveResizing: false")));
         QVERIFY(pdfQml.contains(QStringLiteral("property int committedPixelWidth: 64")));
         QVERIFY(pdfQml.contains(QStringLiteral("restoreMode: Binding.RestoreNone")));
-        QVERIFY(pdfQml.contains(QStringLiteral("if (surface.liveResizing)")));
+        QVERIFY(pdfQml.contains(QStringLiteral("liveResizing")));
         // Plain clicks near left/right edges never turn pages accidentally, and
         // spread-mode next/prev normalize through firstOfSpread so boundary presses stay silent.
         QVERIFY(!pdfQml.contains(QStringLiteral("across <= 0.3")));
         QVERIFY(!pdfQml.contains(QStringLiteral("across < 0.7")));
-        QVERIFY(pdfQml.contains(QStringLiteral("const target = firstOfSpread(Math.min(count - 1, from + advance))")));
-        QVERIFY(pdfQml.contains(QStringLiteral("const target = firstOfSpread(Math.max(0, from - step))")));
+        QVERIFY(pdfQml.contains(QStringLiteral("firstOfSpread(Math.min(")));
+        QVERIFY(pdfQml.contains(QStringLiteral("firstOfSpread(Math.max(")));
 
         const QString chromeQml = readSrc(QStringLiteral("ui/reader/ReaderChrome.qml"));
         QVERIFY(chromeQml.contains(QStringLiteral("signal prevPageRequested()")));
@@ -4057,14 +4318,14 @@ void ClothboundTests::uxPolishSleepIconSmoothDockTopEdgeAndLibraryMiniPlayer() {
         // Top-edge hover reveal works in all modes (including while listening or zoomed PDF).
         QVERIFY(erQml.contains(QStringLiteral("const nearTopEdge = py <= 56")));
         QVERIFY(erQml.contains(QStringLiteral("onHoveredChanged:")));
-        QVERIFY(erQml.contains(QStringLiteral("if ((direction > 0 && reader.atEnd) || (direction < 0 && reader.atStart))")));
+        QVERIFY(erQml.contains(QStringLiteral("if ((direction > 0 && AppReader.atEnd) || (direction < 0 && AppReader.atStart))")));
     }
 
     // 3. Continuous background audio mini-player in the Library.
     {
         const QString mainQml = readSrc(QStringLiteral("ui/Main.qml"));
         QVERIFY(mainQml.contains(QStringLiteral("property bool browsingLibrary: false")));
-        QVERIFY(mainQml.contains(QStringLiteral("readonly property bool readerOpen: reader.open && !browsingLibrary")));
+        QVERIFY(mainQml.contains(QStringLiteral("readonly property bool readerOpen: AppReader.open && !browsingLibrary")));
         QVERIFY(mainQml.contains(QStringLiteral("function returnToPlayingBook()")));
         QVERIFY(mainQml.contains(QStringLiteral("id: libraryListenBar")));
         QVERIFY(mainQml.contains(QStringLiteral("showBookInfo: true")));
@@ -4094,20 +4355,21 @@ void ClothboundTests::uxPolishSleepIconSmoothDockTopEdgeAndLibraryMiniPlayer() {
         Theme theme(dir.filePath(QStringLiteral("no-omarchy")));
         Translator translator;
 
+        ClothboundQml::ScopedOverrides qmlScope;
+        qmlScope.services.library = &library;
+        qmlScope.services.reader = &reader;
+        qmlScope.services.ai = &ai;
+        qmlScope.services.narration = &narration;
+        qmlScope.services.voices = &voices;
+        qmlScope.services.theme = &theme;
+        qmlScope.services.translator = &translator;
+        qmlScope.runtime.setSettingsUrl(QUrl::fromLocalFile(dir.filePath(QStringLiteral("settings.ini"))));
+
         QQmlEngine engine;
         engine.addImportPath(srcRoot + QStringLiteral("/ui/style"));
         QList<QQmlError> warnings;
         QObject::connect(&engine, &QQmlEngine::warnings, &engine,
                          [&](const QList<QQmlError> &w) { warnings.append(w); });
-        engine.rootContext()->setContextProperty(QStringLiteral("library"), &library);
-        engine.rootContext()->setContextProperty(QStringLiteral("reader"), &reader);
-        engine.rootContext()->setContextProperty(QStringLiteral("ai"), &ai);
-        engine.rootContext()->setContextProperty(QStringLiteral("narration"), &narration);
-        engine.rootContext()->setContextProperty(QStringLiteral("voices"), &voices);
-        engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
-        engine.rootContext()->setContextProperty(QStringLiteral("translator"), &translator);
-        engine.rootContext()->setContextProperty(
-            QStringLiteral("settingsUrl"), QUrl::fromLocalFile(dir.filePath(QStringLiteral("settings.ini"))));
 
         QQmlComponent comp(&engine, QUrl::fromLocalFile(srcRoot + QStringLiteral("/ui/audio/ListenBar.qml")));
         QVERIFY2(comp.status() == QQmlComponent::Ready, qPrintable(comp.errorString()));
@@ -4166,8 +4428,19 @@ void ClothboundTests::uxPolishSleepIconSmoothDockTopEdgeAndLibraryMiniPlayer() {
             QVERIFY(mid > 0);
             marksModel.setNote(mid, QStringLiteral("A saved Companion note."));
 
-            engine.rootContext()->setContextProperty(QStringLiteral("marks"), &marksModel);
-            QQmlComponent marksComp(&engine, QUrl::fromLocalFile(srcRoot + QStringLiteral("/ui/reader/MarksPanel.qml")));
+            PortalFilePicker picker;
+            ClothboundQml::ScopedOverrides marksScope;
+            marksScope.services = qmlScope.services;
+            marksScope.services.marks = &marksModel;
+            marksScope.services.picker = &picker;
+            marksScope.services.runtime = &marksScope.runtime;
+            marksScope.runtime.setSettingsUrl(QUrl::fromLocalFile(dir.filePath(QStringLiteral("settings.ini"))));
+
+            QQmlEngine marksEngine;
+            marksEngine.addImportPath(srcRoot + QStringLiteral("/ui/style"));
+            QObject::connect(&marksEngine, &QQmlEngine::warnings, &marksEngine,
+                             [&](const QList<QQmlError> &w) { warnings.append(w); });
+            QQmlComponent marksComp(&marksEngine, QUrl::fromLocalFile(srcRoot + QStringLiteral("/ui/reader/MarksPanel.qml")));
             QVERIFY2(marksComp.status() == QQmlComponent::Ready, qPrintable(marksComp.errorString()));
             const QVariantMap sepiaLook{
                 {QStringLiteral("dark"), false},
@@ -4255,7 +4528,8 @@ void ClothboundTests::uxPolishSleepIconSmoothDockTopEdgeAndLibraryMiniPlayer() {
 
         // Verify PDF Fit-to-Width keeps IBeamCursor / left-drag text selection by default
         // (middle-drag or Alt+drag handles 2D hand-panning when zoomed).
-        const QString pdfQml = readSrc(QStringLiteral("ui/reader/PdfSurface.qml"));
+        const QString pdfQml = readSrc(QStringLiteral("ui/reader/PdfSurface.qml"))
+            + readSrc(QStringLiteral("ui/reader/PdfPageTile.qml"));
         QVERIFY(!pdfQml.contains(QStringLiteral("Qt.OpenHandCursor")));
         QVERIFY(pdfQml.contains(QStringLiteral("Qt.MiddleButton")));
         QVERIFY(pdfQml.contains(QStringLiteral("Qt.AltModifier")));

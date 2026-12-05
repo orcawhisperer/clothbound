@@ -1,6 +1,6 @@
 .pragma library
 
-// The page's colors. "Omarchy" wears the desktop theme and follows it live;
+// The page's colors. "omarchy" wears the desktop theme and follows it live;
 // the others are fixed, tuned for long reading.
 
 var order = ["omarchy", "paper", "sepia", "dusk", "night"]
@@ -58,9 +58,10 @@ function palette(id, theme) {
     return p
 }
 
-function name(id) {
+function name(id, omarchyAvailable) {
     return id === "paper" ? qsTr("Paper")
          : id === "sepia" ? qsTr("Sepia")
          : id === "dusk" ? qsTr("Dusk")
-         : id === "night" ? qsTr("Night") : qsTr("Omarchy")
+         : id === "night" ? qsTr("Night")
+         : (omarchyAvailable ? qsTr("Omarchy") : qsTr("Match desktop"))
 }

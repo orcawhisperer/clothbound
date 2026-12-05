@@ -46,6 +46,7 @@ if(CLOTHBOUND_BUILD_TESTS)
     target_link_libraries(clothbound_tests
         PRIVATE
             clothbound_app
+            $<LINK_LIBRARY:WHOLE_ARCHIVE,clothbound_core_qml>
             Qt6::Test
     )
 
@@ -112,6 +113,7 @@ if(CLOTHBOUND_BUILD_TESTS)
     target_link_libraries(tst_w8_storage_palette
         PRIVATE
             clothbound_app
+            $<LINK_LIBRARY:WHOLE_ARCHIVE,clothbound_core_qml>
             Qt6::Test
     )
     add_test(NAME tst_w8_storage_palette COMMAND tst_w8_storage_palette)
@@ -181,6 +183,19 @@ if(CLOTHBOUND_BUILD_TESTS)
         ENVIRONMENT "${_tsan_test_env}"
         TIMEOUT 180
     )
+
+    if(CLOTHBOUND_SANITIZER STREQUAL "tsan" AND UNIX AND NOT APPLE)
+        foreach(_tsan_target IN ITEMS
+            clothbound_tests
+            tst_concurrency
+            tst_w8_storage_palette
+            tst_w8_passage_quant
+            tst_w8_mcp_cli
+            tst_scanner_flatpak)
+            target_sources(${_tsan_target} PRIVATE tsan_qt_clockjoin.cpp)
+            target_link_options(${_tsan_target} PRIVATE -Wl,--export-dynamic-symbol=pthread_clockjoin_np)
+        endforeach()
+    endif()
 endif()
 
 if(CLOTHBOUND_BUILD_BENCH)

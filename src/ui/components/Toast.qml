@@ -1,5 +1,8 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
+import ClothboundCore
 
 import "Ui.js" as Ui
 
@@ -46,23 +49,28 @@ Rectangle {
     property bool shown: false
     property real bottomClearance: 28
 
-    anchors.horizontalCenter: parent.horizontalCenter
-    y: parent.height - (shown || theme.reducedMotion ? height + bottomClearance : -height)
+    anchors.horizontalCenter: parent ? parent.horizontalCenter : undefined
+    y: (parent ? parent.height : 0) - (shown || AppTheme.reducedMotion ? height + bottomClearance : -height)
     Behavior on y {
-        enabled: !theme.reducedMotion
+        enabled: !AppTheme.reducedMotion
         NumberAnimation { duration: 280; easing.type: Easing.OutQuart }
     }
     opacity: shown ? 1 : 0
-    Behavior on opacity { NumberAnimation { duration: 160 } }
+    Behavior on opacity {
+        enabled: !AppTheme.reducedMotion
+        NumberAnimation { duration: AppTheme.reducedMotion ? 0 : 160 }
+    }
     visible: opacity > 0
     z: 50
+    Accessible.role: Accessible.AlertMessage
+    Accessible.name: message
 
-    width: Math.min(row.implicitWidth + 28, parent.width - 48)
+    width: Math.min(row.implicitWidth + 28, Math.max(120, (parent ? parent.width : 480) - 48))
     height: 42
-    radius: Ui.radius(12, theme.radius)
-    color: theme.overlay
+    radius: Ui.radius(12, AppTheme.radius)
+    color: AppTheme.overlay
     border.width: 1
-    border.color: Ui.tint(theme.ink1, 0.08)
+    border.color: Ui.tint(AppTheme.ink1, 0.08)
 
     // Soft floating elevation shadow.
     Rectangle {
@@ -71,7 +79,7 @@ Rectangle {
         anchors.topMargin: 8
         anchors.margins: -3
         radius: toast.radius > 0 ? toast.radius + 3 : 0
-        color: theme.shadow
+        color: AppTheme.shadow
         opacity: 0.45
     }
 
@@ -87,10 +95,10 @@ Rectangle {
         spacing: 12
         Label {
             anchors.verticalCenter: parent.verticalCenter
-            width: Math.min(implicitWidth, toast.parent.width - 200)
+            width: Math.min(implicitWidth, Math.max(80, (toast.parent ? toast.parent.width : 480) - 200))
             text: toast.message
             textFormat: Text.PlainText
-            color: theme.ink1
+            color: AppTheme.ink1
             font.pixelSize: 13
             elide: Text.ElideMiddle
         }
@@ -99,9 +107,11 @@ Rectangle {
             anchors.verticalCenter: parent.verticalCenter
             hoverEnabled: true
             focusPolicy: Qt.NoFocus
+            Accessible.role: Accessible.Button
+            Accessible.name: toast.actionText
             contentItem: Label {
                 text: toast.actionText
-                color: theme.accentInk
+                color: AppTheme.accentInk
                 font.pixelSize: 13
                 font.weight: Font.DemiBold
             }

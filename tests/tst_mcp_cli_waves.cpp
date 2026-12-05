@@ -16,6 +16,7 @@
 #include "ai/sseparser.h"
 #include "app/cli.h"
 #include "app/migration.h"
+#include "app/qmlsingletons.h"
 #include "app/systemcheck.h"
 #include "app/theme.h"
 #include "app/translator.h"
@@ -2233,17 +2234,22 @@ void ClothboundTests::wave5SlimListenBarAndToastClearance() {
     Narration narration(&services, &cache, &reader, &library);
     narration.m_player->setHeadless(true);
     Theme theme;
+    Translator translator;
+
+    ClothboundQml::ScopedOverrides qmlScope;
+    qmlScope.services.theme = &theme;
+    qmlScope.services.translator = &translator;
+    qmlScope.services.library = &library;
+    qmlScope.services.reader = &reader;
+    qmlScope.services.ai = &services;
+    qmlScope.services.voices = &voices;
+    qmlScope.services.narration = &narration;
+    qmlScope.runtime.setSettingsUrl(QUrl::fromLocalFile(dir.filePath(QStringLiteral("settings.ini"))));
 
     QQmlEngine engine;
     const QString srcRoot = QFINDTESTDATA("../src");
     QVERIFY(QFileInfo::exists(srcRoot));
     engine.addImportPath(srcRoot + QStringLiteral("/ui/style"));
-    engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
-    engine.rootContext()->setContextProperty(QStringLiteral("library"), &library);
-    engine.rootContext()->setContextProperty(QStringLiteral("reader"), &reader);
-    engine.rootContext()->setContextProperty(QStringLiteral("ai"), &services);
-    engine.rootContext()->setContextProperty(QStringLiteral("voices"), &voices);
-    engine.rootContext()->setContextProperty(QStringLiteral("narration"), &narration);
 
     // 1. Live ListenBar.qml instantiation: resting 44px capsule -> expanded 86px hover state.
     QQmlComponent barComp(&engine, QUrl::fromLocalFile(srcRoot + QStringLiteral("/ui/audio/ListenBar.qml")));
@@ -2326,14 +2332,15 @@ Item {
     QFile mainFile(srcRoot + QStringLiteral("/ui/Main.qml"));
     QVERIFY(mainFile.open(QIODevice::ReadOnly));
     const QString mainQml = QString::fromUtf8(mainFile.readAll());
-    QVERIFY(mainQml.contains(QStringLiteral("readerLoader.item.listenBar.height")));
+    QVERIFY(mainQml.contains(QStringLiteral("readerLoader.loadedReader.listenBar.height")));
     QVERIFY(mainQml.contains(QStringLiteral("bottomClearance:")));
 
     QFile readerFile(srcRoot + QStringLiteral("/ui/reader/EpubReader.qml"));
     QVERIFY(readerFile.open(QIODevice::ReadOnly));
     const QString readerQml = QString::fromUtf8(readerFile.readAll());
     QVERIFY(readerQml.contains(QStringLiteral("animateSize: !view.panelResizing")));
-    QVERIFY(readerQml.contains(QStringLiteral("panelResizing: companionResizing")));
+    QVERIFY(readerQml.contains(QStringLiteral("panelResizing: view.companionResizing")) ||
+            readerQml.contains(QStringLiteral("panelResizing: companionResizing")));
     QVERIFY(readerQml.contains(QStringLiteral("showBookInfo: false")));
 }
 

@@ -106,7 +106,7 @@ jobs:
         run: |
           ./bin/translate check --strict
           node --check src/reader/reader.js src/reader/hyphenation.js src/reader/dropcap.js
-          /usr/lib/qt6/bin/qmllint --unqualified disable -I src/ui -I src/ui/style $(find src/ui -name '*.qml' | sort)
+          /usr/lib/qt6/bin/qmllint -I build/qml -I src/ui -I src/ui/style $(find src/ui -name '*.qml' | sort)
           desktop-file-validate pkgbuild/clothbound.desktop
 
       - name: Smoke-test local stdio MCP server and headless CLI (clothbound-mcp and clothbound)

@@ -1,5 +1,8 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
+import ClothboundCore
 
 import "Icons.js" as Icons
 import "Ui.js" as Ui
@@ -19,38 +22,39 @@ AbstractButton {
 
     readonly property bool isLocal: where === "local"
     readonly property bool isCloud: where === "cloud"
-    readonly property color bgTone: isLocal ? theme.positiveSoft
-                                  : isCloud ? theme.cloudSoft
-                                  : theme.fill
-    readonly property color fgTone: isLocal ? theme.positiveInk
-                                  : isCloud ? theme.cloudInk
-                                  : theme.ink3
-    readonly property color dotTone: isLocal ? theme.positive
-                                   : isCloud ? theme.cloud
-                                   : theme.ink4
+    readonly property color bgTone: isLocal ? AppTheme.positiveSoft
+                                  : isCloud ? AppTheme.cloudSoft
+                                  : AppTheme.fill
+    readonly property color fgTone: isLocal ? AppTheme.positiveInk
+                                  : isCloud ? AppTheme.cloudInk
+                                  : AppTheme.ink3
+    readonly property color dotTone: isLocal ? AppTheme.positive
+                                   : isCloud ? AppTheme.cloud
+                                   : AppTheme.ink4
 
     text: isLocal ? qsTr("This computer")
-        : isCloud ? qsTr("Gemini")
+        : isCloud ? qsTr("Cloud AI")
         : qsTr("Unavailable")
     hoverEnabled: interactive
     focusPolicy: interactive ? Qt.TabFocus : Qt.NoFocus
     opacity: enabled ? 1 : 0.45
     implicitHeight: 26
     implicitWidth: row.implicitWidth + (interactive ? 18 : 16)
+    Accessible.role: interactive ? Accessible.Button : Accessible.StaticText
     Accessible.name: text
 
     background: Rectangle {
-        radius: Ui.radius(6, theme.radius)
-        color: pill.interactive && pill.pressed ? Ui.mix(pill.bgTone, theme.ink1, 0.10)
-             : pill.interactive && pill.hovered ? Ui.mix(pill.bgTone, theme.ink1, 0.05)
+        radius: Ui.radius(6, AppTheme.radius)
+        color: pill.interactive && pill.pressed ? Ui.mix(pill.bgTone, AppTheme.ink1, 0.10)
+             : pill.interactive && pill.hovered ? Ui.mix(pill.bgTone, AppTheme.ink1, 0.05)
              : pill.bgTone
-        Behavior on color { ColorAnimation { duration: 100 } }
+        Behavior on color { enabled: !AppTheme.reducedMotion; ColorAnimation { duration: 100 } }
 
         Rectangle {
             anchors.fill: parent
             anchors.margins: -3
             visible: pill.visualFocus
-            radius: Ui.radius(9, theme.radius)
+            radius: Ui.radius(9, AppTheme.radius)
             color: "transparent"
             border.width: 2
             border.color: pill.palette.highlight
@@ -94,7 +98,7 @@ AbstractButton {
                 height: 9
                 stroke: 2.4
                 path: Icons.chevronsUpDown
-                color: theme.ink3
+                color: AppTheme.ink3
             }
         }
     }

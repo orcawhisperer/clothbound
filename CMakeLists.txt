@@ -204,6 +204,7 @@ target_link_libraries(clothbound_headless
         ZLIB::ZLIB
         PkgConfig::LIBSECRET
 )
+qt_extract_metatypes(clothbound_headless)
 
 # Isolated headless MCP library layered strictly on top of clothbound_headless
 # so clothbound_bench links clothbound_headless cleanly without MCP's CLI hook.
@@ -348,6 +349,37 @@ target_link_libraries(clothbound_app
         Qt6::WebEngineQuick
         Qt6::WebChannel
 )
+qt_extract_metatypes(clothbound_app)
+
+set(_clothbound_qml_module_extra_args)
+if(Qt6_VERSION VERSION_GREATER_EQUAL "6.11.0")
+    list(APPEND _clothbound_qml_module_extra_args NO_GENERATE_AOT_VALIDATION)
+endif()
+
+# ---------------------------------------------------------------------------
+# Static QML singleton module: ClothboundCore (QML_FOREIGN -> zero QML in headless)
+# ---------------------------------------------------------------------------
+qt_add_qml_module(clothbound_core_qml
+    STATIC
+    NO_PLUGIN
+    ${_clothbound_qml_module_extra_args}
+    URI ClothboundCore
+    VERSION 1.0
+    OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/qml/ClothboundCore"
+    SOURCES
+        src/app/qmlsingletons.h
+        src/app/qmlsingletons.cpp
+)
+target_link_libraries(clothbound_core_qml
+    PUBLIC
+        clothbound_app
+        Qt6::Qml
+)
+
+set(_clothbound_core_import ClothboundCore)
+if(Qt6_VERSION VERSION_GREATER_EQUAL "6.8.0")
+    set(_clothbound_core_import TARGET clothbound_core_qml)
+endif()
 
 # ---------------------------------------------------------------------------
 # AOT-compiled Qt Quick Controls style module: qrc:/ui/style/Clothbound/*
@@ -378,11 +410,6 @@ foreach(_style_qml IN LISTS CLOTHBOUND_STYLE_QML_FILES)
     set_source_files_properties("${_style_qml}" PROPERTIES QT_RESOURCE_ALIAS "${_style_alias}")
 endforeach()
 
-set(_clothbound_qml_module_extra_args)
-if(Qt6_VERSION VERSION_GREATER_EQUAL "6.11.0")
-    list(APPEND _clothbound_qml_module_extra_args NO_GENERATE_AOT_VALIDATION)
-endif()
-
 qt_add_qml_module(clothbound_style
     STATIC
     NO_PLUGIN
@@ -391,10 +418,11 @@ qt_add_qml_module(clothbound_style
     VERSION 6.0
     RESOURCE_PREFIX /ui/style
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/qml/Clothbound"
-    IMPORTS QtQuick.Controls.Basic/auto
+    IMPORT_PATH "${CMAKE_CURRENT_BINARY_DIR}/qml"
+    IMPORTS QtQuick.Controls.Basic/auto ${_clothbound_core_import}
     QML_FILES ${CLOTHBOUND_STYLE_QML_FILES}
 )
-set_target_properties(clothbound_style PROPERTIES QT_QMLCACHEGEN_ARGUMENTS "--only-bytecode")
+add_dependencies(clothbound_style clothbound_core_qml)
 target_link_libraries(clothbound_style PRIVATE Qt6::Quick Qt6::QuickControls2)
 
 # ---------------------------------------------------------------------------
@@ -426,6 +454,10 @@ set(CLOTHBOUND_UI_QML_FILES
     src/ui/components/Themes.js
     src/ui/components/Ui.js
     src/ui/library/LibraryView.qml
+    src/ui/library/LibraryToolbar.qml
+    src/ui/library/LibraryFoldersSheet.qml
+    src/ui/library/LibraryStatsSheet.qml
+    src/ui/library/CollectionDialog.qml
     src/ui/library/LibrarySidebar.qml
     src/ui/library/ContinueShelf.qml
     src/ui/library/BookCard.qml
@@ -436,8 +468,15 @@ set(CLOTHBOUND_UI_QML_FILES
     src/ui/library/SearchBox.qml
     src/ui/library/AddUrlSheet.qml
     src/ui/library/CatalogsSheet.qml
+    src/ui/library/CatalogsEntryList.qml
+    src/ui/library/CatalogsAddServer.qml
     src/ui/reader/EpubReader.qml
     src/ui/reader/PdfSurface.qml
+    src/ui/reader/PdfPageTile.qml
+    src/ui/reader/PdfSpreadStage.qml
+    src/ui/reader/PdfScrollStage.qml
+    src/ui/reader/PdfSnipOverlay.qml
+    src/ui/reader/PdfPeekCard.qml
     src/ui/reader/ReaderBookmarkFold.qml
     src/ui/reader/ReaderChrome.qml
     src/ui/reader/ReaderLightbox.qml
@@ -452,9 +491,17 @@ set(CLOTHBOUND_UI_QML_FILES
     src/ui/reader/SearchBar.qml
     src/ui/reader/SelectionBar.qml
     src/ui/audio/ListenBar.qml
+    src/ui/audio/ListenBarControls.qml
     src/ui/audio/ListenOffer.qml
     src/ui/audio/VoicePanel.qml
+    src/ui/audio/VoiceOfflineDrawer.qml
+    src/ui/audio/VoiceFullCastSection.qml
     src/ui/companion/CompanionPanel.qml
+    src/ui/companion/CompanionAskTab.qml
+    src/ui/companion/CompanionRecapTab.qml
+    src/ui/companion/CompanionSelectionTab.qml
+    src/ui/companion/CompanionPicturesTab.qml
+    src/ui/companion/CompanionWhosWhoTab.qml
     src/ui/companion/CompanionChooser.qml
     src/ui/settings/SettingsView.qml
     src/ui/settings/SettingsCard.qml
@@ -463,6 +510,8 @@ set(CLOTHBOUND_UI_QML_FILES
     src/ui/settings/SettingsReading.qml
     src/ui/settings/SettingsListening.qml
     src/ui/settings/SettingsIntelligence.qml
+    src/ui/settings/SettingsBudgetSheet.qml
+    src/ui/settings/SettingsLabsCard.qml
     src/ui/settings/SettingsShortcuts.qml
     src/ui/settings/SettingsAbout.qml
     src/ui/settings/WhereItRuns.qml
@@ -484,13 +533,18 @@ qt_add_qml_module(clothbound
     RESOURCE_PREFIX /
     NO_RESOURCE_TARGET_PATH
     ${_clothbound_qml_module_extra_args}
+    IMPORT_PATH
+        "${CMAKE_CURRENT_BINARY_DIR}/qml"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/style"
+    IMPORTS ${_clothbound_core_import}
     QML_FILES ${CLOTHBOUND_UI_QML_FILES}
 )
-set_target_properties(clothbound PROPERTIES QT_QMLCACHEGEN_ARGUMENTS "--only-bytecode")
+add_dependencies(clothbound clothbound_core_qml)
 
 target_link_libraries(clothbound
     PRIVATE
         clothbound_app
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,clothbound_core_qml>
         $<LINK_LIBRARY:WHOLE_ARCHIVE,clothbound_style>
 )
 endif() # NOT _clothbound_fuzzers_only

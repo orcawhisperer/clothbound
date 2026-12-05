@@ -1,5 +1,8 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Templates as T
+import ClothboundCore
 
 // A 38×22 pill switch with an 18×18 white knob, filled with the accent when on.
 T.Switch {
@@ -27,8 +30,8 @@ T.Switch {
                ? control.palette.highlight
                : Qt.rgba(control.palette.windowText.r, control.palette.windowText.g, control.palette.windowText.b, 0.16)
         Behavior on color {
-            enabled: !theme.reducedMotion
-            ColorAnimation { duration: theme.reducedMotion ? 0 : 140 }
+            enabled: !AppTheme.reducedMotion
+            ColorAnimation { duration: AppTheme.reducedMotion ? 0 : 140 }
         }
 
         // 2 px offset focus ring when reached via keyboard Tab.
@@ -49,7 +52,7 @@ T.Switch {
             width: 18
             height: 18
             Behavior on x {
-                enabled: !control.down && !theme.reducedMotion
+                enabled: !control.down && !AppTheme.reducedMotion
                 NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
             }
 

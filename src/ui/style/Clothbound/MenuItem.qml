@@ -1,6 +1,9 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Shapes
 import QtQuick.Templates as T
+import ClothboundCore
 
 // A menu row: a check when checked, the text, a submenu chevron.
 T.MenuItem {
@@ -80,7 +83,7 @@ T.MenuItem {
     background: Rectangle {
         implicitWidth: 180
         implicitHeight: 28
-        radius: Math.min(6, theme.radius)
+        radius: Math.min(6, AppTheme.radius)
         color: control.highlighted ? control.palette.highlight : "transparent"
     }
 }

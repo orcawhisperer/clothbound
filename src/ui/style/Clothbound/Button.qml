@@ -1,5 +1,8 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Templates as T
+import ClothboundCore
 
 // A push button: the accent fill when `highlighted` (the thing to do),
 // a quiet fill otherwise, nothing at all when `flat`.
@@ -36,18 +39,18 @@ T.Button {
     background: Rectangle {
         implicitWidth: 64
         implicitHeight: 32
-        radius: Math.min(7, theme.radius)
+        radius: Math.min(7, AppTheme.radius)
         color: control.highlighted
                ? (control.down ? Qt.darker(control.palette.highlight, 1.12)
                   : control.hovered ? Qt.lighter(control.palette.highlight, 1.06) : control.palette.highlight)
                : control.flat
                  ? (control.down ? control.palette.button : control.hovered ? control.palette.alternateBase : "transparent")
-                 : (control.down ? Qt.darker(control.palette.alternateBase, 1.0) : control.hovered ? control.palette.alternateBase : control.palette.button)
+                 : (control.down ? Qt.darker(control.palette.alternateBase, 1.08) : control.hovered ? control.palette.alternateBase : control.palette.button)
         border.width: control.visualFocus ? 2 : 0
         border.color: control.palette.highlight
         Behavior on color {
-            enabled: !theme.reducedMotion
-            ColorAnimation { duration: theme.reducedMotion ? 0 : 100 }
+            enabled: !AppTheme.reducedMotion
+            ColorAnimation { duration: AppTheme.reducedMotion ? 0 : 100 }
         }
     }
 }

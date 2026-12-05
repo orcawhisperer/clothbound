@@ -1,5 +1,8 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
+import ClothboundCore
 
 import "Icons.js" as Icons
 import "Ui.js" as Ui
@@ -20,10 +23,11 @@ AbstractButton {
     implicitHeight: 30
     hoverEnabled: true
     focusPolicy: Qt.TabFocus
+    Accessible.role: Accessible.MenuItem
     Accessible.name: text
 
     background: Rectangle {
-        radius: Ui.radius(6, theme.radius)
+        radius: Ui.radius(6, AppTheme.radius)
         color: row.pressed ? Ui.tint(row.inkColor, 0.12)
              : row.hovered || row.visualFocus ? Ui.tint(row.inkColor, 0.07) : "transparent"
         border.width: row.visualFocus ? 1.5 : 0

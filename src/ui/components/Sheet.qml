@@ -1,5 +1,8 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
+import ClothboundCore
 
 import "Icons.js" as Icons
 import "Ui.js" as Ui
@@ -29,17 +32,19 @@ FocusScope {
     property real reveal: open ? 1 : 0
     Behavior on reveal {
         NumberAnimation {
-            duration: theme.reducedMotion ? 110 : (sheet.open ? 230 : 165)
+            duration: AppTheme.reducedMotion ? 110 : (sheet.open ? 230 : 165)
             easing.type: sheet.open ? Easing.OutCubic : Easing.InCubic
         }
     }
     visible: reveal > 0.005
     opacity: reveal
-    Keys.onEscapePressed: if (closable) close()
+    Accessible.role: Accessible.Dialog
+    Accessible.name: title
+    Keys.onEscapePressed: if (sheet.closable) sheet.close()
 
     Rectangle {
         anchors.fill: parent
-        color: theme.scrim
+        color: AppTheme.scrim
         MouseArea {
             anchors.fill: parent
             acceptedButtons: Qt.AllButtons
@@ -51,14 +56,14 @@ FocusScope {
     Rectangle {
         id: card
         anchors.centerIn: parent
-        anchors.verticalCenterOffset: theme.reducedMotion ? 0 : Math.round((1 - sheet.reveal) * 10)
+        anchors.verticalCenterOffset: AppTheme.reducedMotion ? 0 : Math.round((1 - sheet.reveal) * 10)
         width: Math.min(sheet.cardWidth, sheet.width - 48)
         height: Math.min(sheet.maxHeight, titleRow.height + body.childrenRect.height + 24)
-        radius: Ui.radius(sheet.cardRadius, theme.radius)
-        color: theme.raised
+        radius: Ui.radius(sheet.cardRadius, AppTheme.radius)
+        color: AppTheme.raised
         border.width: 1
-        border.color: Ui.tint(theme.ink1, theme.light ? 0.12 : 0.09)
-        scale: theme.reducedMotion ? 1.0 : (0.965 + 0.035 * sheet.reveal)
+        border.color: Ui.tint(AppTheme.ink1, AppTheme.light ? 0.12 : 0.09)
+        scale: AppTheme.reducedMotion ? 1.0 : (0.965 + 0.035 * sheet.reveal)
         // Clicks on the card stay on the card.
         MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons }
 

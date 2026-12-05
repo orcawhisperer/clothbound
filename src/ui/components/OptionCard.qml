@@ -1,5 +1,8 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
+import ClothboundCore
 
 import "Ui.js" as Ui
 
@@ -24,19 +27,19 @@ AbstractButton {
     Accessible.checked: checked
 
     background: Rectangle {
-        radius: Ui.radius(10, theme.radius)
+        radius: Ui.radius(10, AppTheme.radius)
         color: card.checked ? Ui.tint(card.palette.highlight, 0.12)
              : card.hovered ? Ui.tint(card.palette.windowText, 0.05) : Ui.tint(card.palette.windowText, 0.03)
         border.width: 1
         border.color: card.checked ? Ui.tint(card.palette.highlight, 0.6)
                                    : Ui.tint(card.palette.windowText, 0.08)
-        Behavior on color { ColorAnimation { duration: 100 } }
+        Behavior on color { enabled: !AppTheme.reducedMotion; ColorAnimation { duration: 100 } }
 
         Rectangle {
             anchors.fill: parent
             anchors.margins: -3
             visible: card.visualFocus
-            radius: Ui.radius(13, theme.radius)
+            radius: Ui.radius(13, AppTheme.radius)
             color: "transparent"
             border.width: 2
             border.color: card.palette.highlight

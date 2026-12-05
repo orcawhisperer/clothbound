@@ -1,6 +1,9 @@
 #pragma once
 
+#include <QObject>
+#include <QPointer>
 #include <QString>
+#include <QUrl>
 #include <functional>
 #include <memory>
 
@@ -60,6 +63,51 @@ QString normalizeBookArg(const QString &arg);
 // `ftp:`, unknown hosts/paths, NUL/control characters, and inputs > 4096 bytes.
 bool parseDeepLinkAddUrl(const QString &raw, QString *decodedUrlOut = nullptr, QString *errorOut = nullptr);
 
+// Process runtime metadata exposed to QML via the typed `AppRuntime` singleton
+// in `ClothboundCore` (replaces untyped root-context properties).
+class AppRuntime : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(bool debugMode READ debugMode WRITE setDebugMode NOTIFY changed)
+    Q_PROPERTY(QUrl settingsUrl READ settingsUrl WRITE setSettingsUrl NOTIFY changed)
+    Q_PROPERTY(QString executablePath READ executablePath WRITE setExecutablePath NOTIFY changed)
+    Q_PROPERTY(bool hasCoverProvider READ hasCoverProvider WRITE setHasCoverProvider NOTIFY changed)
+    Q_PROPERTY(QObject *pointer READ pointer WRITE setPointer NOTIFY pointerChanged)
+    Q_PROPERTY(QString version READ version WRITE setVersion NOTIFY changed)
+
+public:
+    explicit AppRuntime(QObject *parent = nullptr);
+
+    bool debugMode() const { return m_debugMode; }
+    void setDebugMode(bool on);
+
+    QUrl settingsUrl() const { return m_settingsUrl; }
+    void setSettingsUrl(const QUrl &url);
+
+    QString executablePath() const { return m_executablePath; }
+    void setExecutablePath(const QString &path);
+
+    bool hasCoverProvider() const { return m_hasCoverProvider; }
+    void setHasCoverProvider(bool has);
+
+    QObject *pointer() const { return m_pointer.data(); }
+    void setPointer(QObject *pointer);
+
+    QString version() const { return m_version; }
+    void setVersion(const QString &version);
+
+signals:
+    void changed();
+    void pointerChanged();
+
+private:
+    bool m_debugMode = false;
+    QUrl m_settingsUrl;
+    QString m_executablePath;
+    bool m_hasCoverProvider = false;
+    QPointer<QObject> m_pointer;
+    QString m_version;
+};
+
 // RAII composition root owning Clothbound's desktop service graph in compiler-
 // enforced reverse destruction order. Declared before QQmlApplicationEngine in
 // main() so every service strictly outlives QML teardown and image providers.
@@ -73,6 +121,8 @@ public:
 
     // Active process-wide AppContext (null when no GUI context is constructed).
     static AppContext *instance();
+    // Optional test override so unit tests can bind a temporary AppContext cleanly.
+    static void setTestInstance(AppContext *context);
 
     bool initialize(QGuiApplication &app, const QSettings &appearance,
                     std::function<void(const char *)> markPhase = {});
@@ -81,6 +131,9 @@ public:
 
     QString errorString() const { return m_error; }
 
+    AppRuntime *runtime() const { return m_runtime.get(); }
+    Instance *appInstance() const { return m_instance; }
+    void setAppInstance(Instance *instance) { m_instance = instance; }
     Translator *translator() const { return m_translator.get(); }
     Theme *theme() const { return m_theme.get(); }
     Library *library() const { return m_library.get(); }
@@ -120,9 +173,11 @@ private:
     // Ownership & reverse destruction order (bottom members destroyed first):
     // -------------------------------------------------------------------------
 
-    // Tier 0: Shell i18n, theme, primary SQLite store, and portal picker.
+    // Tier 0: Runtime metadata, shell i18n, theme, primary SQLite store, and portal picker.
     // Translator outlives everything calling tr(); Library outlives every
     // service sharing its SQLite connection name or BookRecord store.
+    std::unique_ptr<AppRuntime> m_runtime;
+    Instance *m_instance = nullptr;
     std::unique_ptr<Translator> m_translator;
     std::unique_ptr<Theme> m_theme;
     std::unique_ptr<Library> m_library;

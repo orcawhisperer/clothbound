@@ -1,5 +1,8 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
+import ClothboundCore
 import "components"
 
 import "components/Shortcuts.js" as Shortcuts
@@ -13,7 +16,9 @@ Rectangle {
 
     signal dismissed()
 
-    color: theme.scrim
+    color: AppTheme.scrim
+    Accessible.role: Accessible.Dialog
+    Accessible.name: qsTr("Keyboard shortcuts")
 
     TapHandler { onTapped: help.dismissed() }
     // The page underneath doesn't turn while the shortcuts are shown.
@@ -23,10 +28,10 @@ Rectangle {
         onWheel: (wheel) => wheel.accepted = true
     }
 
-    readonly property var librarySection: Shortcuts.library(translator.language)
-    readonly property var readingSection: Shortcuts.reading(translator.language)
-    readonly property var listeningSection: Shortcuts.listening(translator.language)
-    readonly property var everywhere: Shortcuts.everywhere(translator.language)
+    readonly property var librarySection: Shortcuts.library(AppTranslator.language)
+    readonly property var readingSection: Shortcuts.reading(AppTranslator.language)
+    readonly property var listeningSection: Shortcuts.listening(AppTranslator.language)
+    readonly property var everywhere: Shortcuts.everywhere(AppTranslator.language)
 
     Item {
         id: cardFrame
@@ -39,17 +44,17 @@ Rectangle {
             anchors.topMargin: 16
             anchors.margins: -6
             radius: card.radius > 0 ? card.radius + 6 : 0
-            color: theme.shadow
+            color: AppTheme.shadow
             opacity: 0.55
         }
 
         Rectangle {
             id: card
             anchors.fill: parent
-            radius: Ui.radius(14, theme.radius)
-            color: theme.raised
+            radius: Ui.radius(14, AppTheme.radius)
+            color: AppTheme.raised
             border.width: 1
-            border.color: Ui.tint(theme.ink1, 0.10)
+            border.color: Ui.tint(AppTheme.ink1, 0.10)
 
             TapHandler {}
 
@@ -75,10 +80,10 @@ Rectangle {
                     // Each column is a few sections; the ones for where you are come first.
                     Repeater {
                         model: {
-                            const reading = { title: qsTr("Reading"), items: help.readingSection }
-                            const listening = { title: qsTr("Listening"), items: help.listeningSection }
-                            const library = { title: qsTr("Library"), items: help.librarySection.concat(help.everywhere) }
-                            return help.reading ? [[reading], [listening, library]] : [[library], [reading, listening]]
+                            const readingSec = { title: qsTr("Reading"), items: help.readingSection }
+                            const listeningSec = { title: qsTr("Listening"), items: help.listeningSection }
+                            const librarySec = { title: qsTr("Library"), items: help.librarySection.concat(help.everywhere) }
+                            return help.reading ? [[readingSec], [listeningSec, librarySec]] : [[librarySec], [readingSec, listeningSec]]
                         }
                         delegate: Column {
                             id: column
@@ -94,7 +99,7 @@ Rectangle {
 
                                     Label {
                                         text: section.modelData.title
-                                        color: theme.ink1
+                                        color: AppTheme.ink1
                                         font.pixelSize: 15
                                         font.weight: Font.DemiBold
                                         bottomPadding: 6
@@ -117,8 +122,9 @@ Rectangle {
                                                     Repeater {
                                                         model: shortcutRow.modelData.keys.split(/\s{2,}/)
                                                         delegate: KeyHint {
+                                                            id: keyCap
                                                             required property string modelData
-                                                            text: modelData
+                                                            text: keyCap.modelData
                                                             keycap: true
                                                         }
                                                     }
@@ -127,8 +133,8 @@ Rectangle {
                                             Label {
                                                 topPadding: 3
                                                 width: Math.min(implicitWidth, Math.max(180, help.width - 280))
-                                                text: modelData.action
-                                                color: theme.ink2
+                                                text: shortcutRow.modelData.action
+                                                color: AppTheme.ink2
                                                 font.pixelSize: 13
                                                 wrapMode: Text.Wrap
                                             }

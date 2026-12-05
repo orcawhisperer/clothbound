@@ -51,7 +51,6 @@
 #include <QFontDatabase>
 #include <QGuiApplication>
 #include <QQmlApplicationEngine>
-#include <QQmlContext>
 #include <QQmlError>
 #include <QQuickStyle>
 #include <QQuickWindow>
@@ -64,6 +63,7 @@
 
 namespace {
 AppContext *g_appContext = nullptr;
+AppContext *g_testAppContext = nullptr;
 
 constexpr qsizetype kMaxDeepLinkBytes = 4096;
 
@@ -225,14 +225,68 @@ bool parseDeepLinkAddUrl(const QString &raw, QString *decodedUrlOut, QString *er
     return reject(QStringLiteral("Deep link URL must start with http://, https://, or arxiv:."));
 }
 
-AppContext::AppContext() { g_appContext = this; }
+AppRuntime::AppRuntime(QObject *parent)
+    : QObject(parent),
+      m_settingsUrl(QUrl::fromLocalFile(QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) +
+                                        QStringLiteral("/settings.ini"))),
+      m_executablePath(QCoreApplication::applicationFilePath()),
+      m_version(QCoreApplication::applicationVersion().isEmpty() ? QStringLiteral(CLOTHBOUND_VERSION)
+                                                                 : QCoreApplication::applicationVersion()) {}
+
+void AppRuntime::setDebugMode(bool on) {
+    if (m_debugMode == on)
+        return;
+    m_debugMode = on;
+    emit changed();
+}
+
+void AppRuntime::setSettingsUrl(const QUrl &url) {
+    if (m_settingsUrl == url)
+        return;
+    m_settingsUrl = url;
+    emit changed();
+}
+
+void AppRuntime::setExecutablePath(const QString &path) {
+    if (m_executablePath == path)
+        return;
+    m_executablePath = path;
+    emit changed();
+}
+
+void AppRuntime::setHasCoverProvider(bool has) {
+    if (m_hasCoverProvider == has)
+        return;
+    m_hasCoverProvider = has;
+    emit changed();
+}
+
+void AppRuntime::setPointer(QObject *pointer) {
+    if (m_pointer == pointer)
+        return;
+    m_pointer = pointer;
+    emit pointerChanged();
+}
+
+void AppRuntime::setVersion(const QString &version) {
+    if (m_version == version)
+        return;
+    m_version = version;
+    emit changed();
+}
+
+AppContext::AppContext() : m_runtime(std::make_unique<AppRuntime>()) { g_appContext = this; }
 
 AppContext::~AppContext() {
+    if (g_testAppContext == this)
+        g_testAppContext = nullptr;
     if (g_appContext == this)
         g_appContext = nullptr;
 }
 
-AppContext *AppContext::instance() { return g_appContext; }
+AppContext *AppContext::instance() { return g_testAppContext ? g_testAppContext : g_appContext; }
+
+void AppContext::setTestInstance(AppContext *context) { g_testAppContext = context; }
 
 bool AppContext::initialize(QGuiApplication &app, const QSettings &appearance,
                             std::function<void(const char *)> markPhase) {
@@ -365,51 +419,24 @@ bool AppContext::initialize(QGuiApplication &app, const QSettings &appearance,
 }
 
 void AppContext::wireEngine(QQmlApplicationEngine &engine, Instance &instance, bool debugMode) {
+    m_instance = &instance;
+    if (!m_runtime)
+        m_runtime = std::make_unique<AppRuntime>();
+    m_runtime->setDebugMode(debugMode);
+    m_runtime->setSettingsUrl(QUrl::fromLocalFile(
+        QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) + QStringLiteral("/settings.ini")));
+    m_runtime->setExecutablePath(QCoreApplication::applicationFilePath());
+    m_runtime->setHasCoverProvider(true);
+    m_runtime->setVersion(QCoreApplication::applicationVersion().isEmpty() ? QStringLiteral(CLOTHBOUND_VERSION)
+                                                                           : QCoreApplication::applicationVersion());
+
+    engine.addImportPath(QStringLiteral("qrc:/"));
     engine.addImportPath(QStringLiteral("qrc:/ui/style"));
     QObject::connect(m_translator.get(), &Translator::changed, &engine, &QQmlEngine::retranslate);
     QObject::connect(&engine, &QQmlEngine::warnings, [](const QList<QQmlError> &errors) {
         for (const auto &error : errors)
             fprintf(stderr, "%s\n", qPrintable(error.toString()));
     });
-
-    QQmlContext *rootCtx = engine.rootContext();
-    rootCtx->setContextProperty(QStringLiteral("translator"), m_translator.get());
-    rootCtx->setContextProperty(QStringLiteral("theme"), m_theme.get());
-    rootCtx->setContextProperty(QStringLiteral("library"), m_library.get());
-    rootCtx->setContextProperty(QStringLiteral("syncBridge"), m_syncBridge.get());
-    rootCtx->setContextProperty(QStringLiteral("libraryFinder"), m_libraryFinder.get());
-    rootCtx->setContextProperty(QStringLiteral("libraryIndex"), m_libraryIndex.get());
-    rootCtx->setContextProperty(QStringLiteral("picker"), m_picker.get());
-    rootCtx->setContextProperty(QStringLiteral("reader"), m_reader.get());
-    rootCtx->setContextProperty(QStringLiteral("ai"), m_ai.get());
-    rootCtx->setContextProperty(QStringLiteral("narration"), m_narration.get());
-    rootCtx->setContextProperty(QStringLiteral("voices"), m_voices.get());
-    rootCtx->setContextProperty(QStringLiteral("download"), m_download.get());
-    rootCtx->setContextProperty(QStringLiteral("bookSearch"), m_bookSearch.get());
-    rootCtx->setContextProperty(QStringLiteral("marks"), m_marks.get());
-    rootCtx->setContextProperty(QStringLiteral("companion"), m_companion.get());
-    rootCtx->setContextProperty(QStringLiteral("cast"), m_cast.get());
-    rootCtx->setContextProperty(QStringLiteral("audiobook"), m_audiobook.get());
-    rootCtx->setContextProperty(QStringLiteral("illustrator"), m_illustrator.get());
-    rootCtx->setContextProperty(QStringLiteral("voicePacks"), m_voicePacks.get());
-    rootCtx->setContextProperty(QStringLiteral("webImporter"), m_webImporter.get());
-    rootCtx->setContextProperty(QStringLiteral("opds"), m_opds.get());
-    rootCtx->setContextProperty(QStringLiteral("desktop"), m_notifier.get());
-    rootCtx->setContextProperty(QStringLiteral("trayIcon"), m_trayIcon.get());
-    rootCtx->setContextProperty(QStringLiteral("instance"), &instance);
-    rootCtx->setContextProperty(QStringLiteral("surfaceWatcher"), m_surfaceWatcher.get());
-    rootCtx->setContextProperty(QStringLiteral("systemCheck"), m_systemCheck.get());
-    rootCtx->setContextProperty(QStringLiteral("localSetup"), m_localSetup.get());
-    rootCtx->setContextProperty(QStringLiteral("localSpeech"), m_localSpeech.get());
-    rootCtx->setContextProperty(QStringLiteral("audioCache"), m_audioCache.get());
-    rootCtx->setContextProperty(QStringLiteral("webProfileProvider"), m_webProfile.get());
-    rootCtx->setContextProperty(QStringLiteral("debugMode"), debugMode);
-    rootCtx->setContextProperty(
-        QStringLiteral("settingsUrl"),
-        QUrl::fromLocalFile(QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) +
-                            QStringLiteral("/settings.ini")));
-    rootCtx->setContextProperty(QStringLiteral("executablePath"), QCoreApplication::applicationFilePath());
-    rootCtx->setContextProperty(QStringLiteral("hasCoverProvider"), true);
 
     engine.addImageProvider(QStringLiteral("cover"), new CoverProvider);
     engine.addImageProvider(QStringLiteral("pdf"), new PdfPages);

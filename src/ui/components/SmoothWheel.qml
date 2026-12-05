@@ -1,5 +1,8 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
+import ClothboundCore
 
 // Snappy, effortless vertical wheel and trackpad scrolling attachable directly
 // inside any Flickable, GridView, or ListView.
@@ -39,7 +42,7 @@ Item {
     readonly property bool gliding: _gliding
     readonly property bool coasting: _coasting
     readonly property real activeTargetY: _targetY
-    readonly property bool reducedMotion: typeof theme !== "undefined" && theme !== null ? !!theme.reducedMotion : false
+    readonly property bool reducedMotion: AppTheme.reducedMotion
 
     property bool _gliding: false
     property bool _coasting: false
@@ -340,7 +343,7 @@ Item {
             const now = Date.now()
             const baseDelta = (py !== 0) ? (-py * pixelMultiplier) : (-(ay / 120.0) * stepSize)
 
-            // Native compositor momentum (e.g. macOS or momentum-enabled compositors):
+            // Native compositor momentum (e.g. momentum-enabled Wayland compositors):
             // follow directly and never layer synthetic coasting on top.
             if (p === Qt.ScrollMomentum) {
                 _trackSawMomentum = true
@@ -453,7 +456,7 @@ Item {
         blocking: true
 
         onActiveChanged: {
-            if (!active && root._trackSamples.length >= 2)
+            if (!wheelHandler.active && root._trackSamples.length >= 2)
                 root._finishTrackpadGesture()
         }
 
@@ -510,7 +513,7 @@ Item {
             if (!vbar)
                 return
             if (root._gliding || vbar.hovered || vbar.pressed || (flick && flick.moving)) {
-                restart()
+                barFadeTimer.restart()
                 return
             }
             vbar.active = false

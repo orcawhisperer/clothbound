@@ -1,5 +1,8 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
+import ClothboundCore
 
 import "Ui.js" as Ui
 
@@ -58,8 +61,8 @@ FocusScope {
     activeFocusOnTab: true
     Accessible.role: Accessible.PageTabList
 
-    Keys.onLeftPressed: step(control.mirrored ? 1 : -1)
-    Keys.onRightPressed: step(control.mirrored ? -1 : 1)
+    Keys.onLeftPressed: control.step(control.mirrored ? 1 : -1)
+    Keys.onRightPressed: control.step(control.mirrored ? -1 : 1)
     readonly property bool mirrored: LayoutMirroring.enabled
 
     // 2 px offset focus ring when reached via keyboard Tab.
@@ -67,7 +70,7 @@ FocusScope {
         anchors.fill: parent
         anchors.margins: -3
         visible: control.activeFocus
-        radius: Ui.radius(10, theme.radius)
+        radius: Ui.radius(10, AppTheme.radius)
         color: "transparent"
         border.width: 2
         border.color: control.palette.highlight
@@ -75,7 +78,7 @@ FocusScope {
 
     Rectangle {
         anchors.fill: parent
-        radius: Ui.radius(7, theme.radius)
+        radius: Ui.radius(7, AppTheme.radius)
         color: Ui.tint(control.palette.windowText, 0.06)
     }
 
@@ -91,14 +94,14 @@ FocusScope {
         y: 2
         width: target ? target.width : 0
         height: control.height - 4
-        radius: Ui.radius(5, theme.radius)
+        radius: Ui.radius(5, AppTheme.radius)
         color: Ui.tint(control.palette.windowText, 0.13)
         Behavior on x {
-            enabled: !theme.reducedMotion
+            enabled: !AppTheme.reducedMotion
             NumberAnimation { duration: 160; easing.type: Easing.OutCubic }
         }
         Behavior on width {
-            enabled: !theme.reducedMotion
+            enabled: !AppTheme.reducedMotion
             NumberAnimation { duration: 160; easing.type: Easing.OutCubic }
         }
     }
@@ -110,37 +113,39 @@ FocusScope {
         Repeater {
             id: repeater
             property int built: 0
-            onItemAdded: built++
-            onItemRemoved: built++
+            onItemAdded: repeater.built++
+            onItemRemoved: repeater.built++
             model: control.count
             delegate: AbstractButton {
                 id: segment
                 required property int index
-                readonly property bool chosen: control.valueAt(index) === control.current
-                readonly property string glyph: control.glyphAt(index)
-                readonly property string subtitle: control.subtitleAt(index)
-                readonly property bool itemEnabled: control.enabledAt(index)
+                readonly property bool chosen: control.valueAt(segment.index) === control.current
+                readonly property string glyph: control.glyphAt(segment.index)
+                readonly property string subtitle: control.subtitleAt(segment.index)
+                readonly property bool itemEnabled: control.enabledAt(segment.index)
 
-                enabled: itemEnabled
+                enabled: segment.itemEnabled
                 width: control.count <= 0 ? 0
                      : control.width > control.naturalWidth + 4
                        ? (control.width - 4) / control.count
                        : (control.naturalWidth > 0 && control.width > 4
-                          ? implicitWidth * ((control.width - 4) / control.naturalWidth)
-                          : implicitWidth)
-                implicitWidth: glyph !== "" ? (control.compact ? 30 : 34)
-                             : subtitle !== "" ? Math.max(twoLineTitle.implicitWidth, twoLineSub.implicitWidth) + 22
+                          ? segment.implicitWidth * ((control.width - 4) / control.naturalWidth)
+                          : segment.implicitWidth)
+                implicitWidth: segment.glyph !== "" ? (control.compact ? 30 : 34)
+                             : segment.subtitle !== "" ? Math.max(twoLineTitle.implicitWidth, twoLineSub.implicitWidth) + 22
                              : label.implicitWidth + (control.compact ? 18 : 24)
                 height: row.height
-                hoverEnabled: itemEnabled
+                hoverEnabled: segment.itemEnabled
                 focusPolicy: Qt.NoFocus
-                opacity: itemEnabled ? 1 : 0.42
+                opacity: segment.itemEnabled ? 1 : 0.42
                 Accessible.role: Accessible.PageTab
-                Accessible.name: subtitle !== "" ? (control.labelAt(index) + ", " + subtitle) : control.labelAt(index)
-                Accessible.checked: chosen
-                onClicked: control.choose(index)
-                ToolTip.visible: glyph !== "" && hovered
-                ToolTip.text: control.labelAt(index)
+                Accessible.name: segment.subtitle !== ""
+                                 ? (control.labelAt(segment.index) + ", " + segment.subtitle)
+                                 : control.labelAt(segment.index)
+                Accessible.checked: segment.chosen
+                onClicked: control.choose(segment.index)
+                ToolTip.visible: segment.glyph !== "" && segment.hovered
+                ToolTip.text: control.labelAt(segment.index)
                 ToolTip.delay: 600
 
                 readonly property color fgColor: segment.chosen ? control.palette.windowText

@@ -9,8 +9,15 @@
 #include "ai/passageindex.h"
 #include "app/cli.h"
 #include "app/portalfilepicker.h"
+#include "app/qmlsingletons.h"
 #include "app/theme.h"
 #include "app/translator.h"
+#include "audio/audiobook.h"
+#include "audio/audiocache.h"
+#include "audio/download.h"
+#include "audio/narration.h"
+#include "audio/speechplayer.h"
+#include "audio/voicecatalog.h"
 #include "fakeserver.h"
 #include "formats/bookinfo.h"
 #include "formats/bookscheme.h"
@@ -24,6 +31,7 @@
 #include "library/marks.h"
 #include "library/readingtelemetry.h"
 #include "library/scanner.h"
+#include "library/syncbridge.h"
 #include "online/epubwriter.h"
 #include "online/opdsclient.h"
 #include "online/webimporter.h"
@@ -1529,7 +1537,7 @@ void ClothboundTests::wave5LibraryCollectionsRecentAndSidebarIcons() {
         const QString detailsQml = QString::fromUtf8(detailsFile.readAll());
         QVERIFY(detailsQml.contains(QStringLiteral("text: \"BibTeX\"")));
         QVERIFY(detailsQml.contains(QStringLiteral("text: \"APA\"")));
-        QVERIFY(detailsQml.contains(QStringLiteral("shelfPill.member ? theme.accentSoft")));
+        QVERIFY(detailsQml.contains(QStringLiteral("shelfPill.member ? AppTheme.accentSoft")));
 
         QFile shelfFile(srcRoot + QStringLiteral("/ui/library/ContinueShelf.qml"));
         QVERIFY(shelfFile.open(QIODevice::ReadOnly));
@@ -1540,7 +1548,7 @@ void ClothboundTests::wave5LibraryCollectionsRecentAndSidebarIcons() {
         QFile libViewFile(srcRoot + QStringLiteral("/ui/library/LibraryView.qml"));
         QVERIFY(libViewFile.open(QIODevice::ReadOnly));
         const QString libViewQml = QString::fromUtf8(libViewFile.readAll());
-        QVERIFY(libViewQml.contains(QStringLiteral("onSettingsRequested: win.showSettings()")));
+        QVERIFY(libViewQml.contains(QStringLiteral("onSettingsRequested: view.settingsRequested(\"\")")));
         QVERIFY(libViewQml.contains(QStringLiteral("qsTr(\"Open any book while the rest arrive.\")")));
 
         QFile readerFile(srcRoot + QStringLiteral("/ui/reader/EpubReader.qml"));
@@ -1687,20 +1695,39 @@ void ClothboundTests::articlesShelfAndDesktopV040Wiring() {
         Translator translator;
         WebImporter webImporter(&library, dataDir);
         OpdsClient opds(&library, &keys, dataDir, dir.filePath(QStringLiteral("opds.ini")));
+        Marks marks(&library);
+        AudioCache audioCache(dir.filePath(QStringLiteral("audio")), library.database().connectionName());
+        VoiceCatalog voices(&ai, &audioCache, &reader, library.database().connectionName(),
+                            dir.filePath(QStringLiteral("voices.json")));
+        Narration narration(&ai, &audioCache, &reader, &library);
+        narration.m_player->setHeadless(true);
+        Download download(&ai, &audioCache, &reader, &narration);
+        Audiobook audiobook(&audioCache, &download, &reader, &library);
+        SyncBridge sync(&library);
+
+        ClothboundQml::ScopedOverrides qmlScope;
+        qmlScope.services.translator = &translator;
+        qmlScope.services.theme = &theme;
+        qmlScope.services.library = &library;
+        qmlScope.services.libraryFinder = &finder;
+        qmlScope.services.picker = &picker;
+        qmlScope.services.reader = &reader;
+        qmlScope.services.ai = &ai;
+        qmlScope.services.webImporter = &webImporter;
+        qmlScope.services.opds = &opds;
+        qmlScope.services.marks = &marks;
+        qmlScope.services.audioCache = &audioCache;
+        qmlScope.services.voices = &voices;
+        qmlScope.services.narration = &narration;
+        qmlScope.services.download = &download;
+        qmlScope.services.audiobook = &audiobook;
+        qmlScope.services.sync = &sync;
+        qmlScope.runtime.setSettingsUrl(QUrl::fromLocalFile(dir.filePath(QStringLiteral("settings.ini"))));
 
         QQmlEngine engine;
         const QString srcRoot = QFINDTESTDATA("../src");
         QVERIFY(QFileInfo::exists(srcRoot));
         engine.addImportPath(srcRoot + QStringLiteral("/ui/style"));
-        engine.rootContext()->setContextProperty(QStringLiteral("translator"), &translator);
-        engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
-        engine.rootContext()->setContextProperty(QStringLiteral("library"), &library);
-        engine.rootContext()->setContextProperty(QStringLiteral("libraryFinder"), &finder);
-        engine.rootContext()->setContextProperty(QStringLiteral("picker"), &picker);
-        engine.rootContext()->setContextProperty(QStringLiteral("reader"), &reader);
-        engine.rootContext()->setContextProperty(QStringLiteral("ai"), &ai);
-        engine.rootContext()->setContextProperty(QStringLiteral("webImporter"), &webImporter);
-        engine.rootContext()->setContextProperty(QStringLiteral("opds"), &opds);
 
         QList<QQmlError> warnings;
         QObject::connect(&engine, &QQmlEngine::warnings, &engine,
@@ -1723,7 +1750,7 @@ void ClothboundTests::articlesShelfAndDesktopV040Wiring() {
         QVERIFY2(libObj != nullptr, qPrintable(libComp.errorString()));
         QCOMPARE(libObj->property("addUrlOpen").toBool(), false);
         QCOMPARE(libObj->property("catalogsOpen").toBool(), false);
-        QMetaObject::invokeMethod(libObj.get(), "openAddUrl", Q_ARG(QVariant, QString()));
+        QMetaObject::invokeMethod(libObj.get(), "openAddUrl", Q_ARG(QVariant, QString()), Q_ARG(QVariant, false));
         QCOMPARE(libObj->property("addUrlOpen").toBool(), true);
         QCOMPARE(libObj->property("typing").toBool(), true);
         QMetaObject::invokeMethod(libObj.get(), "closeAddUrl");

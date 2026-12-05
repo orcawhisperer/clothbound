@@ -1,6 +1,9 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Shapes
 import QtQuick.Templates as T
+import ClothboundCore
 
 // A thin spinning arc, in the accent.
 T.BusyIndicator {
@@ -15,7 +18,10 @@ T.BusyIndicator {
         implicitHeight: 20
         opacity: control.running ? 1 : 0
         visible: opacity > 0
-        Behavior on opacity { NumberAnimation { duration: 150 } }
+        Behavior on opacity {
+            enabled: !AppTheme.reducedMotion
+            NumberAnimation { duration: AppTheme.reducedMotion ? 0 : 150 }
+        }
 
         Shape {
             id: arc

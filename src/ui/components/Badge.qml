@@ -1,27 +1,30 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
+import ClothboundCore
 
 import "Ui.js" as Ui
 
-// Where something runs or came from: green on this computer, amber sent to
-// Google, or muted when unavailable. `where` is "local", "cloud", or "none";
+// Where something runs or came from: green on this computer, amber cloud, or
+// muted when unavailable. `where` is "local", "cloud", or "none";
 // `showDot` adds a 6 px status dot ahead of the label.
 Rectangle {
     id: badge
 
     property string where: "local"
     property string text: where === "local" ? qsTr("On this computer")
-                        : where === "cloud" ? qsTr("Sent to Google") : ""
+                        : where === "cloud" ? qsTr("Cloud AI") : ""
     property bool filled: true
     property bool showDot: false
 
-    readonly property color tone: where === "local" ? theme.positive
-                                : where === "cloud" ? theme.cloud : palette.mid
-    readonly property color fillTone: where === "local" ? theme.positiveSoft
-                                    : where === "cloud" ? theme.cloudSoft
+    readonly property color tone: where === "local" ? AppTheme.positive
+                                : where === "cloud" ? AppTheme.cloud : palette.mid
+    readonly property color fillTone: where === "local" ? AppTheme.positiveSoft
+                                    : where === "cloud" ? AppTheme.cloudSoft
                                     : Ui.tint(palette.windowText, 0.08)
-    readonly property color inkTone: where === "local" ? theme.positiveInk
-                                   : where === "cloud" ? theme.cloudInk : palette.mid
+    readonly property color inkTone: where === "local" ? AppTheme.positiveInk
+                                   : where === "cloud" ? AppTheme.cloudInk : palette.mid
 
     implicitWidth: row.implicitWidth + (filled ? 16 : 0)
     implicitHeight: 20
