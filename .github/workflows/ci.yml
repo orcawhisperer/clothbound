@@ -89,7 +89,7 @@ jobs:
       - name: Verify ELF hardening, zero private Qt6 ABI symbols, and WebEngine-free MCP
         run: |
           # clothbound-mcp must have strictly 0 @Qt_6_PRIVATE_API symbols.
-          mcp_priv=$(readelf -Ws --demangle build/clothbound-mcp | grep -c '@Qt_6_PRIVATE_API' || true)
+          mcp_priv=$(readelf -W --dyn-syms --demangle build/clothbound-mcp | grep -c '@Qt_6_PRIVATE_API' || true)
           echo "build/clothbound-mcp PRIVATE_API symbol count: $mcp_priv"
           test "$mcp_priv" -eq 0
           readelf -d build/clothbound-mcp | grep -q 'BIND_NOW'
@@ -98,7 +98,7 @@ jobs:
           # runtime hooks (QQmlPrivate::AOTCompiledContext / compositeMetaType) are
           # versioned under @Qt_6_PRIVATE_API in Arch's libQt6Qml.so.6; enforce strictly
           # 0 non-AOT @Qt_6_PRIVATE_API symbols.
-          gui_priv=$(readelf -Ws --demangle build/clothbound | grep '@Qt_6_PRIVATE_API' | grep -vcE 'QQmlPrivate::(AOTCompiledContext|compositeMetaType)' || true)
+          gui_priv=$(readelf -W --dyn-syms --demangle build/clothbound | grep '@Qt_6_PRIVATE_API' | grep -vcE '(QQmlPrivate::|_ZN11QQmlPrivate(18|17))(AOTCompiledContext|compositeMetaType)' || true)
           echo "build/clothbound non-AOT PRIVATE_API symbol count: $gui_priv"
           test "$gui_priv" -eq 0
           readelf -d build/clothbound | grep -q 'BIND_NOW'

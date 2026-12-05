@@ -85,6 +85,27 @@ ApplicationWindow {
         interval: 250
         onTriggered: win.saveWindowGeometry()
     }
+    Timer {
+        id: pendingActionsTimer
+        interval: 0
+        repeat: false
+        onTriggered: win.flushPendingReaderActions()
+    }
+    Timer {
+        id: pendingJumpTimer
+        interval: 0
+        repeat: false
+        onTriggered: win.flushPendingJump()
+    }
+    Timer {
+        id: goToTimer
+        interval: 0
+        repeat: false
+        onTriggered: {
+            if (readerLoader.loadedReader)
+                readerLoader.loadedReader.pageKey("g", 0)
+        }
+    }
 
     Component.onCompleted: {
         // Restore persisted library preferences.
@@ -280,7 +301,7 @@ ApplicationWindow {
             return
         }
         if (AppReader.format === "pdf")
-            Qt.callLater(flushPendingReaderActions)
+            pendingActionsTimer.restart()
     }
     function openBookVoicesOffline(bookId) {
         const targetId = bookId > 0 ? bookId : (AppReader.open ? AppReader.bookId : AppLibrary.lastOpenedBook())
@@ -298,7 +319,7 @@ ApplicationWindow {
             return
         }
         if (AppReader.format === "pdf")
-            Qt.callLater(flushPendingReaderActions)
+            pendingActionsTimer.restart()
     }
     function askCompanion(question) {
         const q = (question || "").trim()
@@ -324,7 +345,7 @@ ApplicationWindow {
             return
         }
         if (AppReader.format === "pdf")
-            Qt.callLater(flushPendingReaderActions)
+            pendingActionsTimer.restart()
     }
     function flushPendingReaderActions() {
         if (!readerLoader)
@@ -367,7 +388,7 @@ ApplicationWindow {
             return
         }
         if (AppReader.format === "pdf") {
-            Qt.callLater(flushPendingJump)
+            pendingJumpTimer.restart()
         }
     }
     function openBookPassage(bookId, chapter, quote) {
@@ -387,7 +408,7 @@ ApplicationWindow {
             return
         }
         if (AppReader.format === "pdf") {
-            Qt.callLater(flushPendingJump)
+            pendingJumpTimer.restart()
         }
     }
     function applyJump(target) {
@@ -497,7 +518,7 @@ ApplicationWindow {
             if (actionId === "search-book") {
                 rdr.searchBar.show()
             } else if (actionId === "go-to") {
-                Qt.callLater(() => { if (readerLoader && readerLoader.loadedReader) readerLoader.loadedReader.pageKey("g", 0) })
+                goToTimer.restart()
             } else if (actionId === "contents") {
                 rdr.showContents()
             } else if (actionId === "appearance") {
@@ -838,10 +859,29 @@ ApplicationWindow {
             anchors.fill: parent
             z: 55
             property bool requestedOpen: false
+            property bool animatingOut: false
             readonly property SettingsView loadedView: item as SettingsView
             readonly property bool open: loadedView ? loadedView.open : false
-            active: requestedOpen || (loadedView !== null && (loadedView.open || loadedView.opacity > 0.005))
+            active: requestedOpen || animatingOut
+            Timer {
+                id: settingsUnloadTimer
+                interval: 0
+                repeat: false
+                onTriggered: {
+                    if (!settingsView.open)
+                        settingsView.animatingOut = false
+                }
+            }
+            Connections {
+                target: settingsView.loadedView
+                function onVisibleChanged() {
+                    if (settingsView.loadedView && !settingsView.loadedView.visible && !settingsView.open)
+                        settingsUnloadTimer.restart()
+                }
+            }
             function show(which) {
+                settingsUnloadTimer.stop()
+                animatingOut = false
                 requestedOpen = true
                 if (loadedView)
                     loadedView.show(which)
@@ -862,10 +902,10 @@ ApplicationWindow {
                 onShowWelcomeRequested: (mode) => welcome.show(mode)
                 onDefaultSleepChanged: win.applyDefaultSleep()
                 onClosed: {
-                    Qt.callLater(() => {
-                        if (settingsView && !settingsView.open)
-                            settingsView.requestedOpen = false
-                    })
+                    settingsView.animatingOut = true
+                    settingsView.requestedOpen = false
+                    if (!settingsView.loadedView || !settingsView.loadedView.visible)
+                        settingsUnloadTimer.restart()
                     if (win.readerOpen && readerLoader.loadedReader)
                         readerLoader.loadedReader.focusPage()
                     else
@@ -879,13 +919,41 @@ ApplicationWindow {
             anchors.fill: parent
             z: 58
             property bool requestedOpen: false
+            property bool animatingOut: false
             readonly property Welcome loadedWelcome: item as Welcome
             readonly property bool open: loadedWelcome ? loadedWelcome.open : false
-            active: requestedOpen || (loadedWelcome !== null && (loadedWelcome.open || loadedWelcome.opacity > 0.005))
+            active: requestedOpen || animatingOut
+            Timer {
+                id: welcomeUnloadTimer
+                interval: 0
+                repeat: false
+                onTriggered: {
+                    if (!welcome.open)
+                        welcome.animatingOut = false
+                }
+            }
+            Connections {
+                target: welcome.loadedWelcome
+                function onVisibleChanged() {
+                    if (welcome.loadedWelcome && !welcome.loadedWelcome.visible && !welcome.open)
+                        welcomeUnloadTimer.restart()
+                }
+            }
             function show(mode) {
+                welcomeUnloadTimer.stop()
+                animatingOut = false
                 requestedOpen = true
                 if (loadedWelcome)
                     loadedWelcome.show(mode)
+            }
+            function showWhatsNewIfAvailable(ver) {
+                welcomeUnloadTimer.stop()
+                animatingOut = false
+                requestedOpen = true
+                if (loadedWelcome && loadedWelcome.hasHighlightsFor(ver))
+                    loadedWelcome.show("whatsnew")
+                else
+                    requestedOpen = false
             }
             function close() {
                 if (loadedWelcome)
@@ -908,10 +976,10 @@ ApplicationWindow {
                 }
                 onShowIntelligence: win.showAiSettings()
                 onClosed: {
-                    Qt.callLater(() => {
-                        if (welcome && !welcome.open)
-                            welcome.requestedOpen = false
-                    })
+                    welcome.animatingOut = true
+                    welcome.requestedOpen = false
+                    if (!welcome.loadedWelcome || !welcome.loadedWelcome.visible)
+                        welcomeUnloadTimer.restart()
                     if (win.readerOpen && readerLoader.loadedReader)
                         readerLoader.loadedReader.focusPage()
                     else
@@ -925,15 +993,36 @@ ApplicationWindow {
             anchors.fill: parent
             z: 59
             property bool requestedOpen: false
+            property bool animatingOut: false
             readonly property CommandPalette loadedPalette: item as CommandPalette
             readonly property bool open: loadedPalette ? loadedPalette.open : false
-            active: requestedOpen || (loadedPalette !== null && (loadedPalette.open || loadedPalette.opacity > 0.005))
+            active: requestedOpen || animatingOut
+            Timer {
+                id: paletteUnloadTimer
+                interval: 0
+                repeat: false
+                onTriggered: {
+                    if (!commandPalette.open)
+                        commandPalette.animatingOut = false
+                }
+            }
+            Connections {
+                target: commandPalette.loadedPalette
+                function onVisibleChanged() {
+                    if (commandPalette.loadedPalette && !commandPalette.loadedPalette.visible && !commandPalette.open)
+                        paletteUnloadTimer.restart()
+                }
+            }
             function show() {
+                paletteUnloadTimer.stop()
+                animatingOut = false
                 requestedOpen = true
                 if (loadedPalette)
                     loadedPalette.show()
             }
             function search(text) {
+                paletteUnloadTimer.stop()
+                animatingOut = false
                 requestedOpen = true
                 if (loadedPalette)
                     loadedPalette.search(text)
@@ -962,10 +1051,10 @@ ApplicationWindow {
                 onTriggerAction: (actionId) => win.runPaletteAction(actionId)
                 onAskCompanion: (question) => win.askCompanion(question)
                 onClosed: {
-                    Qt.callLater(() => {
-                        if (commandPalette && !commandPalette.open)
-                            commandPalette.requestedOpen = false
-                    })
+                    commandPalette.animatingOut = true
+                    commandPalette.requestedOpen = false
+                    if (!commandPalette.loadedPalette || !commandPalette.loadedPalette.visible)
+                        paletteUnloadTimer.restart()
                     if (win.readerOpen && readerLoader.loadedReader)
                         readerLoader.loadedReader.focusPage()
                     else
@@ -978,7 +1067,38 @@ ApplicationWindow {
             id: helpOverlayLoader
             anchors.fill: parent
             z: 60
-            active: win.helpVisible || (item !== null && item.opacity > 0.01)
+            property bool animatingOut: false
+            readonly property HelpOverlay loadedHelp: item as HelpOverlay
+            active: win.helpVisible || animatingOut
+            Timer {
+                id: helpUnloadTimer
+                interval: 0
+                repeat: false
+                onTriggered: {
+                    if (!win.helpVisible)
+                        helpOverlayLoader.animatingOut = false
+                }
+            }
+            Connections {
+                target: win
+                function onHelpVisibleChanged() {
+                    if (win.helpVisible) {
+                        helpUnloadTimer.stop()
+                        helpOverlayLoader.animatingOut = false
+                    } else if (helpOverlayLoader.loadedHelp) {
+                        helpOverlayLoader.animatingOut = true
+                        if (!helpOverlayLoader.loadedHelp.visible)
+                            helpUnloadTimer.restart()
+                    }
+                }
+            }
+            Connections {
+                target: helpOverlayLoader.loadedHelp
+                function onVisibleChanged() {
+                    if (!win.helpVisible && helpOverlayLoader.loadedHelp && !helpOverlayLoader.loadedHelp.visible)
+                        helpUnloadTimer.restart()
+                }
+            }
             sourceComponent: HelpOverlay {
                 anchors.fill: parent
                 opacity: win.helpVisible ? 1 : 0
@@ -1057,12 +1177,7 @@ ApplicationWindow {
         if (!onboarding.welcomed && AppLibrary.bookCount === 0) {
             welcome.show("welcome")
         } else if (onboarding.version !== "" && onboarding.version !== version) {
-            welcome.requestedOpen = true
-            if (welcome.loadedWelcome && welcome.loadedWelcome.hasHighlightsFor(version)) {
-                welcome.loadedWelcome.show("whatsnew")
-            } else {
-                welcome.requestedOpen = false
-            }
+            welcome.showWhatsNewIfAvailable(version)
         }
         onboarding.welcomed = true
         onboarding.version = version

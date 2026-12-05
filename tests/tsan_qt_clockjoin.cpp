@@ -1,3 +1,7 @@
+#if defined(__linux__)
+#include <features.h>
+#endif
+
 #if defined(__linux__) && defined(__GLIBC__)
 #if defined(CLOTHBOUND_TSAN_ACTIVE) || defined(__SANITIZE_THREAD__)
 #define CLOTHBOUND_CLOCKJOIN_SHIM 1
