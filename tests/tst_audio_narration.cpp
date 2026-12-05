@@ -1197,6 +1197,8 @@ void ClothboundTests::narrationNullProviderRecutAndChapterEndSleepCancel() {
         AiServices s16Services(&s16, &s16Keys, library.database().connectionName());
         AudioCache s16Cache(dir.filePath(QStringLiteral("audio-s16")), library.database().connectionName());
         Narration s16Narration(&s16Services, &s16Cache, &reader, &library);
+        const QString prevS16Perf = s16Narration.performance();
+        auto restoreS16Perf = qScopeGuard([&] { s16Narration.setPerformance(prevS16Perf); });
         s16Narration.m_player->setHeadless(true);
         s16Narration.setVoice(QStringLiteral("v16"), QStringLiteral("V16"));
         s16Narration.setPerformance(QStringLiteral("plain"));
@@ -2580,6 +2582,7 @@ void ClothboundTests::mprisMetadataAndForcedAsserts() {
         r->abort();
     }
     narration.m_clips[0].state = Narration::Clip::Complete;
+    narration.m_clips[0].pcm = QByteArray(24000 * 4 * 2, '\0');
     narration.m_clips[0].samples = 24000 * 4;  // 4 seconds
     narration.invalidateTimeline();
     const QDBusObjectPath trackId = mpris.metadata().value(QStringLiteral("mpris:trackid")).value<QDBusObjectPath>();
@@ -2593,6 +2596,8 @@ void ClothboundTests::mprisMetadataAndForcedAsserts() {
     QCOMPARE(narration.m_currentSample, qint64(48000));
 
     // Deduplicate Metadata broadcasts when estimated mpris:length shifts by < 5s during lookahead.
+    QCOMPARE(narration.m_clips[0].state, Narration::Clip::Complete);
+    QCOMPARE(narration.durationUs(), qint64(4000000));
     mpris.m_metadata = mpris.metadata();
     mpris.m_status = mpris.playbackStatus();
     mpris.m_rate = player->rate();
@@ -2600,10 +2605,12 @@ void ClothboundTests::mprisMetadataAndForcedAsserts() {
     mpris.m_metadataAnnounceCount = 0;
     narration.m_clips[0].samples = 24000 * 6;  // +2s shift (< 5s threshold)
     narration.invalidateTimeline();
+    QCOMPARE(narration.durationUs(), qint64(6000000));
     QVERIFY(!mpris.collectChanges().contains(QStringLiteral("Metadata")));
     QCOMPARE(mpris.m_metadataAnnounceCount, 0);
     narration.m_clips[0].samples = 24000 * 14;  // +10s shift (>= 5s threshold)
     narration.invalidateTimeline();
+    QCOMPARE(narration.durationUs(), qint64(14000000));
     QVERIFY(mpris.collectChanges().contains(QStringLiteral("Metadata")));
     QCOMPARE(mpris.m_metadataAnnounceCount, 1);
 
@@ -3402,6 +3409,8 @@ void ClothboundTests::fixAudioAudiobookSnapshotsMetadataAcrossBookSwitch() {
         AiServices mServices(&mProv, &mKeys, library.database().connectionName());
         AudioCache mCache(dir.filePath(QStringLiteral("audio-dl-reg")), library.database().connectionName());
         Narration mNarr(&mServices, &mCache, &reader, &library);
+        const QString prevDlPerf = mNarr.performance();
+        auto restoreDlPerf = qScopeGuard([&] { mNarr.setPerformance(prevDlPerf); });
         mNarr.m_player->setHeadless(true);
         mNarr.setVoice(QStringLiteral("mvoice"), QStringLiteral("MVoice"));
         mNarr.setPerformance(QStringLiteral("plain"));

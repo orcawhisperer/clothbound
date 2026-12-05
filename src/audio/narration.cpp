@@ -142,6 +142,9 @@ Narration::Narration(AiServices *ai, AudioCache *cache, Reader *reader, Library 
     QSettings s = settings();
     const double savedRate = s.value(QStringLiteral("listen/rate"), 1.0).toDouble();
     m_rate = std::isfinite(savedRate) ? std::clamp(savedRate, 0.75, 2.0) : 1.0;
+    static const QStringList knownPerf{QStringLiteral("plain"), QStringLiteral("natural"), QStringLiteral("dramatic")};
+    const QString savedPerf = s.value(QStringLiteral("listen/performance"), QStringLiteral("natural")).toString();
+    m_performance = knownPerf.contains(savedPerf) ? savedPerf : QStringLiteral("natural");
     m_economy = s.value(QStringLiteral("listen/economy"), false).toBool();
     m_player->setRate(m_rate);
 }
@@ -221,10 +224,12 @@ void Narration::adoptLocalVoice(const QString &id, const QString &name, const QS
 
 void Narration::loadVoice() {
     QSettings s = settings();
+    static const QStringList knownPerf{QStringLiteral("plain"), QStringLiteral("natural"), QStringLiteral("dramatic")};
     const QString performance = m_library->bookSetting(m_bookId, QStringLiteral("performance"));
-    const QString chosen = performance.isEmpty()
-                               ? s.value(QStringLiteral("listen/performance"), QStringLiteral("natural")).toString()
-                               : performance;
+    const QString rawChosen = performance.isEmpty()
+                                  ? s.value(QStringLiteral("listen/performance"), QStringLiteral("natural")).toString()
+                                  : performance;
+    const QString chosen = knownPerf.contains(rawChosen) ? rawChosen : QStringLiteral("natural");
     if (chosen != m_performance) {
         m_performance = chosen;
         emit settingsChanged();
