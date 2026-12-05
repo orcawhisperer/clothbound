@@ -2,6 +2,7 @@
 
 #include "ai/aiservices.h"
 #include "ai/aiusage.h"
+#include "library/libraryschema.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -453,56 +454,6 @@ double scoreRawBlob(const PreparedQuery &q, const char *blobData, qsizetype blob
     }
 
     return 0.0;
-}
-
-bool openPassageDbReadOnly(const QString &dbPath, const QString &connName, QSqlDatabase *outDb) {
-    if (dbPath.isEmpty() || !QFileInfo::exists(dbPath))
-        return false;
-    auto tryOpen = [&](const QString &name, const QString &opts) {
-        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connName);
-        db.setDatabaseName(name);
-        db.setConnectOptions(opts);
-        Q_ASSERT(db.connectOptions().contains(QLatin1String("QSQLITE_OPEN_READONLY")));
-        if (!db.open())
-            return false;
-        QSqlQuery pragma(db);
-        pragma.exec(QStringLiteral("PRAGMA busy_timeout=3000"));
-        pragma.exec(QStringLiteral("PRAGMA query_only=ON"));
-        QSqlQuery probe(db);
-        if (!probe.exec(QStringLiteral("SELECT 1 FROM sqlite_master LIMIT 1"))) {
-            db.close();
-            return false;
-        }
-        if (outDb)
-            *outDb = db;
-        return true;
-    };
-    const QFileInfo dbInfo(dbPath);
-    const QFileInfo dirInfo(dbInfo.absolutePath());
-    const QFileInfo walInfo(dbPath + QStringLiteral("-wal"));
-    const bool hasWalData = walInfo.exists() && walInfo.size() > 0;
-    const auto writeBits = QFileDevice::WriteOwner | QFileDevice::WriteGroup | QFileDevice::WriteOther;
-    const bool lockedReadOnly = ((dbInfo.permissions() & writeBits) == 0) ||
-                                ((dirInfo.permissions() & writeBits) == 0);
-    if (lockedReadOnly && !hasWalData) {
-        const QString uri = QUrl::fromLocalFile(dbInfo.absoluteFilePath()).toString(QUrl::FullyEncoded) +
-                            QStringLiteral("?mode=ro&immutable=1");
-        if (tryOpen(uri, QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_OPEN_URI")))
-            return true;
-        QSqlDatabase::removeDatabase(connName);
-    }
-    if (tryOpen(dbPath, QStringLiteral("QSQLITE_OPEN_READONLY")))
-        return true;
-    QSqlDatabase::removeDatabase(connName);
-
-    if (dbInfo.isReadable() && !hasWalData) {
-        const QString uri = QUrl::fromLocalFile(dbInfo.absoluteFilePath()).toString(QUrl::FullyEncoded) +
-                            QStringLiteral("?mode=ro&immutable=1");
-        if (tryOpen(uri, QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_OPEN_URI")))
-            return true;
-        QSqlDatabase::removeDatabase(connName);
-    }
-    return false;
 }
 
 bool parsePassageKey(const QString &key, int *chapterOut, qint64 *startOut, qint64 *endOut) {
@@ -1031,9 +982,10 @@ QHash<QString, QByteArray> PassageIndex::loadFromFile(const QString &dbPath, int
     if (dbPath.isEmpty() || modelName.isEmpty())
         return out;
     const QString connName = QStringLiteral("pi-read-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-    {
-        QSqlDatabase db;
-        if (openPassageDbReadOnly(dbPath, connName, &db)) {
+    QString err;
+    if (LibrarySchema::openConnection(connName, dbPath, true, &err, false)) {
+        {
+            QSqlDatabase db = QSqlDatabase::database(connName, false);
             QSqlQuery query(db);
             query.prepare(QStringLiteral("SELECT passage, vector FROM passage_vectors WHERE book_id = ? AND model = ?"));
             query.addBindValue(bookId);
@@ -1042,10 +994,9 @@ QHash<QString, QByteArray> PassageIndex::loadFromFile(const QString &dbPath, int
                 while (query.next())
                     out.insert(query.value(0).toString(), query.value(1).toByteArray());
             }
-            db.close();
         }
+        LibrarySchema::closeConnection(connName);
     }
-    QSqlDatabase::removeDatabase(connName);
     return out;
 }
 
@@ -2244,14 +2195,14 @@ QList<PassageIndex::LibraryHit> PassageIndex::rankLibrary(const QString &dbPath,
     if (dbPath.isEmpty() || model.isEmpty() || asked.isEmpty())
         return best;
     const QString connName = QStringLiteral("pi-library-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-    {
-        QSqlDatabase db;
-        if (openPassageDbReadOnly(dbPath, connName, &db)) {
+    QString err;
+    if (LibrarySchema::openConnection(connName, dbPath, true, &err, false)) {
+        {
+            QSqlDatabase db = QSqlDatabase::database(connName, false);
             best = rankLibraryInDb(db, model, asked, count, minCosine, bookIds);
-            db.close();
         }
+        LibrarySchema::closeConnection(connName);
     }
-    QSqlDatabase::removeDatabase(connName);
     return best;
 }
 

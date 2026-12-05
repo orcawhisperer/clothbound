@@ -2,6 +2,7 @@
 
 #include "ai/aiservices.h"
 #include "ai/aiusage.h"
+#include "ai/anthropicprovider.h"
 #include "ai/bookcontextreader.h"
 #include "ai/booksearch.h"
 #include "ai/companion.h"
@@ -13,6 +14,8 @@
 #include "ai/localmodels.h"
 #include "ai/localsetup.h"
 #include "ai/mathformatter.h"
+#include "ai/openaicompatprovider.h"
+#include "ai/openaiwire.h"
 #include "ai/passageindex.h"
 #include "ai/sseparser.h"
 #include "app/theme.h"
@@ -23,6 +26,7 @@
 #include "audio/voicecatalog.h"
 #include "audio/voicepacks.h"
 #include "fakeserver.h"
+#include "formats/audiopcm.h"
 #include "formats/bookscheme.h"
 #include "formats/epubbook.h"
 #include "formats/pdfbook.h"
@@ -516,6 +520,49 @@ void ClothboundTests::ledgerPricesByDateAndTier() {
     QCOMPARE(AiUsageLedger::cost("gemini-4-hydrogen", ask, today, false), (10000 * 1.5 + 90000 * 0.075 + 1000 * 7.5) / 1e6);
     QCOMPARE(AiUsageLedger::cost("a-local-model", ask, today, false), 0.0);
     QVERIFY(qAbs(AiUsageLedger::listeningCost("gemini-3.8-flash-tts", 60, today, false) - 0.81) < 0.01);
+
+    // OpenAI pricing table & prefix matching (with cached input discount).
+    QCOMPARE(AiUsageLedger::cost("gpt-4.1", ask, today, false), (10000 * 2.00 + 90000 * 0.50 + 1000 * 8.00) / 1e6);
+    QCOMPARE(AiUsageLedger::cost("gpt-4.1-mini", ask, today, false), (10000 * 0.40 + 90000 * 0.10 + 1000 * 1.60) / 1e6);
+    QCOMPARE(AiUsageLedger::cost("gpt-4.1-mini-2025-04-14", ask, today, false),
+             (10000 * 0.40 + 90000 * 0.10 + 1000 * 1.60) / 1e6);
+    QCOMPARE(AiUsageLedger::cost("gpt-4.1-nano", ask, today, false),
+             (10000 * 0.10 + 90000 * 0.025 + 1000 * 0.40) / 1e6);
+    QCOMPARE(AiUsageLedger::cost("gpt-4o", ask, today, false), (10000 * 2.50 + 90000 * 1.25 + 1000 * 10.00) / 1e6);
+    QCOMPARE(AiUsageLedger::cost("gpt-4o-mini", ask, today, false), (10000 * 0.15 + 90000 * 0.075 + 1000 * 0.60) / 1e6);
+    Ai::Usage embedUsage;
+    embedUsage.inputTokens = 100000;
+    QCOMPARE(AiUsageLedger::cost("text-embedding-3-small", embedUsage, today, false), (100000 * 0.02) / 1e6);
+    QCOMPARE(AiUsageLedger::cost("gpt-4o-mini-tts", speech, today, false), (10 * 0.60 + 90 * 12.00) / 1e6);
+    QVERIFY(AiUsageLedger::listeningCost("gpt-4o-mini-tts", 60, today, false) > 0.5);
+
+    // Anthropic pricing table & versioned snapshot prefix matching.
+    QCOMPARE(AiUsageLedger::cost("claude-sonnet-4-5", ask, today, false),
+             (10000 * 3.00 + 90000 * 0.30 + 1000 * 15.00) / 1e6);
+    QCOMPARE(AiUsageLedger::cost("claude-sonnet-4-5-20250929", ask, today, false),
+             (10000 * 3.00 + 90000 * 0.30 + 1000 * 15.00) / 1e6);
+    QCOMPARE(AiUsageLedger::cost("claude-sonnet-4", ask, today, false),
+             (10000 * 3.00 + 90000 * 0.30 + 1000 * 15.00) / 1e6);
+    QCOMPARE(AiUsageLedger::cost("claude-haiku-4-5", ask, today, false),
+             (10000 * 1.00 + 90000 * 0.10 + 1000 * 5.00) / 1e6);
+    QCOMPARE(AiUsageLedger::cost("claude-3-5-haiku", ask, today, false),
+             (10000 * 0.80 + 90000 * 0.08 + 1000 * 4.00) / 1e6);
+    QCOMPARE(AiUsageLedger::cost("claude-opus-4", ask, today, false),
+             (10000 * 15.00 + 90000 * 1.50 + 1000 * 75.00) / 1e6);
+
+    // OpenRouter vendor-prefixed slugs & conservative fallback vs $0 local safety.
+    QCOMPARE(AiUsageLedger::cost("openai/gpt-4.1-mini", ask, today, false),
+             AiUsageLedger::cost("gpt-4.1-mini", ask, today, false));
+    QCOMPARE(AiUsageLedger::cost("anthropic/claude-sonnet-4-5", ask, today, false),
+             AiUsageLedger::cost("claude-sonnet-4-5", ask, today, false));
+    QVERIFY(AiUsageLedger::cost("deepseek/deepseek-r1", ask, today, false) > 0.0);
+    QVERIFY(AiUsageLedger::cost("openrouter/auto", ask, today, false) > 0.0);
+    QVERIFY(AiUsageLedger::cost("gpt-5-future", ask, today, false) > 0.0);
+    QVERIFY(AiUsageLedger::cost("claude-future-9", ask, today, false) > 0.0);
+    QVERIFY(AiUsageLedger::costForProvider("openrouter", "custom-slug", ask, today, false) > 0.0);
+    QCOMPARE(AiUsageLedger::cost("qwen3.5:4b", ask, today, false), 0.0);
+    QCOMPARE(AiUsageLedger::cost("local/gpt-4.1-mini", ask, today, false), 0.0);
+    QCOMPARE(AiUsageLedger::costForProvider("local", "claude-opus-4", ask, today, false), 0.0);
 }
 
 void ClothboundTests::servicesKeepOnlyWorkingKeysAndCountCosts() {
@@ -560,6 +607,224 @@ void ClothboundTests::servicesKeepOnlyWorkingKeysAndCountCosts() {
     services.forgetKey();
     QVERIFY(keys.load("gemini").isEmpty());
     QVERIFY(!services.hasKey());
+
+    // Multi-provider AiServices: registration, metadata, per-provider KeyStore isolation,
+    // checkKey() staging, switching, capability fallback, cloudModel persistence, and env auto-detect.
+    {
+        const QByteArray origGem = qgetenv("GEMINI_API_KEY");
+        const QByteArray origOai = qgetenv("OPENAI_API_KEY");
+        const QByteArray origAnt = qgetenv("ANTHROPIC_API_KEY");
+        const QByteArray origOr = qgetenv("OPENROUTER_API_KEY");
+        const QString settingsPath =
+            QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) + QStringLiteral("/settings.ini");
+        auto restoreEnvAndSettings = qScopeGuard([&] {
+            auto restoreVar = [](const char *name, const QByteArray &val) {
+                if (val.isEmpty())
+                    qunsetenv(name);
+                else
+                    qputenv(name, val);
+            };
+            restoreVar("GEMINI_API_KEY", origGem);
+            restoreVar("OPENAI_API_KEY", origOai);
+            restoreVar("ANTHROPIC_API_KEY", origAnt);
+            restoreVar("OPENROUTER_API_KEY", origOr);
+            QSettings(settingsPath, QSettings::IniFormat).remove(QStringLiteral("ai"));
+        });
+        qunsetenv("GEMINI_API_KEY");
+        qunsetenv("OPENAI_API_KEY");
+        qunsetenv("ANTHROPIC_API_KEY");
+        qunsetenv("OPENROUTER_API_KEY");
+        QSettings(settingsPath, QSettings::IniFormat).remove(QStringLiteral("ai"));
+
+        FakeServer gemSrv;
+        FakeServer oaiSrv;
+        FakeServer antSrv;
+        FakeServer orSrv;
+
+        GeminiProvider gemProv(nullptr, gemSrv.endpoint());
+        OpenAiCompatProvider oaiProv(OpenAiCompatProvider::Preset::OpenAi, nullptr,
+                                     QUrl(oaiSrv.origin() + QStringLiteral("/v1")));
+        AnthropicProvider antProv(nullptr, QUrl(antSrv.origin() + QStringLiteral("/v1")));
+        OpenAiCompatProvider orProv(OpenAiCompatProvider::Preset::OpenRouter, nullptr,
+                                    QUrl(orSrv.origin() + QStringLiteral("/v1")));
+
+        MemoryKeyStore multiKeys;
+        AiServices multi(&gemProv, &multiKeys, library.database().connectionName());
+        multi.registerCloudProvider(QStringLiteral("openai"), &oaiProv);
+        multi.registerCloudProvider(QStringLiteral("anthropic"), &antProv);
+        multi.registerCloudProvider(QStringLiteral("openrouter"), &orProv);
+
+        QCOMPARE(multi.cloudProvider(), QStringLiteral("gemini"));
+        QCOMPARE(multi.providerName(), QStringLiteral("Gemini"));
+        const QVariantList providers = multi.cloudProviders();
+        QCOMPARE(providers.size(), 4);
+        QMap<QString, QVariantMap> byId;
+        for (const QVariant &v : providers) {
+            const QVariantMap m = v.toMap();
+            byId.insert(m.value(QStringLiteral("id")).toString(), m);
+        }
+        QVERIFY(byId.contains(QStringLiteral("gemini")));
+        QVERIFY(byId.contains(QStringLiteral("openai")));
+        QVERIFY(byId.contains(QStringLiteral("anthropic")));
+        QVERIFY(byId.contains(QStringLiteral("openrouter")));
+        QCOMPARE(byId[QStringLiteral("openai")].value(QStringLiteral("name")).toString(), QStringLiteral("OpenAI"));
+        QCOMPARE(byId[QStringLiteral("openai")].value(QStringLiteral("envVar")).toString(), QStringLiteral("OPENAI_API_KEY"));
+        QVERIFY(byId[QStringLiteral("openai")].value(QStringLiteral("supportsSpeech")).toBool());
+        QVERIFY(byId[QStringLiteral("openai")].value(QStringLiteral("supportsEmbeddings")).toBool());
+        QVERIFY(!byId[QStringLiteral("openai")].value(QStringLiteral("supportsImages")).toBool());
+        QCOMPARE(byId[QStringLiteral("anthropic")].value(QStringLiteral("envVar")).toString(), QStringLiteral("ANTHROPIC_API_KEY"));
+        QVERIFY(!byId[QStringLiteral("anthropic")].value(QStringLiteral("supportsSpeech")).toBool());
+        QVERIFY(!byId[QStringLiteral("anthropic")].value(QStringLiteral("supportsEmbeddings")).toBool());
+        QVERIFY(!byId[QStringLiteral("anthropic")].value(QStringLiteral("supportsImages")).toBool());
+        QCOMPARE(byId[QStringLiteral("openrouter")].value(QStringLiteral("envVar")).toString(), QStringLiteral("OPENROUTER_API_KEY"));
+        QVERIFY(!byId[QStringLiteral("openrouter")].value(QStringLiteral("defaultModel")).toString().isEmpty());
+
+        // Per-provider KeyStore isolation + checkKey() staging (failed check keeps existing key intact).
+        QSignalSpy keySpy(&multi, &AiServices::keyChecked);
+        oaiSrv.responses.append({200, "application/json", R"({"data":[{"id":"gpt-4.1-mini"}]})"});
+        multi.setKeyFor(QStringLiteral("openai"), QStringLiteral("sk-openai-valid-123456"));
+        QTRY_COMPARE(keySpy.count(), 1);
+        QVERIFY(keySpy[0][0].toBool());
+        QCOMPARE(multiKeys.load(QStringLiteral("openai")), QStringLiteral("sk-openai-valid-123456"));
+        QVERIFY(multiKeys.load(QStringLiteral("gemini")).isEmpty());
+        QVERIFY(multiKeys.load(QStringLiteral("anthropic")).isEmpty());
+        QCOMPARE(multi.maskedKeyFor(QStringLiteral("openai")), QStringLiteral("sk-o••••3456"));
+        QCOMPARE(multi.maskedKeyFor(QStringLiteral("anthropic")), QString());
+
+        // Failed replacement check must NOT clobber the verified OpenAI key.
+        oaiSrv.responses.append({401, "application/json", R"({"error":{"message":"Invalid API key"}})"});
+        multi.setKeyFor(QStringLiteral("openai"), QStringLiteral("sk-bad-replacement"));
+        QTRY_COMPARE(keySpy.count(), 2);
+        QCOMPARE(keySpy[1][0].toBool(), false);
+        QCOMPARE(multiKeys.load(QStringLiteral("openai")), QStringLiteral("sk-openai-valid-123456"));
+        QVERIFY(oaiProv.hasKey());
+        QCOMPARE(multi.maskedKeyFor(QStringLiteral("openai")), QStringLiteral("sk-o••••3456"));
+
+        antSrv.responses.append({200, "application/json", R"({"data":[{"id":"claude-sonnet-4-5"}]})"});
+        multi.setKeyFor(QStringLiteral("anthropic"), QStringLiteral("sk-ant-valid-987654"));
+        QTRY_COMPARE(keySpy.count(), 3);
+        QVERIFY(keySpy[2][0].toBool());
+        QCOMPARE(multiKeys.load(QStringLiteral("anthropic")), QStringLiteral("sk-ant-valid-987654"));
+
+        // Forgetting OpenAI leaves Anthropic completely untouched.
+        multi.forgetKeyFor(QStringLiteral("openai"));
+        QVERIFY(multiKeys.load(QStringLiteral("openai")).isEmpty());
+        QVERIFY(!oaiProv.hasKey());
+        QCOMPARE(multiKeys.load(QStringLiteral("anthropic")), QStringLiteral("sk-ant-valid-987654"));
+        QVERIFY(antProv.hasKey());
+
+        // Switching to Anthropic: speech/embed/images return nullptr -> routes seamlessly to offline/local.
+        multi.setCloudProvider(QStringLiteral("anthropic"));
+        QCOMPARE(multi.cloudProvider(), QStringLiteral("anthropic"));
+        QCOMPARE(multi.providerName(), QStringLiteral("Anthropic"));
+        QVERIFY(multi.hasKey());
+        QCOMPARE(multi.maskedKey(), QStringLiteral("sk-a••••7654"));
+        QVERIFY(multi.text() != nullptr);
+        QVERIFY(multi.speech() == nullptr);
+        QVERIFY(!multi.canSpeak());
+        QVERIFY(multi.embedder() == nullptr);
+        QVERIFY(multi.images() == nullptr);
+        QCOMPARE(multi.routeFor(QStringLiteral("illustrate")), QString());
+
+        // Local embedder seamlessly backs search when Anthropic is the active cloud provider.
+        LocalModels localEmbed;
+        LocalModels::Server localCfg;
+        localCfg.kind = LocalModels::Ollama;
+        localCfg.url = QUrl(QStringLiteral("http://127.0.0.1:11434"));
+        localEmbed.configure(localCfg, {}, QStringLiteral("nomic-embed-text"));
+        multi.setLocalModels(&localEmbed);
+        multi.setPreset(QStringLiteral("cloud"));
+        QCOMPARE(multi.embedderProvider(), static_cast<Ai::Provider *>(&localEmbed));
+        QCOMPARE(multi.routeFor(QStringLiteral("search")), QStringLiteral("local"));
+
+        // Offline built-in voice provider still serves builtin:* voices while Anthropic is active.
+        class StubBuiltinSpeech : public Ai::Provider, public Ai::SpeechSynthesizer {
+        public:
+            QString id() const override { return QStringLiteral("builtin"); }
+            QString name() const override { return QStringLiteral("Built-in"); }
+            QString privacyNote() const override { return {}; }
+            bool isLocal() const override { return true; }
+            bool needsKey() const override { return false; }
+            void setKey(const QString &) override {}
+            bool hasKey() const override { return true; }
+            Ai::Reply *check() override { return nullptr; }
+            Ai::SpeechSynthesizer *speech() override { return this; }
+            Ai::Reply *synthesize(const Ai::SpeechRequest &) override { return nullptr; }
+            Ai::Reply *listVoices(const QString &) override { return nullptr; }
+            QString speechModelName(bool) const override { return QStringLiteral("kokoro"); }
+        };
+        StubBuiltinSpeech stubBuiltin;
+        multi.setLocalSpeech(&stubBuiltin);
+        QCOMPARE(multi.speechFor(QStringLiteral("builtin:af_heart")), static_cast<Ai::SpeechSynthesizer *>(&stubBuiltin));
+        QVERIFY(multi.canSpeakWith(QStringLiteral("builtin:af_heart")));
+
+        // Per-provider cloudModel override persists cleanly across restarts.
+        multi.setCloudProvider(QStringLiteral("openrouter"));
+        multi.setCloudModel(QStringLiteral("deepseek/deepseek-r1"));
+        QCOMPARE(multi.cloudModel(), QStringLiteral("deepseek/deepseek-r1"));
+        QCOMPARE(multi.textModel(), QStringLiteral("deepseek/deepseek-r1"));
+        multi.setCloudProvider(QStringLiteral("openai"));
+        QCOMPARE(multi.cloudModel(), QString());
+        QCOMPARE(multi.textModel(), QStringLiteral("gpt-4.1-mini"));
+
+        // Reloading from QSettings restores both active cloudProvider ("openai") and openrouter cloudModel.
+        {
+            GeminiProvider gem2(nullptr, gemSrv.endpoint());
+            OpenAiCompatProvider oai2(OpenAiCompatProvider::Preset::OpenAi, nullptr,
+                                      QUrl(oaiSrv.origin() + QStringLiteral("/v1")));
+            AnthropicProvider ant2(nullptr, QUrl(antSrv.origin() + QStringLiteral("/v1")));
+            OpenAiCompatProvider or2(OpenAiCompatProvider::Preset::OpenRouter, nullptr,
+                                     QUrl(orSrv.origin() + QStringLiteral("/v1")));
+            AiServices reloaded(&gem2, &multiKeys, library.database().connectionName());
+            reloaded.registerCloudProvider(QStringLiteral("openai"), &oai2);
+            reloaded.registerCloudProvider(QStringLiteral("anthropic"), &ant2);
+            reloaded.registerCloudProvider(QStringLiteral("openrouter"), &or2);
+            QCOMPARE(reloaded.cloudProvider(), QStringLiteral("openai"));
+            QCOMPARE(or2.textModelName(false), QStringLiteral("deepseek/deepseek-r1"));
+        }
+
+        // Env auto-detection: when no explicit provider is saved and no saved provider has a key,
+        // ANTHROPIC_API_KEY activates Anthropic in 0 clicks; explicit saved choice is NEVER overridden.
+        QSettings(settingsPath, QSettings::IniFormat).remove(QStringLiteral("ai/cloudProvider"));
+        MemoryKeyStore emptyKeys;
+        qputenv("ANTHROPIC_API_KEY", "sk-ant-env-1234567890");
+        {
+            GeminiProvider gEnv(nullptr, gemSrv.endpoint());
+            OpenAiCompatProvider oEnv(OpenAiCompatProvider::Preset::OpenAi, nullptr,
+                                      QUrl(oaiSrv.origin() + QStringLiteral("/v1")));
+            AnthropicProvider aEnv(nullptr, QUrl(antSrv.origin() + QStringLiteral("/v1")));
+            OpenAiCompatProvider rEnv(OpenAiCompatProvider::Preset::OpenRouter, nullptr,
+                                      QUrl(orSrv.origin() + QStringLiteral("/v1")));
+            AiServices envAi(&gEnv, &emptyKeys, library.database().connectionName());
+            envAi.registerCloudProvider(QStringLiteral("openai"), &oEnv);
+            envAi.registerCloudProvider(QStringLiteral("anthropic"), &aEnv);
+            envAi.registerCloudProvider(QStringLiteral("openrouter"), &rEnv);
+            QCOMPARE(envAi.cloudProvider(), QStringLiteral("anthropic"));
+            QCOMPARE(envAi.providerName(), QStringLiteral("Anthropic"));
+            QVERIFY(envAi.hasKey());
+            QVERIFY(envAi.keyFromEnvironment());
+            QVERIFY(envAi.keyLocation().contains(QStringLiteral("ANTHROPIC_API_KEY")));
+            QCOMPARE(envAi.maskedKey(), QStringLiteral("sk-a••••7890"));
+        }
+
+        // Explicitly saved user choice ("openai") is NEVER overridden even when GEMINI_API_KEY & ANTHROPIC_API_KEY are set.
+        QSettings(settingsPath, QSettings::IniFormat).setValue(QStringLiteral("ai/cloudProvider"), QStringLiteral("openai"));
+        qputenv("GEMINI_API_KEY", "AIzaEnvKey1234567890");
+        {
+            GeminiProvider gExp(nullptr, gemSrv.endpoint());
+            OpenAiCompatProvider oExp(OpenAiCompatProvider::Preset::OpenAi, nullptr,
+                                      QUrl(oaiSrv.origin() + QStringLiteral("/v1")));
+            AnthropicProvider aExp(nullptr, QUrl(antSrv.origin() + QStringLiteral("/v1")));
+            AiServices explicitAi(&gExp, &emptyKeys, library.database().connectionName());
+            explicitAi.registerCloudProvider(QStringLiteral("openai"), &oExp);
+            explicitAi.registerCloudProvider(QStringLiteral("anthropic"), &aExp);
+            QCOMPARE(explicitAi.cloudProvider(), QStringLiteral("openai"));
+            QCOMPARE(explicitAi.providerName(), QStringLiteral("OpenAI"));
+            // Env keys on non-active providers are still loaded and surfaced in cloudProviders.
+            QVERIFY(gExp.hasKey());
+            QVERIFY(aExp.hasKey());
+        }
+    }
 }
 
 void ClothboundTests::companionStripsMarkdownImagesAndHtmlImg() {
@@ -2481,6 +2746,352 @@ void ClothboundTests::fixAiMcpSseLocalModelsAndWavValidation() {
         const qint16 s1 = qint16(quint8(mono[2]) | (quint8(mono[3]) << 8));
         QCOMPARE(s0, qint16(2000));
         QCOMPARE(s1, qint16(-300));
+    }
+
+    // 4. OpenAiCompatProvider: OpenAI + OpenRouter + Custom presets, headers, SSE streaming,
+    //    vision (image_url), JSON schema, embeddings, optional TTS, bodyCap, and 302 redirect rejection.
+    {
+        // Preset defaults & strict HTTPS enforcement for Preset::Custom.
+        {
+            OpenAiCompatProvider defOai(OpenAiCompatProvider::Preset::OpenAi);
+            QCOMPARE(defOai.id(), QStringLiteral("openai"));
+            QCOMPARE(defOai.name(), QStringLiteral("OpenAI"));
+            QCOMPARE(defOai.baseUrl(), QUrl(QStringLiteral("https://api.openai.com/v1")));
+            QVERIFY(defOai.text() != nullptr);
+            QVERIFY(defOai.embedder() != nullptr);
+            QVERIFY(defOai.speech() != nullptr);
+            QVERIFY(defOai.images() == nullptr);
+
+            OpenAiCompatProvider defOr(OpenAiCompatProvider::Preset::OpenRouter);
+            QCOMPARE(defOr.id(), QStringLiteral("openrouter"));
+            QCOMPARE(defOr.name(), QStringLiteral("OpenRouter"));
+            QCOMPARE(defOr.baseUrl(), QUrl(QStringLiteral("https://openrouter.ai/api/v1")));
+            QVERIFY(defOr.text() != nullptr);
+            QVERIFY(defOr.embedder() == nullptr);
+            QVERIFY(defOr.speech() == nullptr);
+            QVERIFY(defOr.images() == nullptr);
+
+            OpenAiCompatProvider custom(OpenAiCompatProvider::Preset::Custom);
+            QCOMPARE(custom.id(), QStringLiteral("custom"));
+            QVERIFY(!custom.setBaseUrl(QUrl(QStringLiteral("http://insecure.example.com/v1"))));
+            QVERIFY(!custom.setBaseUrl(QUrl(QStringLiteral("http://127.0.0.1:8080/v1"))));
+            QVERIFY(!custom.setBaseUrl(QUrl(QStringLiteral("https://user:secret@proxy.example.com/v1"))));
+            QVERIFY(custom.setBaseUrl(QUrl(QStringLiteral("https://proxy.example.com/v1/"))));
+            QCOMPARE(custom.baseUrl(), QUrl(QStringLiteral("https://proxy.example.com/v1")));
+        }
+
+        const QByteArray samplePng = png(24, 16);
+        const QString expectedDataUri =
+            QStringLiteral("data:image/png;base64,") + QString::fromLatin1(samplePng.toBase64());
+
+        FakeServer oaiSrv;
+        OpenAiCompatProvider openai(OpenAiCompatProvider::Preset::OpenAi, nullptr,
+                                    QUrl(oaiSrv.origin() + QStringLiteral("/v1")));
+
+        // checkKey() sends Authorization: Bearer without mutating m_key and never puts key in URL.
+        oaiSrv.responses.append({200, "application/json", R"({"data":[{"id":"gpt-4.1-mini"},{"id":"gpt-4.1"}]})"});
+        std::unique_ptr<Ai::Reply> chk(openai.checkKey(QStringLiteral("sk-stage-check")));
+        QTRY_VERIFY_WITH_TIMEOUT(chk->isFinished(), 5000);
+        QVERIFY2(!chk->error(), qPrintable(chk->error().message));
+        QVERIFY(!openai.hasKey());
+        QCOMPARE(oaiSrv.requests.last().path, QByteArray("/v1/models"));
+        QCOMPARE(oaiSrv.requests.last().headers.value("authorization"), QByteArray("Bearer sk-stage-check"));
+        QVERIFY(!oaiSrv.requests.last().path.contains("sk-stage-check"));
+
+        openai.setKey(QStringLiteral("sk-live-openai"));
+
+        // Streaming SSE + vision image_url + usage with cached tokens.
+        oaiSrv.responses.append(
+            {200, "text/event-stream",
+             "data: {\"choices\":[{\"delta\":{\"content\":\"Wave \"}}]}\n\n"
+             "data: {\"choices\":[{\"delta\":{\"content\":\"optics.\"},\"finish_reason\":\"stop\"}]}\n\n"
+             "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":14,"
+             "\"prompt_tokens_details\":{\"cached_tokens\":30}}}\n\n"
+             "data: [DONE]\n\n"});
+        Ai::TextRequest visionReq;
+        visionReq.feature = QStringLiteral("ask");
+        visionReq.system = QStringLiteral("Explain clearly.");
+        visionReq.stream = true;
+        visionReq.imagePng = samplePng;
+        visionReq.messages = {{true, QStringLiteral("Read this figure")}};
+        std::unique_ptr<Ai::Reply> streamReply(openai.generate(visionReq));
+        QString streamed;
+        connect(streamReply.get(), &Ai::Reply::textReceived, this, [&](const QString &d) { streamed += d; });
+        QTRY_VERIFY_WITH_TIMEOUT(streamReply->isFinished(), 5000);
+        QVERIFY2(!streamReply->error(), qPrintable(streamReply->error().message));
+        QCOMPARE(streamed, QStringLiteral("Wave optics."));
+        QCOMPARE(streamReply->text(), QStringLiteral("Wave optics."));
+        QCOMPARE(streamReply->usage().inputTokens, qint64(120));
+        QCOMPARE(streamReply->usage().outputTokens, qint64(14));
+        QCOMPARE(streamReply->usage().cachedTokens, qint64(30));
+        QCOMPARE(oaiSrv.requests.last().path, QByteArray("/v1/chat/completions"));
+        QCOMPARE(oaiSrv.requests.last().headers.value("authorization"), QByteArray("Bearer sk-live-openai"));
+        const QJsonObject sentVision = QJsonDocument::fromJson(oaiSrv.requests.last().body).object();
+        const QJsonArray sentContent = sentVision.value(QStringLiteral("messages")).toArray().last().toObject()
+                                           .value(QStringLiteral("content")).toArray();
+        QCOMPARE(sentContent.size(), 2);
+        QCOMPARE(sentContent[1].toObject().value(QStringLiteral("type")).toString(), QStringLiteral("image_url"));
+        QCOMPARE(sentContent[1].toObject().value(QStringLiteral("image_url")).toObject().value(QStringLiteral("url")).toString(),
+                 expectedDataUri);
+
+        // Strict JSON schema normalization (adds additionalProperties: false) + structured parsing.
+        oaiSrv.responses.append(
+            {200, "application/json",
+             R"({"choices":[{"message":{"content":"{\"answer\":\"yes\"}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4}})"});
+        Ai::TextRequest schemaReq;
+        schemaReq.feature = QStringLiteral("director");
+        schemaReq.stream = false;
+        schemaReq.schema = QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("object")},
+            {QStringLiteral("properties"), QJsonObject{{QStringLiteral("answer"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}}}},
+            {QStringLiteral("required"), QJsonArray{QStringLiteral("answer")}},
+        };
+        schemaReq.messages = {{true, QStringLiteral("Reply JSON")}};
+        std::unique_ptr<Ai::Reply> schemaReply(openai.generate(schemaReq));
+        QTRY_VERIFY_WITH_TIMEOUT(schemaReply->isFinished(), 5000);
+        QVERIFY2(!schemaReply->error(), qPrintable(schemaReply->error().message));
+        QCOMPARE(schemaReply->result().value(QStringLiteral("answer")).toString(), QStringLiteral("yes"));
+        const QJsonObject sentSchema = QJsonDocument::fromJson(oaiSrv.requests.last().body).object()
+                                           .value(QStringLiteral("response_format")).toObject()
+                                           .value(QStringLiteral("json_schema")).toObject();
+        QVERIFY(sentSchema.value(QStringLiteral("strict")).toBool());
+        QCOMPARE(sentSchema.value(QStringLiteral("schema")).toObject().value(QStringLiteral("additionalProperties")).toBool(true),
+                 false);
+
+        // Embeddings (out-of-order indices sorted cleanly).
+        oaiSrv.responses.append(
+            {200, "application/json",
+             R"({"data":[{"index":1,"embedding":[0.0,1.0]},{"index":0,"embedding":[1.0,0.0]}],"usage":{"prompt_tokens":16}})"});
+        std::unique_ptr<Ai::Reply> embReply(openai.embed({QStringLiteral("first"), QStringLiteral("second")}, true));
+        QTRY_VERIFY_WITH_TIMEOUT(embReply->isFinished(), 5000);
+        QVERIFY2(!embReply->error(), qPrintable(embReply->error().message));
+        QCOMPARE(embReply->vectors().size(), 2);
+        QCOMPARE(embReply->vectors()[0][0], 1.0f);
+        QCOMPARE(embReply->vectors()[1][1], 1.0f);
+        QCOMPARE(embReply->usage().inputTokens, qint64(16));
+        QCOMPARE(oaiSrv.requests.last().path, QByteArray("/v1/embeddings"));
+
+        // Optional OpenAI TTS + builtin voices.
+        std::unique_ptr<Ai::Reply> voicesReply(openai.listVoices({}));
+        QTRY_VERIFY_WITH_TIMEOUT(voicesReply->isFinished(), 5000);
+        QVERIFY(!voicesReply->voices().isEmpty());
+        const QByteArray sampleWav = AudioPcm::wavFromPcm16(QByteArray(480, '\x10'), 24000, 1);
+        oaiSrv.responses.append({200, "audio/wav", sampleWav});
+        Ai::SpeechRequest ttsReq;
+        ttsReq.text = QStringLiteral("Hello reader.");
+        ttsReq.voice = QStringLiteral("coral");
+        ttsReq.style = QStringLiteral("warm and calm");
+        std::unique_ptr<Ai::Reply> ttsReply(openai.synthesize(ttsReq));
+        QTRY_VERIFY_WITH_TIMEOUT(ttsReply->isFinished(), 5000);
+        QVERIFY2(!ttsReply->error(), qPrintable(ttsReply->error().message));
+        QCOMPARE(ttsReply->audio().size(), qsizetype(480));
+        const QJsonObject sentTts = QJsonDocument::fromJson(oaiSrv.requests.last().body).object();
+        QCOMPARE(sentTts.value(QStringLiteral("instructions")).toString(), QStringLiteral("warm and calm"));
+        QCOMPARE(oaiSrv.requests.last().path, QByteArray("/v1/audio/speech"));
+
+        // Truncated SSE stream without [DONE] or finish_reason -> Offline error.
+        oaiSrv.responses.append({200, "text/event-stream",
+                                 "data: {\"choices\":[{\"delta\":{\"content\":\"Cut off\"}}]}\n\n"});
+        std::unique_ptr<Ai::Reply> truncOai(openai.generate(visionReq));
+        QTRY_VERIFY_WITH_TIMEOUT(truncOai->isFinished(), 5000);
+        QCOMPARE(truncOai->error().kind, Ai::Error::Offline);
+
+        // Bounded readyRead bodyCap enforcement.
+        openai.setMaxBodyBytes(1024);
+        oaiSrv.responses.append({200, "application/json", QByteArray(4096, 'x')});
+        std::unique_ptr<Ai::Reply> cappedOai(openai.generate(schemaReq));
+        QTRY_VERIFY_WITH_TIMEOUT(cappedOai->isFinished(), 5000);
+        QCOMPARE(cappedOai->error().kind, Ai::Error::Server);
+        QVERIFY(cappedOai->error().message.contains(QStringLiteral("limit"), Qt::CaseInsensitive));
+        openai.setMaxBodyBytes(OpenAiWire::kMaxTextBodyBytes);
+
+        // OpenRouter preset: HTTP-Referer & X-Title headers + /auth/key + custom model slug.
+        FakeServer orSrv;
+        OpenAiCompatProvider openrouter(OpenAiCompatProvider::Preset::OpenRouter, nullptr,
+                                        QUrl(orSrv.origin() + QStringLiteral("/v1")));
+        orSrv.responses.append({200, "application/json", R"({"data":{"label":"key-1"}})"});
+        std::unique_ptr<Ai::Reply> orChk(openrouter.checkKey(QStringLiteral("sk-or-test")));
+        QTRY_VERIFY_WITH_TIMEOUT(orChk->isFinished(), 5000);
+        QVERIFY2(!orChk->error(), qPrintable(orChk->error().message));
+        QCOMPARE(orSrv.requests.last().path, QByteArray("/v1/auth/key"));
+        QCOMPARE(orSrv.requests.last().headers.value("http-referer"), QByteArray("https://clothbound.app"));
+        QCOMPARE(orSrv.requests.last().headers.value("x-title"), QByteArray("Clothbound"));
+        QCOMPARE(orSrv.requests.last().headers.value("authorization"), QByteArray("Bearer sk-or-test"));
+
+        openrouter.setKey(QStringLiteral("sk-or-test"));
+        openrouter.setTextModel(QStringLiteral("anthropic/claude-sonnet-4.5"));
+        orSrv.responses.append({200, "text/event-stream",
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"Routed\"},\"finish_reason\":\"stop\"}]}\n\n"
+                                "data: [DONE]\n\n"});
+        std::unique_ptr<Ai::Reply> orReply(openrouter.generate(visionReq));
+        QTRY_VERIFY_WITH_TIMEOUT(orReply->isFinished(), 5000);
+        QVERIFY2(!orReply->error(), qPrintable(orReply->error().message));
+        QCOMPARE(orReply->text(), QStringLiteral("Routed"));
+        QCOMPARE(QJsonDocument::fromJson(orSrv.requests.last().body).object().value(QStringLiteral("model")).toString(),
+                 QStringLiteral("anthropic/claude-sonnet-4.5"));
+        QCOMPARE(orSrv.requests.last().headers.value("http-referer"), QByteArray("https://clothbound.app"));
+        QCOMPARE(orSrv.requests.last().headers.value("x-title"), QByteArray("Clothbound"));
+
+        // ManualRedirectPolicy: 302 redirect MUST be rejected and MUST NEVER hit the target server.
+        QTcpServer targetSrv;
+        QVERIFY(targetSrv.listen(QHostAddress::LocalHost));
+        int targetHits = 0;
+        connect(&targetSrv, &QTcpServer::newConnection, &targetSrv, [&] {
+            while (QTcpSocket *s = targetSrv.nextPendingConnection()) {
+                ++targetHits;
+                s->close();
+                s->deleteLater();
+            }
+        });
+        QTcpServer redirSrv;
+        QVERIFY(redirSrv.listen(QHostAddress::LocalHost));
+        connect(&redirSrv, &QTcpServer::newConnection, &redirSrv, [&] {
+            while (QTcpSocket *s = redirSrv.nextPendingConnection()) {
+                auto replied = std::make_shared<bool>(false);
+                connect(s, &QTcpSocket::readyRead, s, [s, replied, port = targetSrv.serverPort()] {
+                    s->readAll();
+                    if (*replied)
+                        return;
+                    *replied = true;
+                    const QByteArray resp =
+                        "HTTP/1.1 302 Found\r\n"
+                        "Location: http://127.0.0.1:" + QByteArray::number(port) + "/steal\r\n"
+                        "Content-Length: 0\r\n"
+                        "Connection: close\r\n\r\n";
+                    s->write(resp);
+                    s->disconnectFromHost();
+                });
+                connect(s, &QTcpSocket::disconnected, s, &QTcpSocket::deleteLater);
+            }
+        });
+        OpenAiCompatProvider redirOai(OpenAiCompatProvider::Preset::OpenAi, nullptr,
+                                      QUrl(QStringLiteral("http://127.0.0.1:%1/v1").arg(redirSrv.serverPort())));
+        redirOai.setKey(QStringLiteral("sk-never-leak"));
+        std::unique_ptr<Ai::Reply> redirReply(redirOai.generate(schemaReq));
+        QTRY_VERIFY_WITH_TIMEOUT(redirReply->isFinished(), 5000);
+        QCOMPARE(redirReply->error().kind, Ai::Error::Refused);
+        QVERIFY(redirReply->error().message.contains(QStringLiteral("redirect"), Qt::CaseInsensitive));
+        QTest::qWait(50);
+        QCOMPARE(targetHits, 0);
+
+        // 5. AnthropicProvider: x-api-key + anthropic-version headers, SSE content_block_delta /
+        //    message_start / message_delta usage, base64 PNG/JPEG vision, cleanText() JSON extraction,
+        //    bodyCap, 302 redirect rejection, and nullptr speech/embedder/images.
+        {
+            AnthropicProvider defAnt;
+            QCOMPARE(defAnt.id(), QStringLiteral("anthropic"));
+            QCOMPARE(defAnt.name(), QStringLiteral("Anthropic"));
+            QCOMPARE(defAnt.baseUrl(), QUrl(QStringLiteral("https://api.anthropic.com/v1")));
+            QVERIFY(defAnt.text() != nullptr);
+            QVERIFY(defAnt.speech() == nullptr);
+            QVERIFY(defAnt.embedder() == nullptr);
+            QVERIFY(defAnt.images() == nullptr);
+            QVERIFY(defAnt.voiceDesigner() == nullptr);
+        }
+
+        FakeServer antSrv;
+        AnthropicProvider anthropic(nullptr, QUrl(antSrv.origin() + QStringLiteral("/v1")));
+
+        // checkKey() sends x-api-key + anthropic-version without mutating m_key.
+        antSrv.responses.append({200, "application/json", R"({"data":[{"id":"claude-sonnet-4-5"}]})"});
+        std::unique_ptr<Ai::Reply> antChk(anthropic.checkKey(QStringLiteral("sk-ant-stage")));
+        QTRY_VERIFY_WITH_TIMEOUT(antChk->isFinished(), 5000);
+        QVERIFY2(!antChk->error(), qPrintable(antChk->error().message));
+        QVERIFY(!anthropic.hasKey());
+        QCOMPARE(antSrv.requests.last().path, QByteArray("/v1/models"));
+        QCOMPARE(antSrv.requests.last().headers.value("x-api-key"), QByteArray("sk-ant-stage"));
+        QCOMPARE(antSrv.requests.last().headers.value("anthropic-version"), QByteArray("2023-06-01"));
+        QVERIFY(!antSrv.requests.last().headers.contains("authorization"));
+
+        anthropic.setKey(QStringLiteral("sk-ant-live"));
+
+        // Streaming SSE: message_start + content_block_delta + message_delta + message_stop + JPEG base64 vision.
+        const QByteArray antSse =
+            "event: message_start\n"
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":40,\"output_tokens\":1}}}\n\n"
+            "event: content_block_delta\n"
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Maxwell's \"}}\n\n"
+            "event: content_block_delta\n"
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"equations.\"}}\n\n"
+            "event: message_delta\n"
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":25}}\n\n"
+            "event: message_stop\n"
+            "data: {\"type\":\"message_stop\"}\n\n";
+        antSrv.responses.append({200, "text/event-stream", antSse});
+        Ai::TextRequest antReq;
+        antReq.feature = QStringLiteral("ask");
+        antReq.system = QStringLiteral("Be accurate.");
+        antReq.stream = true;
+        antReq.imagePng = samplePng;
+        antReq.imageMimeType = QStringLiteral("image/jpeg");
+        antReq.messages = {{true, QStringLiteral("Describe the diagram")}};
+        std::unique_ptr<Ai::Reply> antStream(anthropic.generate(antReq));
+        QString antStreamed;
+        connect(antStream.get(), &Ai::Reply::textReceived, this, [&](const QString &d) { antStreamed += d; });
+        QTRY_VERIFY_WITH_TIMEOUT(antStream->isFinished(), 5000);
+        QVERIFY2(!antStream->error(), qPrintable(antStream->error().message));
+        QCOMPARE(antStreamed, QStringLiteral("Maxwell's equations."));
+        QCOMPARE(antStream->text(), QStringLiteral("Maxwell's equations."));
+        QCOMPARE(antStream->usage().inputTokens, qint64(140));
+        QCOMPARE(antStream->usage().cachedTokens, qint64(40));
+        QCOMPARE(antStream->usage().outputTokens, qint64(25));
+        QCOMPARE(antSrv.requests.last().path, QByteArray("/v1/messages"));
+        QCOMPARE(antSrv.requests.last().headers.value("x-api-key"), QByteArray("sk-ant-live"));
+        QCOMPARE(antSrv.requests.last().headers.value("anthropic-version"), QByteArray("2023-06-01"));
+        const QJsonObject antSent = QJsonDocument::fromJson(antSrv.requests.last().body).object();
+        const QJsonArray antContent =
+            antSent.value(QStringLiteral("messages")).toArray().last().toObject().value(QStringLiteral("content")).toArray();
+        QCOMPARE(antContent.size(), 2);
+        QCOMPARE(antContent[0].toObject().value(QStringLiteral("type")).toString(), QStringLiteral("image"));
+        QCOMPARE(antContent[0].toObject().value(QStringLiteral("source")).toObject().value(QStringLiteral("type")).toString(),
+                 QStringLiteral("base64"));
+        QCOMPARE(antContent[0].toObject().value(QStringLiteral("source")).toObject().value(QStringLiteral("media_type")).toString(),
+                 QStringLiteral("image/jpeg"));
+        QCOMPARE(antContent[0].toObject().value(QStringLiteral("source")).toObject().value(QStringLiteral("data")).toString(),
+                 QString::fromLatin1(samplePng.toBase64()));
+
+        // JSON schema extraction via cleanText() (strips markdown code fences).
+        antSrv.responses.append(
+            {200, "application/json",
+             R"({"content":[{"type":"text","text":"Here is the JSON:\n```json\n{\"topic\":\"optics\"}\n```"}],"usage":{"input_tokens":50,"output_tokens":12}})"});
+        Ai::TextRequest antSchemaReq;
+        antSchemaReq.feature = QStringLiteral("whoswho");
+        antSchemaReq.stream = false;
+        antSchemaReq.schema = QJsonObject{{QStringLiteral("type"), QStringLiteral("object")}};
+        antSchemaReq.messages = {{true, QStringLiteral("Extract topic")}};
+        std::unique_ptr<Ai::Reply> antJsonReply(anthropic.generate(antSchemaReq));
+        QTRY_VERIFY_WITH_TIMEOUT(antJsonReply->isFinished(), 5000);
+        QVERIFY2(!antJsonReply->error(), qPrintable(antJsonReply->error().message));
+        QCOMPARE(antJsonReply->result().value(QStringLiteral("topic")).toString(), QStringLiteral("optics"));
+
+        // Truncated Anthropic SSE without message_stop / stop_reason -> Offline error.
+        antSrv.responses.append(
+            {200, "text/event-stream",
+             "event: content_block_delta\n"
+             "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Partial\"}}\n\n"});
+        std::unique_ptr<Ai::Reply> antTrunc(anthropic.generate(antReq));
+        QTRY_VERIFY_WITH_TIMEOUT(antTrunc->isFinished(), 5000);
+        QCOMPARE(antTrunc->error().kind, Ai::Error::Offline);
+
+        // Anthropic bodyCap enforcement.
+        anthropic.setMaxBodyBytes(1024);
+        antSrv.responses.append({200, "application/json", QByteArray(4096, 'y')});
+        std::unique_ptr<Ai::Reply> antCapped(anthropic.generate(antSchemaReq));
+        QTRY_VERIFY_WITH_TIMEOUT(antCapped->isFinished(), 5000);
+        QCOMPARE(antCapped->error().kind, Ai::Error::Server);
+        anthropic.setMaxBodyBytes(OpenAiWire::kMaxTextBodyBytes);
+
+        // Anthropic 302 redirect rejection (targetSrv receives 0 hits).
+        AnthropicProvider redirAnt(nullptr, QUrl(QStringLiteral("http://127.0.0.1:%1/v1").arg(redirSrv.serverPort())));
+        redirAnt.setKey(QStringLiteral("sk-ant-never-leak"));
+        std::unique_ptr<Ai::Reply> antRedirReply(redirAnt.generate(antSchemaReq));
+        QTRY_VERIFY_WITH_TIMEOUT(antRedirReply->isFinished(), 5000);
+        QCOMPARE(antRedirReply->error().kind, Ai::Error::Refused);
+        QVERIFY(antRedirReply->error().message.contains(QStringLiteral("redirect"), Qt::CaseInsensitive));
+        QTest::qWait(50);
+        QCOMPARE(targetHits, 0);
+        redirSrv.close();
+        targetSrv.close();
     }
 }
 

@@ -1,5 +1,6 @@
 #include "ai/localmodels.h"
 
+#include "ai/openaiwire.h"
 #include "ai/sseparser.h"
 #include "formats/audiopcm.h"
 
@@ -74,8 +75,8 @@ class ServerReply : public Ai::Reply {
 public:
     enum Mode { Chat, Embed, Speech, Models };
 
-    static constexpr qsizetype kMaxTextBodyBytes = 16 * 1024 * 1024;
-    static constexpr qsizetype kMaxSpeechBodyBytes = 64 * 1024 * 1024;
+    static constexpr qsizetype kMaxTextBodyBytes = OpenAiWire::kMaxTextBodyBytes;
+    static constexpr qsizetype kMaxSpeechBodyBytes = OpenAiWire::kMaxSpeechBodyBytes;
 
     ServerReply(QNetworkReply *reply, Mode mode, LocalModels::Kind kind, const QString &model, const QString &feature,
                 bool json, QObject *parent, bool hasImage = false, bool requestStream = false)
@@ -197,19 +198,18 @@ private:
                 m_usage.evalNs = json.value(QStringLiteral("eval_duration")).toInteger();
             }
         } else {
-            const QJsonArray choices = json.value(QStringLiteral("choices")).toArray();
-            const QJsonObject choice = choices.at(0).toObject();
-            const QJsonValue finishReason = choice.value(QStringLiteral("finish_reason"));
-            if (finishReason.isString() && !finishReason.toString().isEmpty())
-                m_streamDone = true;
-            const QJsonObject part = choice.contains(QStringLiteral("delta")) ? choice.value(QStringLiteral("delta")).toObject()
-                                                                               : choice.value(QStringLiteral("message")).toObject();
-            delta = part.value(QStringLiteral("content")).toString();
-            const QJsonObject usage = json.value(QStringLiteral("usage")).toObject();
-            if (!usage.isEmpty()) {
-                m_usage.inputTokens = usage.value(QStringLiteral("prompt_tokens")).toInteger();
-                m_usage.outputTokens = usage.value(QStringLiteral("completion_tokens")).toInteger();
+            const OpenAiWire::ChatChunk chunk = OpenAiWire::parseChatChunk(data);
+            if (chunk.hasError) {
+                if (m_reply && m_reply->isRunning())
+                    m_reply->abort();
+                finish(chunk.error);
+                return;
             }
+            if (chunk.done)
+                m_streamDone = true;
+            if (chunk.hasUsage)
+                m_usage = chunk.usage;
+            delta = chunk.delta;
         }
         if (delta.isEmpty())
             return;
@@ -220,65 +220,9 @@ private:
             return;
         }
         m_raw += delta;
-        emitFiltered(delta);
-    }
-
-    // Filters a leading <think>...</think> block incrementally in O(1) per chunk,
-    // even when the opening or closing tags are split across streamed tokens.
-    void emitFiltered(const QString &delta) {
-        static const QString openTag = QStringLiteral("<think>");
-        static const QString closeTag = QStringLiteral("</think>");
-        if (m_thinkState == ThinkDone) {
-            if (m_trimLeading) {
-                qsizetype i = 0;
-                while (i < delta.size() && delta[i].isSpace())
-                    ++i;
-                if (i < delta.size()) {
-                    m_trimLeading = false;
-                    addText(delta.mid(i));
-                }
-            } else {
-                addText(delta);
-            }
-            return;
-        }
-        m_thinkBuf += delta;
-        if (m_thinkState == ThinkPending) {
-            qsizetype lead = 0;
-            while (lead < m_thinkBuf.size() && m_thinkBuf[lead].isSpace())
-                ++lead;
-            if (lead >= m_thinkBuf.size())
-                return;
-            const QStringView rest = QStringView(m_thinkBuf).mid(lead);
-            if (rest.startsWith(openTag)) {
-                m_thinkState = ThinkInside;
-                m_thinkBuf = m_thinkBuf.mid(lead + openTag.size());
-            } else if (QStringView(openTag).startsWith(rest)) {
-                return;  // could still be a chunk-split "<think>"
-            } else {
-                m_thinkState = ThinkDone;
-                const QString out = m_thinkBuf.mid(lead);
-                m_thinkBuf.clear();
-                if (!out.isEmpty())
-                    addText(out);
-                return;
-            }
-        }
-        if (m_thinkState == ThinkInside) {
-            const qsizetype end = m_thinkBuf.indexOf(closeTag);
-            if (end < 0) {
-                // Keep just enough tail to match a "</think>" split across chunks.
-                if (m_thinkBuf.size() > closeTag.size() - 1)
-                    m_thinkBuf = m_thinkBuf.right(closeTag.size() - 1);
-                return;
-            }
-            const QString after = m_thinkBuf.mid(end + closeTag.size());
-            m_thinkBuf.clear();
-            m_thinkState = ThinkDone;
-            m_trimLeading = true;
-            if (!after.isEmpty())
-                emitFiltered(after);
-        }
+        const QString filtered = m_thinkFilter.feed(delta);
+        if (!filtered.isEmpty())
+            addText(filtered);
     }
 
     void done() {
@@ -345,11 +289,9 @@ private:
                 if (isFinished())
                     return;
             }
-            if (m_thinkState == ThinkPending && !m_thinkBuf.trimmed().isEmpty()) {
-                m_thinkState = ThinkDone;
-                addText(m_thinkBuf.trimmed());
-                m_thinkBuf.clear();
-            }
+            const QString pendingThink = m_thinkFilter.flush();
+            if (!pendingThink.isEmpty())
+                addText(pendingThink);
             m_text = LocalModels::cleanText(m_raw, m_json);
             if (m_json) {
                 const QJsonDocument document = QJsonDocument::fromJson(m_text.toUtf8());
@@ -366,27 +308,20 @@ private:
             if (!tail.isEmpty() && !appendBodyBounded(tail))
                 return;
             const QJsonObject json = QJsonDocument::fromJson(m_body).object();
-            const auto vector = [](const QJsonArray &values) {
-                QList<float> out;
-                out.reserve(values.size());
-                for (const QJsonValue &value : values)
-                    out.append(float(value.toDouble()));
-                return out;
-            };
             if (json.contains(QStringLiteral("embeddings"))) {  // Ollama
-                for (const QJsonValue &values : json.value(QStringLiteral("embeddings")).toArray())
-                    m_vectors.append(vector(values.toArray()));
+                for (const QJsonValue &values : json.value(QStringLiteral("embeddings")).toArray()) {
+                    const QJsonArray arr = values.toArray();
+                    QList<float> out;
+                    out.reserve(arr.size());
+                    for (const QJsonValue &value : arr)
+                        out.append(float(value.toDouble()));
+                    m_vectors.append(std::move(out));
+                }
                 m_usage.inputTokens = json.value(QStringLiteral("prompt_eval_count")).toInteger();
             } else {
-                QList<QJsonObject> items;
-                for (const QJsonValue &item : json.value(QStringLiteral("data")).toArray())
-                    items.append(item.toObject());
-                std::sort(items.begin(), items.end(), [](const QJsonObject &a, const QJsonObject &b) {
-                    return a.value(QStringLiteral("index")).toInt() < b.value(QStringLiteral("index")).toInt();
-                });
-                for (const QJsonObject &item : items)
-                    m_vectors.append(vector(item.value(QStringLiteral("embedding")).toArray()));
-                m_usage.inputTokens = json.value(QStringLiteral("usage")).toObject().value(QStringLiteral("prompt_tokens")).toInteger();
+                const OpenAiWire::EmbeddingsResult parsed = OpenAiWire::parseEmbeddingsResponse(json);
+                m_vectors = parsed.vectors;
+                m_usage.inputTokens = parsed.usage.inputTokens;
             }
             finish(m_vectors.isEmpty() ? Ai::Error{Ai::Error::Invalid, QStringLiteral("No embeddings came back.")} : Ai::Error{});
             return;
@@ -408,11 +343,7 @@ private:
             if (!tail.isEmpty() && !appendBodyBounded(tail))
                 return;
             const QJsonObject json = QJsonDocument::fromJson(m_body).object();
-            QJsonArray names;
-            for (const QJsonValue &model : json.value(QStringLiteral("models")).toArray())
-                names.append(model.toObject().value(QStringLiteral("name")).toString());
-            for (const QJsonValue &model : json.value(QStringLiteral("data")).toArray())
-                names.append(model.toObject().value(QStringLiteral("id")).toString());
+            const QJsonArray names = QJsonArray::fromStringList(OpenAiWire::parseModelIds(json));
             for (const QJsonValue &voice : json.value(QStringLiteral("voices")).toArray()) {
                 Ai::Voice v;
                 v.id = voice.isString() ? voice.toString() : voice.toObject().value(QStringLiteral("id")).toString();
@@ -427,7 +358,6 @@ private:
         }
     }
 
-    enum ThinkState { ThinkPending, ThinkInside, ThinkDone };
     QPointer<QNetworkReply> m_reply;
     Mode m_mode;
     LocalModels::Kind m_kind;
@@ -442,9 +372,7 @@ private:
     qsizetype m_ndjsonPos = 0;
     SseParser m_sse;
     QString m_raw;
-    QString m_thinkBuf;
-    ThinkState m_thinkState = ThinkPending;
-    bool m_trimLeading = false;
+    OpenAiWire::ThinkFilter m_thinkFilter;
 };
 
 // A reply already decided, for what needs no request.
@@ -682,13 +610,7 @@ QString LocalModels::privacyNote() const {
 }
 
 QNetworkReply *LocalModels::send(const QByteArray &method, const QString &path, const QJsonObject &body) {
-    QUrl url = m_server.url;
-    QString base = url.path();
-    while (base.endsWith(QLatin1Char('/')))
-        base.chop(1);
-    if (base.endsWith(QLatin1String("/v1")) && path.startsWith(QLatin1String("/v1/")))
-        base.chop(3);
-    url.setPath(base + path);
+    const QUrl url = OpenAiWire::joinEndpointUrl(m_server.url, path);
     QNetworkRequest request(url);
     request.setHeader(QNetworkRequest::ContentTypeHeader, QByteArrayLiteral("application/json"));
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
@@ -712,112 +634,56 @@ QString LocalModels::visionUnsupportedMessage() {
 }
 
 QJsonObject LocalModels::chatBody(Kind kind, const Ai::TextRequest &request, const QString &model, int contextLimit) {
+    if (kind != Ollama) {
+        OpenAiWire::ChatBodyOptions opts;
+        opts.includeStreamUsage = true;
+        opts.disableThinkingKwarg = (kind == LlamaCpp || kind == Vllm);
+        opts.strictSchema = true;
+        return OpenAiWire::chatBody(request, model, opts);
+    }
+
+    // Native Ollama /api/chat supports both text and multimodal vision (`images`: [base64])
+    // while honoring `options.num_ctx` (unlike /v1/chat/completions, which silently defaults to 4K).
     QJsonArray messages;
-    const QString system = request.system;
+    if (!request.system.trimmed().isEmpty())
+        messages.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("system")},
+                                    {QStringLiteral("content"), request.system.trimmed()}});
     const bool schema = !request.schema.isEmpty();
     const bool hasImage = !request.imagePng.isEmpty();
-    if (!system.trimmed().isEmpty())
-        messages.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("system")}, {QStringLiteral("content"), system.trimmed()}});
-
     qsizetype lastUserIdx = -1;
     if (hasImage) {
         for (qsizetype i = 0; i < request.messages.size(); ++i)
             if (request.messages[i].fromUser)
                 lastUserIdx = i;
     }
-
-    if (kind == Ollama) {
-        // Native Ollama /api/chat supports both text and multimodal vision (`images`: [base64])
-        // while honoring `options.num_ctx` (unlike /v1/chat/completions, which silently defaults to 4K).
-        const QString base64Image = hasImage ? QString::fromLatin1(request.imagePng.toBase64()) : QString();
-        for (qsizetype i = 0; i < request.messages.size(); ++i) {
-            const Ai::Message &message = request.messages[i];
-            QJsonObject msg{{QStringLiteral("role"), role(message)}, {QStringLiteral("content"), message.text}};
-            if (hasImage && i == lastUserIdx)
-                msg.insert(QStringLiteral("images"), QJsonArray{base64Image});
-            messages.append(msg);
-        }
-        if (hasImage && lastUserIdx < 0) {
-            messages.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
-                                        {QStringLiteral("content"), QString()},
-                                        {QStringLiteral("images"), QJsonArray{base64Image}}});
-        }
-        QJsonObject body{{QStringLiteral("model"), model}, {QStringLiteral("messages"), messages}, {QStringLiteral("stream"), request.stream}};
-        if (supportsOllamaThinking(model))
-            body.insert(QStringLiteral("think"), false);
-        body.insert(QStringLiteral("keep_alive"), QStringLiteral("15m"));
-        int numCtx = request.fast ? 8192 : 32768;
-        if (contextLimit > 0)
-            numCtx = qMin(numCtx, contextLimit);
-        body.insert(QStringLiteral("options"), QJsonObject{{QStringLiteral("num_ctx"), numCtx}});
-        if (schema)
-            body.insert(QStringLiteral("format"), request.schema);
-        return body;
-    }
-
-    const auto imageUrlPart = [&request] {
-        const QString mime = request.imageMimeType.trimmed().isEmpty()
-                                 ? QStringLiteral("image/png")
-                                 : request.imageMimeType.trimmed();
-        const QString dataUri =
-            QStringLiteral("data:%1;base64,%2").arg(mime, QString::fromLatin1(request.imagePng.toBase64()));
-        return QJsonObject{{QStringLiteral("type"), QStringLiteral("image_url")},
-                           {QStringLiteral("image_url"), QJsonObject{{QStringLiteral("url"), dataUri}}}};
-    };
-
+    const QString base64Image = hasImage ? QString::fromLatin1(request.imagePng.toBase64()) : QString();
     for (qsizetype i = 0; i < request.messages.size(); ++i) {
         const Ai::Message &message = request.messages[i];
-        if (hasImage && i == lastUserIdx) {
-            QJsonArray content;
-            if (!message.text.isEmpty())
-                content.append(QJsonObject{{QStringLiteral("type"), QStringLiteral("text")},
-                                           {QStringLiteral("text"), message.text}});
-            content.append(imageUrlPart());
-            messages.append(QJsonObject{{QStringLiteral("role"), role(message)}, {QStringLiteral("content"), content}});
-        } else {
-            messages.append(QJsonObject{{QStringLiteral("role"), role(message)}, {QStringLiteral("content"), message.text}});
-        }
+        QJsonObject msg{{QStringLiteral("role"), role(message)}, {QStringLiteral("content"), message.text}};
+        if (hasImage && i == lastUserIdx)
+            msg.insert(QStringLiteral("images"), QJsonArray{base64Image});
+        messages.append(msg);
     }
     if (hasImage && lastUserIdx < 0) {
         messages.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
-                                    {QStringLiteral("content"), QJsonArray{imageUrlPart()}}});
+                                    {QStringLiteral("content"), QString()},
+                                    {QStringLiteral("images"), QJsonArray{base64Image}}});
     }
-
     QJsonObject body{{QStringLiteral("model"), model}, {QStringLiteral("messages"), messages}, {QStringLiteral("stream"), request.stream}};
-    if (request.stream)
-        body.insert(QStringLiteral("stream_options"), QJsonObject{{QStringLiteral("include_usage"), true}});
-    if (kind == LlamaCpp || kind == Vllm)
-        // Answers, not thinking aloud first, for reasoning models (Qwen3).
-        body.insert(QStringLiteral("chat_template_kwargs"), QJsonObject{{QStringLiteral("enable_thinking"), false}});
+    if (supportsOllamaThinking(model))
+        body.insert(QStringLiteral("think"), false);
+    body.insert(QStringLiteral("keep_alive"), QStringLiteral("15m"));
+    int numCtx = request.fast ? 8192 : 32768;
+    if (contextLimit > 0)
+        numCtx = qMin(numCtx, contextLimit);
+    body.insert(QStringLiteral("options"), QJsonObject{{QStringLiteral("num_ctx"), numCtx}});
     if (schema)
-        body.insert(QStringLiteral("response_format"),
-                    QJsonObject{{QStringLiteral("type"), QStringLiteral("json_schema")},
-                                {QStringLiteral("json_schema"), QJsonObject{{QStringLiteral("name"), QStringLiteral("answer")},
-                                                                            {QStringLiteral("strict"), true},
-                                                                            {QStringLiteral("schema"), request.schema}}}});
+        body.insert(QStringLiteral("format"), request.schema);
     return body;
 }
 
 QString LocalModels::cleanText(const QString &text, bool json) {
-    QString out = text;
-    static const QRegularExpression thinking(QStringLiteral("<think>.*?(</think>|$)"),
-                                             QRegularExpression::DotMatchesEverythingOption);
-    out.remove(thinking);
-    out = out.trimmed();
-    if (json && !QJsonDocument::fromJson(out.toUtf8()).isObject()) {
-        // Prefer an explicit fenced JSON block before scanning for outer braces.
-        static const QRegularExpression fence(QStringLiteral("```(?:json)?\\s*([\\s\\S]*?)\\s*```"),
-                                              QRegularExpression::CaseInsensitiveOption);
-        const auto match = fence.match(out);
-        if (match.hasMatch() && QJsonDocument::fromJson(match.captured(1).trimmed().toUtf8()).isObject())
-            return match.captured(1).trimmed();
-        // Fallback: some models say a word before or after the JSON object.
-        const qsizetype open = out.indexOf(QLatin1Char('{'));
-        const qsizetype close = out.lastIndexOf(QLatin1Char('}'));
-        if (open >= 0 && close > open)
-            out = out.mid(open, close - open + 1);
-    }
-    return out;
+    return OpenAiWire::cleanText(text, json);
 }
 
 QString LocalModels::queryText(const QString &model, const QString &text) {
@@ -857,11 +723,12 @@ Ai::Reply *LocalModels::generate(const Ai::TextRequest &request) {
 }
 
 Ai::Reply *LocalModels::embed(const QStringList &texts, bool query) {
-    QJsonArray input;
+    QStringList prepared;
+    prepared.reserve(texts.size());
     for (const QString &text : texts)
-        input.append(query ? queryText(m_embeddingModel, text) : documentText(m_embeddingModel, text));
+        prepared.append(query ? queryText(m_embeddingModel, text) : documentText(m_embeddingModel, text));
     const bool ollama = m_server.kind == Ollama;
-    QJsonObject body{{QStringLiteral("model"), m_embeddingModel}, {QStringLiteral("input"), input}};
+    QJsonObject body = OpenAiWire::embeddingsBody(prepared, m_embeddingModel);
     if (ollama)
         body.insert(QStringLiteral("keep_alive"), QStringLiteral("2m"));
     return new ServerReply(send("POST", ollama ? QStringLiteral("/api/embed") : QStringLiteral("/v1/embeddings"), body),
@@ -869,12 +736,9 @@ Ai::Reply *LocalModels::embed(const QStringList &texts, bool query) {
 }
 
 Ai::Reply *LocalModels::synthesize(const Ai::SpeechRequest &request) {
-    QJsonObject body{{QStringLiteral("model"), m_speechModel},
-                     {QStringLiteral("input"), request.text},
-                     {QStringLiteral("voice"), request.voice.section(QLatin1Char(':'), 1)},
-                     {QStringLiteral("response_format"), QStringLiteral("wav")}};
-    if (m_speechInstructions && !request.style.isEmpty())
-        body.insert(QStringLiteral("instructions"), request.style);
+    const QJsonObject body = OpenAiWire::speechBody(
+        m_speechModel, request.text, request.voice.section(QLatin1Char(':'), 1),
+        m_speechInstructions ? request.style : QString());
     return new ServerReply(send("POST", QStringLiteral("/v1/audio/speech"), body), ServerReply::Speech, m_server.kind,
                            m_speechModel, request.feature, false, this);
 }

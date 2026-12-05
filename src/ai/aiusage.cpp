@@ -6,10 +6,10 @@
 AiUsageLedger::AiUsageLedger(const QString &connection) : m_connection(connection) {}
 
 const QList<AiUsageLedger::Price> &AiUsageLedger::prices() {
-    // Standard tier, USD per million tokens, from Google's pricing page
-    // (read 2026-11-23). Later entries for a model replace earlier ones from
-    // their date on.
+    // Standard tier, USD per million tokens. Later entries for a model replace
+    // earlier ones from their date on.
     static const QList<Price> table{
+        // Google Gemini (pricing page read 2026-11-23)
         {"gemini-3.8-flash-tts", QDate(2026, 1, 1), 0.50, 9.00, 0},
         {"gemini-3.8-flash-tts", QDate(2027, 1, 1), 1.00, 18.00, 0},
         {"gemini-3.8-flash-lite-tts", QDate(2026, 1, 1), 0.50, 6.00, 0},
@@ -24,6 +24,27 @@ const QList<AiUsageLedger::Price> &AiUsageLedger::prices() {
         // Nano Banana 2.1, as the API names it: $30 per million image tokens.
         {"gemini-3.1-flash-image", QDate(2026, 1, 1), 0.50, 30.00, 0},
         {"gemini-embedding-2", QDate(2026, 1, 1), 0.20, 0, 0},
+
+        // OpenAI standard API pricing
+        {"gpt-4.1", QDate(2025, 1, 1), 2.00, 8.00, 0.50},
+        {"gpt-4.1-mini", QDate(2025, 1, 1), 0.40, 1.60, 0.10},
+        {"gpt-4.1-nano", QDate(2025, 1, 1), 0.10, 0.40, 0.025},
+        {"gpt-4o", QDate(2025, 1, 1), 2.50, 10.00, 1.25},
+        {"gpt-4o-mini", QDate(2025, 1, 1), 0.15, 0.60, 0.075},
+        {"text-embedding-3-small", QDate(2025, 1, 1), 0.02, 0.0, 0.0},
+        {"text-embedding-3-large", QDate(2025, 1, 1), 0.13, 0.0, 0.0},
+        {"gpt-4o-mini-tts", QDate(2025, 1, 1), 0.60, 12.00, 0.0},
+
+        // Anthropic standard API pricing
+        {"claude-sonnet-4-5", QDate(2025, 1, 1), 3.00, 15.00, 0.30},
+        {"claude-sonnet-4.5", QDate(2025, 1, 1), 3.00, 15.00, 0.30},
+        {"claude-sonnet-4", QDate(2025, 1, 1), 3.00, 15.00, 0.30},
+        {"claude-haiku-4-5", QDate(2025, 1, 1), 1.00, 5.00, 0.10},
+        {"claude-haiku-4.5", QDate(2025, 1, 1), 1.00, 5.00, 0.10},
+        {"claude-3-5-haiku", QDate(2025, 1, 1), 0.80, 4.00, 0.08},
+        {"claude-3.5-haiku", QDate(2025, 1, 1), 0.80, 4.00, 0.08},
+        {"claude-opus-4", QDate(2025, 1, 1), 15.00, 75.00, 1.50},
+        {"claude-opus-4-1", QDate(2025, 1, 1), 15.00, 75.00, 1.50},
     };
     return table;
 }
@@ -41,9 +62,44 @@ double computeDollars(const AiUsageLedger::Price &price, const Ai::Usage &usage,
 }
 
 bool isKnownCloudModelId(const QString &normalized) {
-    return normalized.startsWith(QLatin1String("gemini-")) || normalized.startsWith(QLatin1String("gemini.")) ||
-           normalized.startsWith(QLatin1String("imagen-")) || normalized.startsWith(QLatin1String("veo-")) ||
-           normalized.startsWith(QLatin1String("text-embedding-"));
+    static const QLatin1String kPrefixes[] = {
+        // Google Gemini
+        QLatin1String("gemini-"),
+        QLatin1String("gemini."),
+        QLatin1String("imagen-"),
+        QLatin1String("veo-"),
+        // OpenAI
+        QLatin1String("gpt-"),
+        QLatin1String("chatgpt-"),
+        QLatin1String("o1-"),
+        QLatin1String("o3-"),
+        QLatin1String("o4-"),
+        QLatin1String("text-embedding-"),
+        QLatin1String("tts-"),
+        // Anthropic
+        QLatin1String("claude-"),
+        // OpenRouter vendor slugs
+        QLatin1String("openai/"),
+        QLatin1String("anthropic/"),
+        QLatin1String("google/"),
+        QLatin1String("meta-llama/"),
+        QLatin1String("mistralai/"),
+        QLatin1String("deepseek/"),
+        QLatin1String("qwen/"),
+        QLatin1String("x-ai/"),
+        QLatin1String("cohere/"),
+        QLatin1String("perplexity/"),
+        QLatin1String("openrouter/"),
+        QLatin1String("moonshotai/"),
+        QLatin1String("nvidia/"),
+    };
+    if (normalized == QLatin1String("o1") || normalized == QLatin1String("o3") || normalized == QLatin1String("o4"))
+        return true;
+    for (const QLatin1String &prefix : kPrefixes) {
+        if (normalized.startsWith(prefix))
+            return true;
+    }
+    return false;
 }
 
 AiUsageLedger::Price conservativeCloudFallback(const QString &normalized) {
@@ -57,7 +113,11 @@ AiUsageLedger::Price conservativeCloudFallback(const QString &normalized) {
     if (normalized.contains(QLatin1String("embedding"))) {
         return {"cloud-embed-fallback", QDate(2026, 1, 1), 0.20, 0.0, 0.0};
     }
-    if (normalized.contains(QLatin1String("lite"))) {
+    if (normalized.contains(QLatin1String("opus"))) {
+        return {"cloud-opus-fallback", QDate(2026, 1, 1), 15.00, 75.00, 1.50};
+    }
+    if (normalized.contains(QLatin1String("lite")) || normalized.contains(QLatin1String("mini")) ||
+        normalized.contains(QLatin1String("nano")) || normalized.contains(QLatin1String("haiku"))) {
         return {"cloud-lite-fallback", QDate(2026, 1, 1), 0.50, 3.00, 0.05};
     }
     // Flagship conservative tier matching highest standard text pricing so model
@@ -65,7 +125,7 @@ AiUsageLedger::Price conservativeCloudFallback(const QString &normalized) {
     return {"cloud-flagship-fallback", QDate(2026, 1, 1), 4.00, 20.00, 0.20};
 }
 
-const AiUsageLedger::Price *findPrice(const QString &normalized, const QDate &day) {
+const AiUsageLedger::Price *findPriceDirect(const QString &normalized, const QDate &day) {
     const AiUsageLedger::Price *exact = nullptr;
     for (const AiUsageLedger::Price &candidate : AiUsageLedger::prices()) {
         if (normalized == QLatin1String(candidate.model) && candidate.from <= day &&
@@ -75,7 +135,8 @@ const AiUsageLedger::Price *findPrice(const QString &normalized, const QDate &da
     }
     if (exact)
         return exact;
-    // Family/versioned prefix match (e.g. "gemini-4-hydrogen-002" -> "gemini-4-hydrogen").
+    // Family/versioned prefix match (e.g. "gemini-4-hydrogen-002" -> "gemini-4-hydrogen",
+    // "claude-sonnet-4-5-20250929" -> "claude-sonnet-4-5").
     const AiUsageLedger::Price *prefixMatch = nullptr;
     qsizetype bestLen = 0;
     for (const AiUsageLedger::Price &candidate : AiUsageLedger::prices()) {
@@ -91,6 +152,19 @@ const AiUsageLedger::Price *findPrice(const QString &normalized, const QDate &da
         }
     }
     return prefixMatch;
+}
+
+const AiUsageLedger::Price *findPrice(const QString &normalized, const QDate &day) {
+    if (const AiUsageLedger::Price *direct = findPriceDirect(normalized, day))
+        return direct;
+    // OpenRouter vendor-prefixed slugs (e.g. "openai/gpt-4.1-mini", "anthropic/claude-sonnet-4.5").
+    const qsizetype slash = normalized.indexOf(QLatin1Char('/'));
+    if (slash > 0 && slash + 1 < normalized.size()) {
+        const QStringView vendor = QStringView(normalized).left(slash);
+        if (vendor != QLatin1String("local") && vendor != QLatin1String("builtin"))
+            return findPriceDirect(normalized.mid(slash + 1), day);
+    }
+    return nullptr;
 }
 
 QString normalizeModelName(const QString &model) {
