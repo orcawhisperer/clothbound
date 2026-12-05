@@ -1384,28 +1384,27 @@ private slots:
                       QStringLiteral("/settings.ini"));
 
         // 11a. Lua parser accepts rich valid KOReader tables & round-trips cleanly.
-        const QString sampleLua = QStringLiteral(R"(
--- KOReader sidecar comment
---[[ multi-line
-     block comment ]]
-return {
-    ["percent_finished"] = 0.625,
-    ["last_page"] = 12,
-    ["hex_flag"] = 0x1A,
-    ["negative"] = -42,
-    status = "complete",
-    ["escaped"] = "Line 1\n\"Quoted\" \u{2014} \x41",
-    ["long_str"] = [[
-Raw block line]],
-    ["annotations"] = {
-        [1] = {
-            ["text"] = "highlighted quote",
-            ["color"] = "blue",
-            ["pageno"] = 2,
-        };
-    },
-}
-)");
+        const QString sampleLua = QStringLiteral(
+            "-- KOReader sidecar comment\n"
+            "--[[ multi-line\n"
+            "     block comment ]]\n"
+            "return {\n"
+            "    [\"percent_finished\"] = 0.625,\n"
+            "    [\"last_page\"] = 12,\n"
+            "    [\"hex_flag\"] = 0x1A,\n"
+            "    [\"negative\"] = -42,\n"
+            "    status = \"complete\",\n"
+            "    [\"escaped\"] = \"Line 1\\n\\\"Quoted\\\" \\u{2014} \\x41\",\n"
+            "    [\"long_str\"] = [[\n"
+            "Raw block line]],\n"
+            "    [\"annotations\"] = {\n"
+            "        [1] = {\n"
+            "            [\"text\"] = \"highlighted quote\",\n"
+            "            [\"color\"] = \"blue\",\n"
+            "            [\"pageno\"] = 2,\n"
+            "        };\n"
+            "    },\n"
+            "}\n");
         QVariantMap parsed;
         QString luaErr;
         QVERIFY2(SyncBridge::parseLuaTableLiteral(sampleLua, &parsed, &luaErr), qPrintable(luaErr));
