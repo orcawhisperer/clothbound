@@ -2,7 +2,6 @@
 
 #include <QBuffer>
 #include <QJsonObject>
-#include <QMutexLocker>
 #include <QPainter>
 #include <QPdfBookmarkModel>
 #include <QPdfDocument>
@@ -15,6 +14,7 @@
 #include <cmath>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <queue>
 #include <vector>
 
@@ -24,7 +24,7 @@ PdfBook::PdfBook(const QString &path)
 PdfBook::~PdfBook() = default;
 
 bool PdfBook::open() {
-    QMutexLocker lock(&m_mutex);
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     m_peopleSplit = false;
     m_authors.clear();
     m_editors.clear();
@@ -56,29 +56,29 @@ bool PdfBook::open() {
 }
 
 int PdfBook::pageCount() const {
-    QMutexLocker lock(&m_mutex);
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     return m_document->pageCount();
 }
 
 QString PdfBook::title() const {
-    QMutexLocker lock(&m_mutex);
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     return m_document->metaData(QPdfDocument::MetaDataField::Title).toString().simplified();
 }
 
 QString PdfBook::subject() const {
-    QMutexLocker lock(&m_mutex);
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     return m_document->metaData(QPdfDocument::MetaDataField::Subject).toString().simplified();
 }
 
 QString PdfBook::publisher() const { return {}; }
 
 QDateTime PdfBook::created() const {
-    QMutexLocker lock(&m_mutex);
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     return m_document->metaData(QPdfDocument::MetaDataField::CreationDate).toDateTime();
 }
 
 void PdfBook::splitPeople() const {
-    QMutexLocker lock(&m_mutex);
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (m_peopleSplit)
         return;
     m_peopleSplit = true;
@@ -97,19 +97,19 @@ void PdfBook::splitPeople() const {
 }
 
 QStringList PdfBook::authors() const {
-    QMutexLocker lock(&m_mutex);
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     splitPeople();
     return m_authors;
 }
 
 QStringList PdfBook::editors() const {
-    QMutexLocker lock(&m_mutex);
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     splitPeople();
     return m_editors;
 }
 
 QList<PdfOutlineEntry> PdfBook::outline() const {
-    QMutexLocker lock(&m_mutex);
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     QList<PdfOutlineEntry> entries;
     QPdfBookmarkModel model;
     model.setDocument(m_document.get());
@@ -135,7 +135,7 @@ QList<PdfOutlineEntry> PdfBook::outline() const {
 }
 
 QImage PdfBook::renderPageRaw(int page, const QSize &size) const {
-    QMutexLocker lock(&m_mutex);
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (page < 0 || page >= pageCount() || size.width() <= 0 || size.height() <= 0)
         return {};
     constexpr int maxDim = 6000;
@@ -201,7 +201,7 @@ QImage PdfBook::renderPage(int page, const QSize &size) const {
 
 QImage PdfBook::renderRegionImage(int pageIndex, double normX, double normY, double normW, double normH,
                                   int targetWidthPx) const {
-    QMutexLocker lock(&m_mutex);
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (!m_document || pageIndex < 0 || pageIndex >= m_document->pageCount())
         return {};
     if (!std::isfinite(normX) || !std::isfinite(normY) || !std::isfinite(normW) || !std::isfinite(normH))
@@ -283,7 +283,7 @@ QByteArray PdfBook::renderRegionPng(int pageIndex, double normX, double normY, d
 }
 
 QImage PdfBook::renderCover(int height) const {
-    QMutexLocker lock(&m_mutex);
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (pageCount() < 1 || height <= 0)
         return {};
     const QSizeF points = m_document->pagePointSize(0);
@@ -296,14 +296,14 @@ QImage PdfBook::renderCover(int height) const {
 }
 
 QString PdfBook::pageText(int page) const {
-    QMutexLocker lock(&m_mutex);
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (page < 0 || page >= pageCount())
         return {};
     return m_document->getAllText(page).text();
 }
 
 QString PdfBook::pageTextInBand(int page, double normTop, double normBottom, int maxChars) const {
-    QMutexLocker lock(&m_mutex);
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (page < 0 || page >= pageCount() || maxChars <= 0)
         return {};
     const QSizeF size = pageSize(page);
@@ -356,7 +356,7 @@ QString PdfBook::pageTextInBand(int page, double normTop, double normBottom, int
 }
 
 QSizeF PdfBook::pageSize(int page) const {
-    QMutexLocker lock(&m_mutex);
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     const auto it = m_pageSizes.constFind(page);
     if (it != m_pageSizes.cend())
         return *it;
@@ -367,7 +367,7 @@ QSizeF PdfBook::pageSize(int page) const {
 }
 
 QString PdfBook::pageLabel(int page) const {
-    QMutexLocker lock(&m_mutex);
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     return m_document->pageLabel(page);
 }
 
@@ -636,7 +636,7 @@ QList<QRectF> PdfBook::mergeLineRects(const QList<QRectF> &raw) {
 }
 
 QList<QRectF> PdfBook::textRects(int page, qint64 start, qint64 end) const {
-    QMutexLocker lock(&m_mutex);
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     QList<QRectF> raw;
     const QSizeF size = pageSize(page);
     if (end <= start || size.isEmpty())
@@ -653,7 +653,7 @@ QList<QRectF> PdfBook::textRects(int page, qint64 start, qint64 end) const {
 }
 
 PdfBook::Selection PdfBook::select(int page, const QPointF &from, const QPointF &to) const {
-    QMutexLocker lock(&m_mutex);
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     Selection out;
     const QSizeF size = pageSize(page);
     if (size.isEmpty())
@@ -669,7 +669,7 @@ PdfBook::Selection PdfBook::select(int page, const QPointF &from, const QPointF 
 }
 
 PdfBook::Selection PdfBook::selectWord(int page, const QPointF &at) const {
-    QMutexLocker lock(&m_mutex);
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     Selection out;
     const QSizeF size = pageSize(page);
     if (page < 0 || page >= pageCount() || size.isEmpty())
@@ -731,7 +731,7 @@ PdfBook::Selection PdfBook::selectWord(int page, const QPointF &at) const {
 }
 
 QList<PdfLinkEntry> PdfBook::pageLinks(int page) const {
-    QMutexLocker lock(&m_mutex);
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (const auto *cached = m_pageLinks.object(page))
         return *cached;
     QList<PdfLinkEntry> entries;
@@ -833,7 +833,7 @@ QString PdfBook::extractArxivId(const QString &text) {
 }
 
 void PdfBook::detectAcademicIds() const {
-    QMutexLocker lock(&m_mutex);
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (m_idsScanned)
         return;
     m_idsScanned = true;
@@ -863,13 +863,13 @@ void PdfBook::detectAcademicIds() const {
 }
 
 QString PdfBook::detectedDoi() const {
-    QMutexLocker lock(&m_mutex);
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     detectAcademicIds();
     return m_detectedDoi;
 }
 
 QString PdfBook::detectedArxiv() const {
-    QMutexLocker lock(&m_mutex);
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     detectAcademicIds();
     return m_detectedArxiv;
 }

@@ -1,14 +1,15 @@
 #include "audio/voicepacks.h"
 
 #include "audio/sherpaonnx.h"
+#include "formats/tsanhandoff.h"
 
+#include <QByteArrayView>
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
-#include <QFutureWatcher>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -21,7 +22,6 @@
 #include <QSysInfo>
 #include <QTemporaryDir>
 #include <QThread>
-#include <QtConcurrent>
 #include <algorithm>
 #include <memory>
 #include <sys/stat.h>
@@ -34,11 +34,6 @@ const QString legacyInstalledMarker = QStringLiteral(".dogear-installed");
 constexpr int downloadTimeoutMs = 60000;
 constexpr qint64 downloadSizeSlackBytes = 64LL * 1024;
 constexpr qint64 downloadFallbackMaxBytes = 512LL * 1024 * 1024;
-
-template <typename T>
-void pruneFinishedFutures(QList<QFuture<T>> &futures) {
-    futures.removeIf([](const QFuture<T> &f) { return f.isFinished(); });
-}
 
 bool isValidPackDir(const QString &dir) {
     if (dir.isEmpty() || dir.size() > 200)
@@ -220,6 +215,7 @@ VoicePacks::VoicePacks(const QString &directory, QObject *parent, const QString 
 }
 
 VoicePacks::~VoicePacks() {
+    m_cancelled->store(true, std::memory_order_release);
     ++m_generation;
     ++m_measureGeneration;
     if (m_download)
@@ -243,18 +239,10 @@ VoicePacks::~VoicePacks() {
     }
     if (m_part)
         m_part->close();
-    for (QFuture<QByteArray> &future : m_hashFutures)
-        if (future.isRunning())
-            future.waitForFinished();
-    m_hashFutures.clear();
-    for (QFuture<QHash<QString, double>> &future : m_measureFutures)
-        if (future.isRunning())
-            future.waitForFinished();
-    m_measureFutures.clear();
-    for (QFuture<void> &future : m_trashFutures)
-        if (future.isRunning())
-            future.waitForFinished();
-    m_trashFutures.clear();
+    {
+        std::unique_lock<std::mutex> lock(m_taskMutex);
+        m_taskCv.wait(lock, [this] { return m_activeTasks == 0; });
+    }
     for (const QString &path : std::as_const(m_pendingTrash))
         QDir(path).removeRecursively();
     m_pendingTrash.clear();
@@ -314,23 +302,30 @@ void VoicePacks::scheduleTrashRemoval(const QString &path) {
 }
 
 void VoicePacks::pumpTrash() {
-    pruneFinishedFutures(m_trashFutures);
-    if (!m_trashFutures.isEmpty() || m_pendingTrash.isEmpty())
+    if (m_trashRunning || m_pendingTrash.isEmpty())
         return;
-    const QStringList batch = std::exchange(m_pendingTrash, {});
-    auto *watcher = new QFutureWatcher<void>(this);
-    connect(watcher, &QFutureWatcher<void>::finished, this, [this, watcher] {
-        watcher->deleteLater();
-        pruneFinishedFutures(m_trashFutures);
-        if (!m_pendingTrash.isEmpty())
-            pumpTrash();
-    });
-    QFuture<void> future = QtConcurrent::run([batch] {
-        for (const QString &path : batch)
-            QDir(path).removeRecursively();
-    });
-    m_trashFutures.append(future);
-    watcher->setFuture(future);
+    m_trashRunning = true;
+    QStringList batch = std::exchange(m_pendingTrash, {});
+    {
+        std::lock_guard<std::mutex> lock(m_taskMutex);
+        ++m_activeTasks;
+    }
+    Clothbound::startPoolTask(
+        QThreadPool::globalInstance(),
+        [this, self = QPointer<VoicePacks>(this), cancelled = m_cancelled, batch = std::move(batch)]() mutable {
+            BackgroundTaskGuard scope{this, self};
+            for (const QString &path : std::as_const(batch))
+                QDir(path).removeRecursively();
+            if (cancelled->load(std::memory_order_acquire))
+                return;
+            Clothbound::invokeQueued(this, [self = std::move(self)] {
+                if (!self)
+                    return;
+                self->m_trashRunning = false;
+                if (!self->m_pendingTrash.isEmpty())
+                    self->pumpTrash();
+            });
+        });
 }
 
 QString VoicePacks::engineVersion() const { return QString::fromLatin1(SherpaOnnx::version); }
@@ -373,28 +368,34 @@ void VoicePacks::measureInstalledAsync() {
     if (targets.isEmpty())
         return;
     const quint64 gen = ++m_measureGeneration;
-    auto *watcher = new QFutureWatcher<QHash<QString, double>>(this);
-    connect(watcher, &QFutureWatcher<QHash<QString, double>>::finished, this, [this, watcher, gen] {
-        const QHash<QString, double> measured = watcher->result();
-        watcher->deleteLater();
-        if (gen != m_measureGeneration)
-            return;
-        syncInstalledIfDirChanged();
-        for (auto it = measured.cbegin(); it != measured.cend(); ++it)
-            if (isInstalledCached(it.key()))
-                m_packMegabytes.insert(it.key(), it.value());
-        recomputeMegabytes();
-        emit changed();
-    });
-    pruneFinishedFutures(m_measureFutures);
-    QFuture<QHash<QString, double>> future = QtConcurrent::run([targets] {
-        QHash<QString, double> sizes;
-        for (const auto &[id, dir] : targets)
-            sizes.insert(id, sizeOf(dir) / (1024.0 * 1024.0));
-        return sizes;
-    });
-    m_measureFutures.append(future);
-    watcher->setFuture(future);
+    {
+        std::lock_guard<std::mutex> lock(m_taskMutex);
+        ++m_activeTasks;
+    }
+    Clothbound::startPoolTask(
+        QThreadPool::globalInstance(),
+        [this, self = QPointer<VoicePacks>(this), cancelled = m_cancelled, targets = std::move(targets),
+         gen]() mutable {
+            BackgroundTaskGuard scope{this, self};
+            QHash<QString, double> measured;
+            for (const auto &[id, dir] : std::as_const(targets)) {
+                if (cancelled->load(std::memory_order_acquire))
+                    return;
+                measured.insert(id, sizeOf(dir) / (1024.0 * 1024.0));
+            }
+            if (cancelled->load(std::memory_order_acquire))
+                return;
+            Clothbound::invokeQueued(this, [self = std::move(self), measured = std::move(measured), gen] {
+                if (!self || gen != self->m_measureGeneration)
+                    return;
+                self->syncInstalledIfDirChanged();
+                for (auto it = measured.cbegin(); it != measured.cend(); ++it)
+                    if (self->isInstalledCached(it.key()))
+                        self->m_packMegabytes.insert(it.key(), it.value());
+                self->recomputeMegabytes();
+                emit self->changed();
+            });
+        });
 }
 
 QString VoicePacks::currentArchitecture() {
@@ -1036,148 +1037,165 @@ void VoicePacks::verifyAndUnpack(const Pack &pack, const QString &archive) {
     m_currentBytes = pack.size;
     emit progressChanged();
     const quint64 gen = m_generation;
-    auto *watcher = new QFutureWatcher<QByteArray>(this);
-    connect(watcher, &QFutureWatcher<QByteArray>::finished, this, [this, watcher, pack, archive, gen] {
-        const QByteArray digest = watcher->result();
-        watcher->deleteLater();
-        pruneFinishedFutures(m_hashFutures);
-        if (gen != m_generation)
-            return;
-        if (digest != pack.sha256) {
-            m_unpacking = false;
-            QFile::remove(archive);
-            fail(tr("The download of %1 didn't match its checksum, so it was set aside. Try again.").arg(pack.title));
-            return;
-        }
-        // Unpacked into a unique per-attempt staging directory inside m_directory so
-        // cancel() + fast retry can never delete a live retry's extraction dir.
-        auto staging = std::make_shared<QTemporaryDir>(
-            QDir(m_directory).filePath(QStringLiteral(".unpack-") + pack.dir + QStringLiteral("-XXXXXX")));
-        if (!staging->isValid()) {
-            m_unpacking = false;
-            fail(tr("%1 couldn't be unpacked: couldn't create staging directory.").arg(pack.title));
-            return;
-        }
-        staging->setAutoRemove(false);
-        const QString aside = staging->path();
-        m_activeStaging = staging;
-        m_dirStamp = readDirStamp();
-
-        auto *tar = new QProcess(this);
-        m_tar = tar;
-        auto handled = std::make_shared<bool>(false);
-        connect(tar, &QProcess::errorOccurred, this,
-                [this, tar, pack, aside, staging, gen, handled](QProcess::ProcessError error) {
-                    if (error != QProcess::FailedToStart || *handled)
+    {
+        std::lock_guard<std::mutex> lock(m_taskMutex);
+        ++m_activeTasks;
+    }
+    Clothbound::startPoolTask(
+        QThreadPool::globalInstance(),
+        [this, self = QPointer<VoicePacks>(this), cancelled = m_cancelled, pack, archive, gen]() mutable {
+            BackgroundTaskGuard scope{this, self};
+            if (cancelled->load(std::memory_order_acquire))
+                return;
+            QFile file(archive);
+            QCryptographicHash hash(QCryptographicHash::Sha256);
+            if (file.open(QIODevice::ReadOnly)) {
+                char buf[65536];
+                while (!cancelled->load(std::memory_order_acquire)) {
+                    const qint64 n = file.read(buf, sizeof(buf));
+                    if (n <= 0)
+                        break;
+                    hash.addData(QByteArrayView(buf, qsizetype(n)));
+                }
+            }
+            if (cancelled->load(std::memory_order_acquire))
+                return;
+            QByteArray digest = hash.result().toHex();
+            Clothbound::invokeQueued(
+                this,
+                [this, self = std::move(self), pack = std::move(pack), archive = std::move(archive),
+                 digest = std::move(digest), gen] {
+                    if (!self || gen != m_generation)
                         return;
-                    *handled = true;
-                    if (m_tar == tar)
-                        m_tar = nullptr;
-                    m_dyingTars.removeAll(tar);
-                    if (m_activeStaging == staging)
-                        m_activeStaging.reset();
-                    tar->deleteLater();
-                    scheduleTrashRemoval(aside);
-                    if (gen != m_generation)
-                        return;
-                    m_unpacking = false;
-                    fail(tr("%1 couldn't be unpacked: tar couldn't be started.").arg(pack.title));
-                });
-        connect(tar, &QProcess::finished, this,
-                [this, tar, pack, archive, aside, staging, gen, handled](int code, QProcess::ExitStatus status) {
-                    if (*handled)
-                        return;
-                    *handled = true;
-                    if (m_tar == tar)
-                        m_tar = nullptr;
-                    m_dyingTars.removeAll(tar);
-                    if (m_activeStaging == staging)
-                        m_activeStaging.reset();
-                    tar->deleteLater();
-                    if (gen != m_generation) {
-                        scheduleTrashRemoval(aside);
-                        return;
-                    }
-                    m_unpacking = false;
-                    const QString extracted = QDir(aside).filePath(pack.dir);
-                    const QString target = QDir(m_directory).filePath(pack.dir);
-                    if (code != 0 || status != QProcess::NormalExit || !QFileInfo::exists(extracted)) {
-                        scheduleTrashRemoval(aside);
-                        fail(tr("%1 couldn't be unpacked: %2")
-                                 .arg(pack.title, QString::fromLocal8Bit(tar->readAllStandardError()).trimmed()));
-                        return;
-                    }
-                    if (!verifyExtractedTreeSafe(extracted)) {
-                        scheduleTrashRemoval(aside);
+                    if (digest != pack.sha256) {
+                        m_unpacking = false;
                         QFile::remove(archive);
-                        fail(tr("%1 contained an unsafe link and was rejected.").arg(pack.title));
+                        fail(tr("The download of %1 didn't match its checksum, so it was set aside. Try again.")
+                                 .arg(pack.title));
                         return;
                     }
-                    // Write the sentinel before swapping into place so target is never half-installed.
-                    QFile marker(extracted + QLatin1Char('/') + installedMarker);
-                    const QByteArray markerData = pack.id.toUtf8() + ' ' + pack.sha256 + '\n';
-                    if (!marker.open(QIODevice::WriteOnly) || marker.write(markerData) != markerData.size()) {
-                        marker.close();
-                        scheduleTrashRemoval(aside);
-                        fail(tr("Couldn't finish installing %1.").arg(pack.title));
+                    // Unpacked into a unique per-attempt staging directory inside m_directory so
+                    // cancel() + fast retry can never delete a live retry's extraction dir.
+                    auto staging = std::make_shared<QTemporaryDir>(
+                        QDir(m_directory).filePath(QStringLiteral(".unpack-") + pack.dir + QStringLiteral("-XXXXXX")));
+                    if (!staging->isValid()) {
+                        m_unpacking = false;
+                        fail(tr("%1 couldn't be unpacked: couldn't create staging directory.").arg(pack.title));
                         return;
                     }
-                    marker.close();
-                    QFile::remove(extracted + QLatin1Char('/') + legacyInstalledMarker);
-
-                    QString backup;
-                    if (QFileInfo::exists(target)) {
-                        emit aboutToRemove(pack.id);
-                        backup = QDir(m_directory)
-                                     .filePath(QStringLiteral(".backup-%1-%2-%3")
-                                                   .arg(pack.dir)
-                                                   .arg(QCoreApplication::applicationPid())
-                                                   .arg(++m_trashSeq));
-                        if (!QDir().rename(target, backup)) {
-                            scheduleTrashRemoval(aside);
-                            fail(tr("%1 couldn't be moved into place.").arg(pack.title));
-                            return;
-                        }
-                    }
-                    if (!QDir().rename(extracted, target)) {
-                        if (!backup.isEmpty())
-                            QDir().rename(backup, target);
-                        m_dirStamp = readDirStamp();
-                        scheduleTrashRemoval(aside);
-                        fail(tr("%1 couldn't be moved into place.").arg(pack.title));
-                        return;
-                    }
-                    m_installedPacks.insert(pack.id);
+                    staging->setAutoRemove(false);
+                    const QString aside = staging->path();
+                    m_activeStaging = staging;
                     m_dirStamp = readDirStamp();
-                    if (!backup.isEmpty())
-                        scheduleTrashRemoval(backup);
-                    scheduleTrashRemoval(aside);
-                    QFile::remove(archive);
-                    m_packMegabytes.insert(pack.id, pack.size / (1024.0 * 1024.0));
-                    recomputeMegabytes();
-                    measureInstalledAsync();
-                    m_doneBytes += pack.size;
-                    m_currentBytes = 0;
-                    if (!m_queue.isEmpty())
-                        m_queue.removeFirst();
-                    emit changed();
-                    next();
+
+                    auto *tar = new QProcess(this);
+                    m_tar = tar;
+                    auto handled = std::make_shared<bool>(false);
+                    connect(tar, &QProcess::errorOccurred, this,
+                            [this, tar, pack, aside, staging, gen, handled](QProcess::ProcessError error) {
+                                if (error != QProcess::FailedToStart || *handled)
+                                    return;
+                                *handled = true;
+                                if (m_tar == tar)
+                                    m_tar = nullptr;
+                                m_dyingTars.removeAll(tar);
+                                if (m_activeStaging == staging)
+                                    m_activeStaging.reset();
+                                tar->deleteLater();
+                                scheduleTrashRemoval(aside);
+                                if (gen != m_generation)
+                                    return;
+                                m_unpacking = false;
+                                fail(tr("%1 couldn't be unpacked: tar couldn't be started.").arg(pack.title));
+                            });
+                    connect(tar, &QProcess::finished, this,
+                            [this, tar, pack, archive, aside, staging, gen, handled](int code,
+                                                                                     QProcess::ExitStatus status) {
+                                if (*handled)
+                                    return;
+                                *handled = true;
+                                if (m_tar == tar)
+                                    m_tar = nullptr;
+                                m_dyingTars.removeAll(tar);
+                                if (m_activeStaging == staging)
+                                    m_activeStaging.reset();
+                                tar->deleteLater();
+                                if (gen != m_generation) {
+                                    scheduleTrashRemoval(aside);
+                                    return;
+                                }
+                                m_unpacking = false;
+                                const QString extracted = QDir(aside).filePath(pack.dir);
+                                const QString target = QDir(m_directory).filePath(pack.dir);
+                                if (code != 0 || status != QProcess::NormalExit || !QFileInfo::exists(extracted)) {
+                                    scheduleTrashRemoval(aside);
+                                    fail(tr("%1 couldn't be unpacked: %2")
+                                             .arg(pack.title,
+                                                  QString::fromLocal8Bit(tar->readAllStandardError()).trimmed()));
+                                    return;
+                                }
+                                if (!verifyExtractedTreeSafe(extracted)) {
+                                    scheduleTrashRemoval(aside);
+                                    QFile::remove(archive);
+                                    fail(tr("%1 contained an unsafe link and was rejected.").arg(pack.title));
+                                    return;
+                                }
+                                // Write the sentinel before swapping into place so target is never half-installed.
+                                QFile marker(extracted + QLatin1Char('/') + installedMarker);
+                                const QByteArray markerData = pack.id.toUtf8() + ' ' + pack.sha256 + '\n';
+                                if (!marker.open(QIODevice::WriteOnly) || marker.write(markerData) != markerData.size()) {
+                                    marker.close();
+                                    scheduleTrashRemoval(aside);
+                                    fail(tr("Couldn't finish installing %1.").arg(pack.title));
+                                    return;
+                                }
+                                marker.close();
+                                QFile::remove(extracted + QLatin1Char('/') + legacyInstalledMarker);
+
+                                QString backup;
+                                if (QFileInfo::exists(target)) {
+                                    emit aboutToRemove(pack.id);
+                                    backup = QDir(m_directory)
+                                                 .filePath(QStringLiteral(".backup-%1-%2-%3")
+                                                               .arg(pack.dir)
+                                                               .arg(QCoreApplication::applicationPid())
+                                                               .arg(++m_trashSeq));
+                                    if (!QDir().rename(target, backup)) {
+                                        scheduleTrashRemoval(aside);
+                                        fail(tr("%1 couldn't be moved into place.").arg(pack.title));
+                                        return;
+                                    }
+                                }
+                                if (!QDir().rename(extracted, target)) {
+                                    if (!backup.isEmpty())
+                                        QDir().rename(backup, target);
+                                    m_dirStamp = readDirStamp();
+                                    scheduleTrashRemoval(aside);
+                                    fail(tr("%1 couldn't be moved into place.").arg(pack.title));
+                                    return;
+                                }
+                                m_installedPacks.insert(pack.id);
+                                m_dirStamp = readDirStamp();
+                                if (!backup.isEmpty())
+                                    scheduleTrashRemoval(backup);
+                                scheduleTrashRemoval(aside);
+                                QFile::remove(archive);
+                                m_packMegabytes.insert(pack.id, pack.size / (1024.0 * 1024.0));
+                                recomputeMegabytes();
+                                measureInstalledAsync();
+                                m_doneBytes += pack.size;
+                                m_currentBytes = 0;
+                                if (!m_queue.isEmpty())
+                                    m_queue.removeFirst();
+                                emit changed();
+                                next();
+                            });
+                    tar->start(QStringLiteral("tar"),
+                               {QStringLiteral("--force-local"), QStringLiteral("--no-same-owner"),
+                                QStringLiteral("--no-same-permissions"), QStringLiteral("-xjf"), archive,
+                                QStringLiteral("-C"), aside, QStringLiteral("--")});
                 });
-        tar->start(QStringLiteral("tar"),
-                   {QStringLiteral("--force-local"), QStringLiteral("--no-same-owner"),
-                    QStringLiteral("--no-same-permissions"), QStringLiteral("-xjf"), archive,
-                    QStringLiteral("-C"), aside, QStringLiteral("--")});
-    });
-    pruneFinishedFutures(m_hashFutures);
-    QFuture<QByteArray> future = QtConcurrent::run([archive] {
-        QFile file(archive);
-        QCryptographicHash hash(QCryptographicHash::Sha256);
-        if (file.open(QIODevice::ReadOnly))
-            hash.addData(&file);
-        return hash.result().toHex();
-    });
-    m_hashFutures.append(future);
-    watcher->setFuture(future);
+        });
 }
 
 void VoicePacks::fail(const QString &message) {

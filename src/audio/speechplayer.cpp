@@ -2,6 +2,7 @@
 
 #include "audio/speech.h"
 #include "formats/audiopcm.h"
+#include "formats/tsanhandoff.h"
 
 #include <QAudioDevice>
 #include <QAudioFormat>
@@ -567,7 +568,7 @@ private:
                 // Never delete m_sink synchronously from inside its own stateChanged signal.
                 if (!m_recoveryPending) {
                     m_recoveryPending = true;
-                    QMetaObject::invokeMethod(this, &AudioOutputPump::recoverFromSinkError, Qt::QueuedConnection);
+                    Clothbound::invokeQueued(this, &AudioOutputPump::recoverFromSinkError);
                 }
                 return;
             }
@@ -1188,9 +1189,9 @@ void SpeechPlayer::ensureAudioThread() {
         }
     }
     if (syncVolume)
-        QMetaObject::invokeMethod(pump, [pump, curVolume] { pump->setVolume(curVolume); }, Qt::QueuedConnection);
+        Clothbound::invokeQueued(pump, [pump, curVolume] { pump->setVolume(curVolume); });
     if (syncMuted)
-        QMetaObject::invokeMethod(pump, [pump, curMuted] { pump->setMuted(curMuted); }, Qt::QueuedConnection);
+        Clothbound::invokeQueued(pump, [pump, curMuted] { pump->setMuted(curMuted); });
 }
 
 void SpeechPlayer::stopAudioThread() {
@@ -1203,7 +1204,7 @@ void SpeechPlayer::stopAudioThread() {
     if (!pump)
         return;
     if (m_audioThread.isRunning()) {
-        QMetaObject::invokeMethod(pump, &AudioOutputPump::shutdown, Qt::BlockingQueuedConnection);
+        Clothbound::invokeBlockingQueued(pump, &AudioOutputPump::shutdown);
         m_audioThread.quit();
         m_audioThread.wait();
     }
@@ -1441,7 +1442,7 @@ void SpeechPlayer::workerLoop() {
         }
 
         if (pumpToNotify && !m_notifyPending.exchange(true, std::memory_order_acq_rel))
-            QMetaObject::invokeMethod(pumpToNotify, &AudioOutputPump::onWorkerReady, Qt::QueuedConnection);
+            Clothbound::invokeQueued(pumpToNotify, &AudioOutputPump::onWorkerReady);
     }
 }
 
@@ -1555,10 +1556,8 @@ void SpeechPlayer::clear() {
         m_cond.notify_one();
     }
     setStarved(false);
-    if (pump) {
-        QMetaObject::invokeMethod(
-            pump, [pump, clearGen] { pump->resetPlayback(clearGen); }, Qt::QueuedConnection);
-    }
+    if (pump)
+        Clothbound::invokeQueued(pump, [pump, clearGen] { pump->resetPlayback(clearGen); });
 }
 
 bool SpeechPlayer::isPlaying() const {
@@ -1583,7 +1582,7 @@ void SpeechPlayer::setHeadless(bool headless) {
         m_cond.notify_one();
     }
     if (pumpToPause) {
-        QMetaObject::invokeMethod(pumpToPause, &AudioOutputPump::pausePlayback, Qt::QueuedConnection);
+        Clothbound::invokeQueued(pumpToPause, &AudioOutputPump::pausePlayback);
         setStarved(false);
     }
     if (!startNow)
@@ -1601,10 +1600,8 @@ void SpeechPlayer::setHeadless(bool headless) {
         pump = m_pump;
         m_cond.notify_one();
     }
-    if (pump) {
-        QMetaObject::invokeMethod(
-            pump, [pump, clearGen] { pump->startPlayback(clearGen); }, Qt::QueuedConnection);
-    }
+    if (pump)
+        Clothbound::invokeQueued(pump, [pump, clearGen] { pump->startPlayback(clearGen); });
 }
 
 bool SpeechPlayer::isHeadless() const {
@@ -1638,10 +1635,8 @@ void SpeechPlayer::play() {
         pump = m_pump;
         m_cond.notify_one();
     }
-    if (pump) {
-        QMetaObject::invokeMethod(
-            pump, [pump, clearGen] { pump->startPlayback(clearGen); }, Qt::QueuedConnection);
-    }
+    if (pump)
+        Clothbound::invokeQueued(pump, [pump, clearGen] { pump->startPlayback(clearGen); });
 }
 
 void SpeechPlayer::pause() {
@@ -1653,7 +1648,7 @@ void SpeechPlayer::pause() {
         m_cond.notify_one();
     }
     if (pump)
-        QMetaObject::invokeMethod(pump, &AudioOutputPump::pausePlayback, Qt::QueuedConnection);
+        Clothbound::invokeQueued(pump, &AudioOutputPump::pausePlayback);
     setStarved(false);
 }
 
@@ -1665,7 +1660,7 @@ void SpeechPlayer::setMuted(bool muted) {
         pump = m_pump;
     }
     if (pump)
-        QMetaObject::invokeMethod(pump, [pump, muted] { pump->setMuted(muted); }, Qt::QueuedConnection);
+        Clothbound::invokeQueued(pump, [pump, muted] { pump->setMuted(muted); });
 }
 
 double SpeechPlayer::volume() const {
@@ -1686,11 +1681,11 @@ void SpeechPlayer::setVolume(double volume) {
         pump = m_pump;
     }
     if (pump)
-        QMetaObject::invokeMethod(pump, [pump, clamped] { pump->setVolume(clamped); }, Qt::QueuedConnection);
+        Clothbound::invokeQueued(pump, [pump, clamped] { pump->setVolume(clamped); });
     if (QThread::currentThread() == thread())
         emit volumeChanged();
     else
-        QMetaObject::invokeMethod(this, &SpeechPlayer::volumeChanged, Qt::QueuedConnection);
+        Clothbound::invokeQueued(this, &SpeechPlayer::volumeChanged);
 }
 
 bool SpeechPlayer::starved() const {
@@ -1747,17 +1742,14 @@ void SpeechPlayer::setStarved(bool starved) {
     if (QThread::currentThread() == thread()) {
         emit starvedChanged(starved);
     } else {
-        QMetaObject::invokeMethod(
-            this,
-            [this] {
-                bool current = false;
-                {
-                    std::unique_lock<std::mutex> lock(m_mutex);
-                    current = m_starved;
-                }
-                emit starvedChanged(current);
-            },
-            Qt::QueuedConnection);
+        Clothbound::invokeQueued(this, [this] {
+            bool current = false;
+            {
+                std::unique_lock<std::mutex> lock(m_mutex);
+                current = m_starved;
+            }
+            emit starvedChanged(current);
+        });
     }
 }
 

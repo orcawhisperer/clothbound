@@ -61,10 +61,11 @@
 #include <QTemporaryDir>
 #include <QThread>
 #include <QUrlQuery>
-#include <QtConcurrent>
 #include <QtTest>
 #include <cmath>
 #include <limits>
+#include <thread>
+#include <vector>
 
 void ClothboundTests::themeFallsBack() {
     QTemporaryDir dir;
@@ -2048,16 +2049,20 @@ void ClothboundTests::wave4PdfRegionSnipClampingAndThreadSafety() {
     QVERIFY(reader.snipPdfRegionBase64(99, 0.1, 0.1, 0.5, 0.3).isEmpty());
 
     // Thread safety: concurrent renderRegionPng() calls on a shared PdfBook stay race-free.
-    QList<QFuture<QByteArray>> futures;
-    for (int i = 0; i < 6; ++i) {
+    constexpr int kWorkers = 6;
+    std::vector<QByteArray> results(kWorkers);
+    std::vector<std::thread> threads;
+    threads.reserve(kWorkers);
+    for (int i = 0; i < kWorkers; ++i) {
         const int page = i % 2;
         const double y = 0.05 + 0.05 * i;
-        futures.append(QtConcurrent::run([&pdf, page, y] {
-            return pdf.renderRegionPng(page, 0.05, y, 0.7, 0.25, 320);
-        }));
+        threads.emplace_back([&pdf, &results, i, page, y] {
+            results[size_t(i)] = pdf.renderRegionPng(page, 0.05, y, 0.7, 0.25, 320);
+        });
     }
-    for (auto &f : futures) {
-        const QByteArray bytes = f.result();
+    for (auto &t : threads)
+        t.join();
+    for (const QByteArray &bytes : results) {
         QVERIFY(!bytes.isEmpty());
         QVERIFY(!QImage::fromData(bytes, "PNG").isNull());
     }

@@ -2,6 +2,7 @@
 #include "audio/sherpaonnx.h"
 #include "audio/speech.h"
 #include "formats/audiopcm.h"
+#include "formats/tsanhandoff.h"
 
 #include <QFile>
 
@@ -74,13 +75,10 @@ struct Job {
 // Anything for the main thread goes there, and only if the reply still wants it.
 template <typename Fn>
 void post(const Job &job, Fn fn) {
-    QMetaObject::invokeMethod(
-        qApp,
-        [reply = job.reply, fn] {
-            if (reply)
-                fn(reply.data());
-        },
-        Qt::QueuedConnection);
+    Clothbound::invokeQueued(qApp, [reply = job.reply, fn = std::move(fn)]() mutable {
+        if (reply)
+            fn(reply.data());
+    });
 }
 }
 
@@ -129,13 +127,10 @@ public:
             const qint64 ms = clock.elapsed();
             if (seconds > 0.5 && ms > 0) {
                 const double speed = seconds / (ms / 1000.0);
-                QMetaObject::invokeMethod(
-                    qApp,
-                    [owner = job.owner, key = job.model.key, speed] {
-                        if (owner)
-                            owner->noteSpeed(key, speed);
-                    },
-                    Qt::QueuedConnection);
+                Clothbound::invokeQueued(qApp, [owner = job.owner, key = job.model.key, speed] {
+                    if (owner)
+                        owner->noteSpeed(key, speed);
+                });
             }
             samples = Speech::resample(samples, engineRate, outputRate);
             // 2 ms raised-cosine micro-fade-out over the last ~48 samples before
@@ -370,7 +365,7 @@ LocalSpeech::LocalSpeech(VoicePacks *packs, QObject *parent, Engines engines) : 
     connect(&m_idleTimer, &QTimer::timeout, this, [this] {
         flushSpeeds();
         if (m_activeJobs == 0 && m_thread.isRunning())
-            QMetaObject::invokeMethod(m_worker, [worker = m_worker] { worker->unload(false); }, Qt::QueuedConnection);
+            Clothbound::invokeQueued(m_worker, [worker = m_worker] { worker->unload(false); });
     });
     m_speedSaveTimer.setSingleShot(true);
     m_speedSaveTimer.setInterval(speedSaveDelayMs);
@@ -403,8 +398,7 @@ void LocalSpeech::unloadEngine() {
         if (QThread::currentThread() == m_worker->thread()) {
             m_worker->unload(true);
         } else {
-            QMetaObject::invokeMethod(
-                m_worker, [worker = m_worker] { worker->unload(true); }, Qt::BlockingQueuedConnection);
+            Clothbound::invokeBlockingQueued(m_worker, [worker = m_worker] { worker->unload(true); });
         }
     }
 }
@@ -464,8 +458,8 @@ Ai::Reply *LocalSpeech::synthesize(const Ai::SpeechRequest &request) {
     };
     connect(reply, &Ai::Reply::finished, this, done);
     connect(reply, &QObject::destroyed, this, done);
-    const Job job{reply, this, stop, *model, m_packs->engineLibrary(), sentences};
-    QMetaObject::invokeMethod(m_worker, [worker = m_worker, job] { worker->run(job); }, Qt::QueuedConnection);
+    Job job{reply, this, std::move(stop), *model, m_packs->engineLibrary(), std::move(sentences)};
+    Clothbound::invokeQueued(m_worker, [worker = m_worker, job = std::move(job)] { worker->run(job); });
     return reply;
 }
 

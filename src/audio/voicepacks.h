@@ -1,7 +1,6 @@
 #pragma once
 
 #include <QByteArray>
-#include <QFuture>
 #include <QHash>
 #include <QList>
 #include <QObject>
@@ -10,7 +9,10 @@
 #include <QStringList>
 #include <QUrl>
 #include <QVariantList>
+#include <atomic>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <optional>
 
 class QFile;
@@ -202,9 +204,22 @@ private:
     QString m_problem;
     double m_megabytes = 0;
     QHash<QString, double> m_packMegabytes;
-    QList<QFuture<QHash<QString, double>>> m_measureFutures;
+    struct BackgroundTaskGuard {
+        VoicePacks *owner;
+        QPointer<VoicePacks> &guard;
+        ~BackgroundTaskGuard() {
+            guard.clear();
+            std::lock_guard<std::mutex> lock(owner->m_taskMutex);
+            if (--owner->m_activeTasks == 0)
+                owner->m_taskCv.notify_all();
+        }
+    };
+
     quint64 m_measureGeneration = 0;
     QStringList m_pendingTrash;
-    QList<QFuture<void>> m_trashFutures;
-    QList<QFuture<QByteArray>> m_hashFutures;
+    bool m_trashRunning = false;
+    std::shared_ptr<std::atomic<bool>> m_cancelled = std::make_shared<std::atomic<bool>>(false);
+    std::mutex m_taskMutex;
+    std::condition_variable m_taskCv;
+    int m_activeTasks = 0;
 };

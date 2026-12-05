@@ -7,11 +7,11 @@
 #include <QImage>
 #include <QJsonArray>
 #include <QRectF>
-#include <QRecursiveMutex>
 #include <QString>
 #include <QStringList>
 #include <QUrl>
 #include <memory>
+#include <mutex>
 
 class QPdfDocument;
 
@@ -106,7 +106,7 @@ private:
 
     QString m_path;
     QString m_error;
-    mutable QRecursiveMutex m_mutex;
+    mutable std::recursive_mutex m_mutex;
     std::unique_ptr<QPdfDocument> m_document;
     mutable bool m_peopleSplit = false;
     mutable QStringList m_authors, m_editors;
