@@ -10,6 +10,7 @@
 #include <QVector>
 #include <atomic>
 #include <memory>
+#include <mutex>
 
 class ClothboundTests : public QObject {
     Q_OBJECT
@@ -26,10 +27,32 @@ private:
     static void fakeInstall(const QString &root, const QString &dir);
     static SpeechBlock block(qint64 start, const QString &text, const QString &kind = "text");
 
+    struct SpokenLog {
+        mutable std::mutex mutex;
+        QStringList list;
+
+        void append(const QString &text) {
+            std::lock_guard<std::mutex> lock(mutex);
+            list.append(text);
+        }
+        qsizetype size() const {
+            std::lock_guard<std::mutex> lock(mutex);
+            return list.size();
+        }
+        void clear() {
+            std::lock_guard<std::mutex> lock(mutex);
+            list.clear();
+        }
+        QStringList snapshot() const {
+            std::lock_guard<std::mutex> lock(mutex);
+            return list;
+        }
+    };
+
     // An engine that makes a tone: half a second per sentence at 16 kHz.
     class ToneEngine : public TtsEngine {
     public:
-        std::shared_ptr<QStringList> spoken = std::make_shared<QStringList>();
+        std::shared_ptr<SpokenLog> spoken = std::make_shared<SpokenLog>();
         QString prepare(const VoicePacks::Model &) override { return {}; }
         int sampleRate() const override { return 16000; }
         QVector<float> speak(const QString &text, int, const std::atomic_bool &stop) override;

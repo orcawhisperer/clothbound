@@ -664,7 +664,7 @@ void ClothboundTests::builtinVoicesSpeakASentenceAtATime() {
     VoicePacks packs(dir.filePath("voices"), nullptr, "aarch64", packsManifest("http://x"));
     fakeInstall(dir.filePath("voices"), "engine-arm");
     fakeInstall(dir.filePath("voices"), "kokoro-fp32");
-    auto engine = std::make_shared<QStringList>();
+    auto engine = std::make_shared<SpokenLog>();
     LocalSpeech local(&packs, nullptr, [engine](const QString &) {
         auto tone = std::make_unique<ToneEngine>();
         tone->spoken = engine;
@@ -682,7 +682,7 @@ void ClothboundTests::builtinVoicesSpeakASentenceAtATime() {
     QTRY_VERIFY(reply->isFinished());
     QVERIFY(!reply->error());
     QCOMPARE(audio.count(), 3);
-    QCOMPARE(*engine, QStringList({"One.", "Two.", "Three."}));
+    QCOMPARE(engine->snapshot(), QStringList({"One.", "Two.", "Three."}));
     // Each sentence: half a second at 24 kHz, and a beat after it (a
     // longer one at the end); its end is where the next begins.
     const QList<qint64> ends = reply->boundaries();
@@ -1405,7 +1405,7 @@ void ClothboundTests::audioCacheConcurrentWritesAndCorruptDecodeEviction() {
     VoicePacks packs(dir.filePath("voices"), nullptr, "aarch64", packsManifest("http://x"));
     fakeInstall(dir.filePath("voices"), "engine-arm");
     fakeInstall(dir.filePath("voices"), "kokoro-fp32");
-    auto spoken = std::make_shared<QStringList>();
+    auto spoken = std::make_shared<SpokenLog>();
     LocalSpeech local(&packs, nullptr, [spoken](const QString &) {
         auto tone = std::make_unique<ToneEngine>();
         tone->spoken = spoken;

@@ -105,7 +105,8 @@ SpeechBlock ClothboundTests::block(qint64 start, const QString &text, const QStr
 }
 
 QVector<float> ClothboundTests::ToneEngine::speak(const QString &text, int, const std::atomic_bool &stop) {
-    spoken->append(text);
+    if (spoken)
+        spoken->append(text);
     if (text.contains("slowly"))
         QThread::msleep(400);
     if (stop)
