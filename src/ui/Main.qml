@@ -327,6 +327,8 @@ ApplicationWindow {
             Qt.callLater(flushPendingReaderActions)
     }
     function flushPendingReaderActions() {
+        if (!readerLoader)
+            return
         const rdr = readerLoader.loadedReader
         if (!AppReader.open || !rdr)
             return
@@ -419,7 +421,7 @@ ApplicationWindow {
         rdr.goTo(place)
     }
     function flushPendingJump() {
-        if (!pendingJump || !AppReader.open || AppReader.bookId !== pendingJump.bookId || !readerLoader.loadedReader)
+        if (!readerLoader || !pendingJump || !AppReader.open || AppReader.bookId !== pendingJump.bookId || !readerLoader.loadedReader)
             return
         const target = pendingJump
         pendingJump = null
@@ -495,7 +497,7 @@ ApplicationWindow {
             if (actionId === "search-book") {
                 rdr.searchBar.show()
             } else if (actionId === "go-to") {
-                Qt.callLater(() => { if (readerLoader.loadedReader) readerLoader.loadedReader.pageKey("g", 0) })
+                Qt.callLater(() => { if (readerLoader && readerLoader.loadedReader) readerLoader.loadedReader.pageKey("g", 0) })
             } else if (actionId === "contents") {
                 rdr.showContents()
             } else if (actionId === "appearance") {
@@ -861,7 +863,7 @@ ApplicationWindow {
                 onDefaultSleepChanged: win.applyDefaultSleep()
                 onClosed: {
                     Qt.callLater(() => {
-                        if (!settingsView.open)
+                        if (settingsView && !settingsView.open)
                             settingsView.requestedOpen = false
                     })
                     if (win.readerOpen && readerLoader.loadedReader)
@@ -907,7 +909,7 @@ ApplicationWindow {
                 onShowIntelligence: win.showAiSettings()
                 onClosed: {
                     Qt.callLater(() => {
-                        if (!welcome.open)
+                        if (welcome && !welcome.open)
                             welcome.requestedOpen = false
                     })
                     if (win.readerOpen && readerLoader.loadedReader)
@@ -961,7 +963,7 @@ ApplicationWindow {
                 onAskCompanion: (question) => win.askCompanion(question)
                 onClosed: {
                     Qt.callLater(() => {
-                        if (!commandPalette.open)
+                        if (commandPalette && !commandPalette.open)
                             commandPalette.requestedOpen = false
                     })
                     if (win.readerOpen && readerLoader.loadedReader)

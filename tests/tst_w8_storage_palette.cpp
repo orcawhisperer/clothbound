@@ -14,7 +14,6 @@
 #include "app/translator.h"
 #include "audio/audiocache.h"
 #include "audio/narration.h"
-#include "audio/speechplayer.h"
 #include "formats/bookscheme.h"
 #include "formats/coverprovider.h"
 #include "library/library.h"
@@ -785,7 +784,6 @@ private slots:
         AiServices ai(&gemini, &keys, library.database().connectionName());
         AudioCache audioCache(dir.filePath(QStringLiteral("audio")), library.database().connectionName());
         Narration narration(&ai, &audioCache, &reader, &library);
-        narration.m_player->setHeadless(true);
         Companion companion(&ai, &reader, library.database().connectionName());
         Illustrator illustrator(&ai, &reader, library.database().connectionName(), dir.filePath(QStringLiteral("pics")));
         LocalSetup localSetup(&ai);

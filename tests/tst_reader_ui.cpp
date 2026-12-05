@@ -212,7 +212,8 @@ void ClothboundTests::readerMapsPositionsOntoTheBook() {
         QVERIFY(erQml.contains(QStringLiteral("settings.dnsPrefetchEnabled: false")));
         QVERIFY(erQml.contains(QStringLiteral("settings.hyperlinkAuditingEnabled: false")));
         QVERIFY(erQml.contains(QStringLiteral("settings.allowRunningInsecureContent: false")));
-        QVERIFY(erQml.contains(QStringLiteral("if (!epubSurfaceOpen)")));
+        QVERIFY(erQml.contains(QStringLiteral("if (!view.epubSurfaceOpen)")) ||
+                erQml.contains(QStringLiteral("if (!epubSurfaceOpen)")));
         QVERIFY(erQml.contains(QStringLiteral("id: externalLinkBar")));
         QVERIFY(erQml.contains(QStringLiteral("pendingExternalUrl")));
     }

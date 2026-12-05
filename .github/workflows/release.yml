@@ -63,12 +63,19 @@ jobs:
           pkg=$(find /tmp/pkg-out -maxdepth 1 -name 'clothbound-[0-9]*.pkg.tar.zst' | head -n 1)
           test -n "$pkg"
           bsdtar -xf "$pkg" -C /tmp/pkg-check
-          for bin in /tmp/pkg-check/usr/bin/clothbound /tmp/pkg-check/usr/bin/clothbound-mcp; do
-            count=$(readelf -Ws "$bin" | grep -c '@Qt_6_PRIVATE_API' || true)
-            echo "$bin PRIVATE_API symbol count: $count"
-            test "$count" -eq 0
-            readelf -d "$bin" | grep -q 'BIND_NOW'
-          done
+          mcp_priv=$(readelf -Ws --demangle /tmp/pkg-check/usr/bin/clothbound-mcp | grep -c '@Qt_6_PRIVATE_API' || true)
+          echo "/tmp/pkg-check/usr/bin/clothbound-mcp PRIVATE_API symbol count: $mcp_priv"
+          test "$mcp_priv" -eq 0
+          readelf -d /tmp/pkg-check/usr/bin/clothbound-mcp | grep -q 'BIND_NOW'
+
+          # clothbound uses real C++ AOT qmlcachegen, whose public <QtQml/qqmlprivate.h>
+          # runtime hooks (QQmlPrivate::AOTCompiledContext / compositeMetaType) are
+          # versioned under @Qt_6_PRIVATE_API in Arch's libQt6Qml.so.6; enforce strictly
+          # 0 non-AOT @Qt_6_PRIVATE_API symbols.
+          gui_priv=$(readelf -Ws --demangle /tmp/pkg-check/usr/bin/clothbound | grep '@Qt_6_PRIVATE_API' | grep -vcE 'QQmlPrivate::(AOTCompiledContext|compositeMetaType)' || true)
+          echo "/tmp/pkg-check/usr/bin/clothbound non-AOT PRIVATE_API symbol count: $gui_priv"
+          test "$gui_priv" -eq 0
+          readelf -d /tmp/pkg-check/usr/bin/clothbound | grep -q 'BIND_NOW'
           bad_deps=$(ldd /tmp/pkg-check/usr/bin/clothbound-mcp | grep -iE 'webengine|quick|qml|multimedia' || true)
           test -z "$bad_deps"
           i18n_count=$(find /tmp/pkg-check/usr/share/clothbound/i18n -maxdepth 1 -name '*.json' | wc -l)

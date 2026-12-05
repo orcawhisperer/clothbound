@@ -29,9 +29,10 @@ T.Menu {
     }
 
     contentItem: ListView {
+        id: menuList
         implicitHeight: contentHeight
         model: control.contentModel
-        interactive: control.Window.window ? contentHeight + control.topPadding + control.bottomPadding > control.height : false
+        interactive: menuList.Window.window ? menuList.contentHeight + control.topPadding + control.bottomPadding > control.height : false
         clip: true
         currentIndex: control.currentIndex
         T.ScrollIndicator.vertical: ScrollIndicator {}
