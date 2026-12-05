@@ -398,11 +398,14 @@ protected:
     // Mirrors EpubReader.qml's tightened onNavigationRequested policy verbatim.
     bool acceptNavigationRequest(const QUrl &url, NavigationType type, bool isMainFrame) override {
         const QString u = url.toString();
-        if (type == NavigationTypeLinkClicked || type == NavigationTypeFormSubmitted)
+        if (type == NavigationTypeFormSubmitted)
             return false;
-        if (isMainFrame)
+        if (isMainFrame) {
+            if (type == NavigationTypeLinkClicked)
+                return false;
             return u == QLatin1String("clothbound://local/app/reader.html") ||
                    u.startsWith(QLatin1String("clothbound://local/app/reader.html?"));
+        }
         if (u.startsWith(QLatin1String("clothbound://local/book/")))
             return true;
         if (!isMainFrame && (u == QLatin1String("about:blank") || u == QLatin1String("about:srcdoc")))

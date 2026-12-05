@@ -1744,10 +1744,10 @@ FocusScope {
             onNewWindowRequested: (request) => {}
             onNavigationRequested: (request) => {
                 const u = request.url.toString()
-                if (request.navigationType === WebEngineNavigationRequest.LinkClickedNavigation
-                    || request.navigationType === WebEngineNavigationRequest.FormSubmittedNavigation) { request.reject(); return }
+                if (request.navigationType === WebEngineNavigationRequest.FormSubmittedNavigation) { request.reject(); return }
                 if (request.isMainFrame) {
-                    if (u !== "clothbound://local/app/reader.html")
+                    if (request.navigationType === WebEngineNavigationRequest.LinkClickedNavigation
+                        || u !== "clothbound://local/app/reader.html")
                         request.reject()
                     return
                 }
