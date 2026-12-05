@@ -370,6 +370,16 @@ qt_add_qml_module(clothbound_core_qml
         src/app/qmlsingletons.h
         src/app/qmlsingletons.cpp
 )
+target_include_directories(clothbound_core_qml
+    PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/ai"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/app"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/audio"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/formats"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/library"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/online"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/reader"
+)
 target_link_libraries(clothbound_core_qml
     PUBLIC
         clothbound_app
@@ -423,6 +433,11 @@ qt_add_qml_module(clothbound_style
     QML_FILES ${CLOTHBOUND_STYLE_QML_FILES}
 )
 add_dependencies(clothbound_style clothbound_core_qml)
+target_include_directories(clothbound_style
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/app"
+)
 target_link_libraries(clothbound_style PRIVATE Qt6::Quick Qt6::QuickControls2)
 
 # ---------------------------------------------------------------------------
