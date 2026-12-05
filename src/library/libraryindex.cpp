@@ -395,8 +395,12 @@ void LibraryIndex::update(const QList<Source> &books) {
 
     // Publish authoritative allowed book state BEFORE deleting removed rows so
     // any in-flight worker checking inside BEGIN IMMEDIATE cannot commit a zombie.
+    // Also record any previously-allowed or currently-active book IDs dropped
+    // from `books` so we still acquire BEGIN IMMEDIATE and purge them even if a
+    // worker passed canCommit() right before this swap and committed afterward.
     QSet<int> listed;
     listed.reserve(books.size());
+    QSet<int> removedIdSet;
     {
         QHash<int, QPair<qint64, QString>> allowed;
         allowed.reserve(books.size());
@@ -405,8 +409,14 @@ void LibraryIndex::update(const QList<Source> &books) {
             allowed.insert(book.id, {book.mtime, book.path});
         }
         std::lock_guard<std::mutex> lock(m_worker->guardMutex);
+        for (auto it = m_worker->allowedBooks.cbegin(); it != m_worker->allowedBooks.cend(); ++it) {
+            if (!listed.contains(it.key()))
+                removedIdSet.insert(it.key());
+        }
         m_worker->allowedBooks = std::move(allowed);
     }
+    if (m_activeBookId > 0 && !listed.contains(m_activeBookId))
+        removedIdSet.insert(m_activeBookId);
 
     // If a non-blocking rebuild wipe is still in flight on the worker pool,
     // wait for it to finish; its completion callback will re-invoke update(m_last).
@@ -462,18 +472,20 @@ void LibraryIndex::update(const QList<Source> &books) {
             have.insert(q.value(0).toInt(), {q.value(1).toLongLong(), q.value(2).toString()});
     }
     // Books gone from the library leave the index in a single batched transaction.
-    QList<int> removedIds;
+    // Unioning previously-allowed/active IDs guarantees BEGIN IMMEDIATE waits
+    // for any worker that passed canCommit() just prior to our guard swap and
+    // deletes its freshly committed rows immediately.
     for (auto it = have.cbegin(); it != have.cend(); ++it) {
         if (!listed.contains(it.key()))
-            removedIds.append(it.key());
+            removedIdSet.insert(it.key());
     }
-    if (!removedIds.isEmpty()) {
+    if (!removedIdSet.isEmpty()) {
         ScopedTransaction tx(db);
         if (tx.isActive()) {
             bool ok = true;
             QSqlQuery delIndexed(db);
             delIndexed.prepare(QStringLiteral("DELETE FROM indexed WHERE book = ?"));
-            for (const int removedId : std::as_const(removedIds)) {
+            for (const int removedId : std::as_const(removedIdSet)) {
                 if (!deleteBookChapters(db, removedId)) {
                     ok = false;
                     break;
