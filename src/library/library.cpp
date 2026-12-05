@@ -1,13 +1,14 @@
 #include "library/library.h"
 
-#include "formats/tsanhandoff.h"
-#include "library/libraryindex.h"
 #include "library/librarymodel.h"
 #include "library/libraryschema.h"
+#include "library/palettesearch.h"
 #include "library/readingtelemetry.h"
 #include "library/scanner.h"
 
+#include <QBuffer>
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDBusPendingCall>
@@ -16,13 +17,18 @@
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
+#include <QImage>
+#include <QImageIOHandler>
+#include <QImageReader>
+#include <QImageWriter>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QMetaObject>
 #include <QMutex>
 #include <QMutexLocker>
-#include <QRegularExpression>
+#include <QPainter>
+#include <QSaveFile>
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QStandardPaths>
@@ -30,8 +36,14 @@
 #include <QUuid>
 #include <algorithm>
 #include <cmath>
+#include <mutex>
 
 namespace {
+constexpr int kMaxCustomCoverInputDim = 16384;
+constexpr qint64 kMaxCustomCoverInputPixels = 40ll * 1024 * 1024;
+constexpr int kMaxCustomCoverOutputW = 1200;
+constexpr int kMaxCustomCoverOutputH = 1600;
+
 qint64 now() { return QDateTime::currentSecsSinceEpoch(); }
 
 bool isUnder(const QString &path, const QString &folder) {
@@ -53,147 +65,6 @@ QList<Library *> &liveLibraries() {
     static QList<Library *> instances;
     return instances;
 }
-
-// Matches CommandPalette.qml's norm(): NFD decomposition, strip combining
-// diacritic marks, lowercase. Pure & thread-safe.
-QString normalizePaletteText(const QString &text) {
-    if (text.isEmpty())
-        return {};
-    const QString decomposed = text.normalized(QString::NormalizationForm_D);
-    QString out;
-    out.reserve(decomposed.size());
-    for (const QChar c : decomposed) {
-        if (c.category() != QChar::Mark_NonSpacing)
-            out.append(c);
-    }
-    return out.toLower();
-}
-
-// Matches CommandPalette.qml's fuzzyScoreNormalized() scoring contract.
-double fuzzyScorePalette(const QString &q, const QStringList &tokens, const QString &p, const QString &s,
-                         const QString &full) {
-    if (q.isEmpty())
-        return 1.0;
-
-    const qsizetype pIdx = p.indexOf(q);
-    if (pIdx == 0)
-        return 1000.0 - double(p.size()) * 0.2;
-    if (pIdx > 0) {
-        const QChar prev = p.at(pIdx - 1);
-        const bool boundary = prev == QLatin1Char(' ') || prev == QLatin1Char(':') || prev == QLatin1Char('-');
-        return (boundary ? 860.0 : 720.0) - double(pIdx);
-    }
-    const qsizetype sIdx = s.indexOf(q);
-    if (sIdx >= 0)
-        return (sIdx == 0 ? 640.0 : 540.0) - double(sIdx) * 0.5;
-
-    if (tokens.size() > 1) {
-        double tokenScore = 0.0;
-        bool allHit = true;
-        for (const QString &tok : tokens) {
-            const qsizetype tp = p.indexOf(tok);
-            const qsizetype ts = s.indexOf(tok);
-            if (tp >= 0)
-                tokenScore += (tp == 0 ? 180.0 : 120.0);
-            else if (ts >= 0)
-                tokenScore += 70.0;
-            else {
-                allHit = false;
-                break;
-            }
-        }
-        if (allHit)
-            return 320.0 + tokenScore;
-    }
-
-    qsizetype qi = 0;
-    double score = 0.0;
-    int consecutive = 0;
-    for (qsizetype i = 0; i < full.size() && qi < q.size(); ++i) {
-        if (full.at(i) == q.at(qi)) {
-            const bool isStart = i == 0 || full.at(i - 1) == QLatin1Char(' ') || full.at(i - 1) == QLatin1Char(':');
-            consecutive += 1;
-            score += (i < p.size() ? 16.0 : 8.0) + double(consecutive) * 6.0 + (isStart ? 24.0 : 0.0);
-            qi += 1;
-        } else {
-            consecutive = 0;
-        }
-    }
-    return qi == q.size() ? score : -1.0;
-}
-
-// Per-worker-call strictly read-only SQLite connection closed & removed via RAII.
-struct ReadOnlySqlConnection {
-    QString name;
-    QSqlDatabase db;
-    bool open = false;
-
-    explicit ReadOnlySqlConnection(const QString &dbPath)
-        : name(QStringLiteral("palette-ro-") + QUuid::createUuid().toString(QUuid::WithoutBraces)) {
-        if (dbPath.isEmpty() || !QFileInfo::exists(dbPath))
-            return;
-        const QFileInfo dbInfo(dbPath);
-        const QFileInfo dirInfo(dbInfo.absolutePath());
-        const QFileInfo walInfo(dbPath + QStringLiteral("-wal"));
-        const bool hasWalData = walInfo.exists() && walInfo.size() > 0;
-        const auto writeBits = QFileDevice::WriteOwner | QFileDevice::WriteGroup | QFileDevice::WriteOther;
-        const bool lockedReadOnly = ((dbInfo.permissions() & writeBits) == 0) ||
-                                    ((dirInfo.permissions() & writeBits) == 0);
-        auto tryImmutable = [&]() -> bool {
-            const QString absPath = dbInfo.absoluteFilePath();
-            const QString uri = QStringLiteral("file:") + QString::fromUtf8(QUrl::toPercentEncoding(absPath, "/:")) +
-                                QStringLiteral("?mode=ro&immutable=1");
-            db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), name);
-            db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_URI;QSQLITE_OPEN_READONLY"));
-            db.setDatabaseName(uri);
-            return db.open() && configureReadOnly(db);
-        };
-        if (lockedReadOnly && !hasWalData && tryImmutable()) {
-            open = true;
-            return;
-        }
-        if (lockedReadOnly && !hasWalData)
-            close();
-        db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), name);
-        db.setDatabaseName(dbPath);
-        db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
-        bool ready = db.open() && configureReadOnly(db);
-        bool readable = false;
-        if (ready) {
-            QSqlQuery probe(db);
-            readable = probe.exec(QStringLiteral("PRAGMA user_version")) && probe.next();
-        }
-        if ((!ready || !readable) && !hasWalData) {
-            close();
-            ready = tryImmutable();
-            readable = ready;
-        }
-        open = ready && readable;
-        if (!open)
-            close();
-    }
-
-    ~ReadOnlySqlConnection() { close(); }
-    ReadOnlySqlConnection(const ReadOnlySqlConnection &) = delete;
-    ReadOnlySqlConnection &operator=(const ReadOnlySqlConnection &) = delete;
-
-private:
-    static bool configureReadOnly(QSqlDatabase &database) {
-        QSqlQuery pragma(database);
-        pragma.exec(QStringLiteral("PRAGMA busy_timeout=1500"));
-        pragma.exec(QStringLiteral("PRAGMA query_only=ON"));
-        pragma.exec(QStringLiteral("PRAGMA temp_store=MEMORY"));
-        return true;
-    }
-
-    void close() {
-        if (db.isOpen())
-            db.close();
-        db = QSqlDatabase();
-        if (QSqlDatabase::contains(name))
-            QSqlDatabase::removeDatabase(name);
-    }
-};
 }  // namespace
 
 QString BookRecord::editionLine() const {
@@ -214,8 +85,9 @@ Library::Library(const QString &dataDirectory, const QString &cacheDirectory, QO
       m_cacheDirectory(cacheDirectory.isEmpty() ? QStandardPaths::writableLocation(QStandardPaths::CacheLocation)
                                                 : cacheDirectory),
       m_coverDirectory(m_cacheDirectory + QStringLiteral("/covers")),
-      m_connection(QStringLiteral("library-") + QUuid::createUuid().toString(QUuid::WithoutBraces)) {
-    m_palettePool.setMaxThreadCount(qBound(1, QThread::idealThreadCount() / 2, 2));
+      m_connection(QStringLiteral("library-") + QUuid::createUuid().toString(QUuid::WithoutBraces)),
+      m_palette(std::make_unique<PaletteSearchService>()) {
+    connect(m_palette.get(), &PaletteSearchService::searchReady, this, &Library::paletteSearchReady);
     {
         QMutexLocker lock(&liveLibrariesMutex());
         liveLibraries().append(this);
@@ -260,10 +132,7 @@ Library::Library(const QString &dataDirectory, const QString &cacheDirectory, QO
 }
 
 Library::~Library() {
-    m_paletteShuttingDown.store(true, std::memory_order_release);
-    m_paletteGeneration.fetch_add(1, std::memory_order_acq_rel);
-    m_palettePool.clear();
-    m_palettePool.waitForDone();
+    m_palette.reset();
     {
         QMutexLocker lock(&liveLibrariesMutex());
         liveLibraries().removeOne(this);
@@ -311,6 +180,10 @@ bool Library::openDatabase(const QString &dbPath, bool readOnly) {
     m_pathToId = std::move(snap.pathToId);
     m_fingerprints = std::move(snap.fingerprints);
     m_fingerprintToIds = std::move(snap.fingerprintToIds);
+    m_overrides = std::move(snap.overrides);
+    m_positionUpdatedAt.clear();
+    m_finishedUpdatedAt.clear();
+    m_wantUpdatedAt.clear();
     m_collections = std::move(snap.collections);
     m_collectionBooks = std::move(snap.collectionBooks);
     m_bookCollections = std::move(snap.bookCollections);
@@ -419,6 +292,24 @@ void Library::adjustHighlightCount(int bookId, int delta) {
         m_highlightCounts.remove(bookId);
     else
         m_highlightCounts.insert(bookId, next);
+}
+
+void Library::refreshHighlightCounts() {
+    Q_ASSERT(QThread::currentThread() == thread());
+    LibrarySchema::loadHighlightCounts(database(), m_highlightCounts);
+}
+
+QList<int> Library::bookIdsForFingerprint(const QString &fingerprint) const {
+    Q_ASSERT(QThread::currentThread() == thread());
+    if (fingerprint.isEmpty())
+        return {};
+    QList<int> ids;
+    for (auto it = m_fingerprintToIds.constFind(fingerprint);
+         it != m_fingerprintToIds.cend() && it.key() == fingerprint; ++it) {
+        ids.append(it.value());
+    }
+    std::sort(ids.begin(), ids.end());
+    return ids;
 }
 
 bool Library::isArticleRecord(const BookRecord &record) const {
@@ -832,22 +723,26 @@ void Library::applyStaged(const QList<StagedBook> &staged) {
         Q_ASSERT(entry.record.id > 0);
         if (!entry.oldPath.isEmpty() && entry.oldPath != entry.record.path)
             m_pathToId.remove(entry.oldPath);
-        m_books.insert(entry.record.id, entry.record);
-        m_pathToId.insert(entry.record.path, entry.record.id);
+        BookRecord effective = entry.record;
+        const auto ovIt = m_overrides.constFind(effective.id);
+        if (ovIt != m_overrides.cend() && !ovIt->isEmpty())
+            LibrarySchema::applyBookOverride(effective, *ovIt);
+        m_books.insert(effective.id, effective);
+        m_pathToId.insert(effective.path, effective.id);
         if (!entry.fingerprint.isEmpty()) {
-            const QString prevFp = m_fingerprints.value(entry.record.id);
+            const QString prevFp = m_fingerprints.value(effective.id);
             if (!prevFp.isEmpty() && prevFp != entry.fingerprint)
-                m_fingerprintToIds.remove(prevFp, entry.record.id);
-            m_fingerprints.insert(entry.record.id, entry.fingerprint);
-            if (!m_fingerprintToIds.contains(entry.fingerprint, entry.record.id))
-                m_fingerprintToIds.insert(entry.fingerprint, entry.record.id);
+                m_fingerprintToIds.remove(prevFp, effective.id);
+            m_fingerprints.insert(effective.id, entry.fingerprint);
+            if (!m_fingerprintToIds.contains(entry.fingerprint, effective.id))
+                m_fingerprintToIds.insert(entry.fingerprint, effective.id);
         }
-        const bool isArt = isArticleRecord(entry.record);
-        if (isArt && !m_articles.contains(entry.record.id)) {
-            m_articles.insert(entry.record.id);
+        const bool isArt = isArticleRecord(effective);
+        if (isArt && !m_articles.contains(effective.id)) {
+            m_articles.insert(effective.id);
             articlesChanged = true;
-        } else if (!isArt && m_articles.contains(entry.record.id)) {
-            m_articles.remove(entry.record.id);
+        } else if (!isArt && m_articles.contains(effective.id)) {
+            m_articles.remove(effective.id);
             articlesChanged = true;
         }
         entry.updated ? ++m_updated : ++m_added;
@@ -904,7 +799,7 @@ void Library::flushPending() {
         if (colId > 0 && m_collections.contains(colId))
             batchCollectionLinks.append({entry.record.id, colId});
         if (!entry.updated || colId > 0)
-            m_importBatch.record(entry.record.id, entry.record.title, colId);
+            m_importBatch.record(entry.record.id, m_books.value(entry.record.id, entry.record).title, colId);
     }
     if (!batchCollectionLinks.isEmpty())
         addBooksToCollectionBatch(batchCollectionLinks);
@@ -1012,6 +907,7 @@ QVariantMap Library::toMap(const BookRecord &r) const {
         {"sourceUrl", m_sourceUrls.value(r.id)},
         {"chapterTitle", chapterTitle},
         {"snippet", snippet},
+        {"hasMetadataOverride", m_overrides.contains(r.id)},
     };
 }
 
@@ -1042,11 +938,14 @@ void Library::setWantToRead(int id, bool want) {
     Q_ASSERT(QThread::currentThread() == thread());
     if (rejectIfReadOnly() || !m_books.contains(id) || (m_books[id].wantAt > 0) == want)
         return;
-    const qint64 when = want ? now() : 0;
+    const qint64 stamp = now();
+    const qint64 when = want ? stamp : 0;
     QSqlDatabase db = database();
     if (!LibrarySchema::setBookIntColumn(db, id, "want_at", when, &m_error))
         return;
+    LibrarySchema::writeBookSetting(db, id, QStringLiteral("sync_want_updated_at"), QString::number(stamp));
     m_books[id].wantAt = when;
+    m_wantUpdatedAt.insert(id, stamp);
     emit bookChanged(id);
     changed(false, false);
 }
@@ -1335,11 +1234,14 @@ void Library::setFinished(int id, bool finished) {
     Q_ASSERT(QThread::currentThread() == thread());
     if (rejectIfReadOnly() || !m_books.contains(id))
         return;
-    const qint64 when = finished ? now() : 0;
+    const qint64 stamp = now();
+    const qint64 when = finished ? stamp : 0;
     QSqlDatabase db = database();
     if (!LibrarySchema::setBookIntColumn(db, id, "finished_at", when, &m_error))
         return;
+    LibrarySchema::writeBookSetting(db, id, QStringLiteral("sync_finished_updated_at"), QString::number(stamp));
     m_books[id].finishedAt = when;
+    m_finishedUpdatedAt.insert(id, stamp);
     emit bookChanged(id);
     changed();
 }
@@ -1383,11 +1285,288 @@ QString Library::coverUrl(int id) const {
     const BookRecord record = m_books.value(id);
     if (record.cover.isEmpty())
         return {};
-    QString url = QUrl::fromLocalFile(m_coverDirectory + QLatin1Char('/') + record.cover).toString() +
-                  QStringLiteral("?v=") + QString::number(record.mtime);
-    if (!record.path.isEmpty())
+    QString coverPath;
+    qint64 version = record.mtime;
+    bool isCustom = false;
+    if (record.cover.startsWith(QLatin1String("custom_covers/"))) {
+        coverPath = m_dataDirectory + QLatin1Char('/') + record.cover;
+        isCustom = true;
+    } else if (QDir::isAbsolutePath(record.cover)) {
+        coverPath = record.cover;
+        isCustom = true;
+    } else {
+        coverPath = m_coverDirectory + QLatin1Char('/') + record.cover;
+    }
+    if (isCustom) {
+        const auto ovIt = m_overrides.constFind(id);
+        if (ovIt != m_overrides.cend() && ovIt->updatedAt > 0)
+            version = ovIt->updatedAt;
+    }
+    QString url = QUrl::fromLocalFile(coverPath).toString() + QStringLiteral("?v=") + QString::number(version);
+    if (!isCustom && !record.path.isEmpty())
         url += QStringLiteral("&book=") + QString::fromLatin1(QUrl::toPercentEncoding(record.path));
     return url;
+}
+
+bool Library::hasMetadataOverride(int bookId) const {
+    Q_ASSERT(QThread::currentThread() == thread());
+    const auto it = m_overrides.constFind(bookId);
+    return it != m_overrides.cend() && !it->isEmpty();
+}
+
+void Library::removeCustomCoverFileIfOwned(const QString &relOrAbsCover) const {
+    if (!relOrAbsCover.startsWith(QLatin1String("custom_covers/")))
+        return;
+    const QString fullPath = m_dataDirectory + QLatin1Char('/') + relOrAbsCover;
+    const QString customDir = QDir::cleanPath(m_dataDirectory + QStringLiteral("/custom_covers"));
+    if (isUnder(QDir::cleanPath(fullPath), customDir))
+        QFile::remove(fullPath);
+}
+
+bool Library::commitBookOverride(int bookId, const BookOverride &ov, const QString &oldCustomCover) {
+    Q_ASSERT(QThread::currentThread() == thread());
+    if (rejectIfReadOnly() || !m_books.contains(bookId))
+        return false;
+    QSqlDatabase db = database();
+    if (!db.isOpen())
+        return false;
+    if (ov.isEmpty()) {
+        if (!LibrarySchema::deleteBookOverride(db, bookId, &m_error))
+            return false;
+        m_overrides.remove(bookId);
+    } else {
+        if (!LibrarySchema::writeBookOverride(db, ov, &m_error))
+            return false;
+        m_overrides.insert(bookId, ov);
+    }
+    if (!oldCustomCover.isEmpty() && (!ov.hasCover || ov.cover != oldCustomCover))
+        removeCustomCoverFileIfOwned(oldCustomCover);
+
+    BookRecord rebuilt;
+    if (!LibrarySchema::loadBookRaw(db, bookId, &rebuilt))
+        rebuilt = m_books.value(bookId);
+    if (!ov.isEmpty())
+        LibrarySchema::applyBookOverride(rebuilt, ov);
+
+    const BookRecord previous = m_books.value(bookId);
+    m_books.insert(bookId, rebuilt);
+    invalidatePaletteSnapshot();
+    m_works->updateBook(rebuilt, &previous);
+    emit bookUpdated(bookId);
+    emit bookChanged(bookId);
+    changed(false, false);
+    return true;
+}
+
+bool Library::setBookMetadataOverride(int bookId, const QVariantMap &fields) {
+    Q_ASSERT(QThread::currentThread() == thread());
+    if (rejectIfReadOnly() || !m_books.contains(bookId))
+        return false;
+
+    BookOverride ov = m_overrides.value(bookId);
+    ov.bookId = bookId;
+    const QString oldCustomCover = ov.hasCover ? ov.cover : QString();
+
+    if (fields.contains(QStringLiteral("title"))) {
+        const QVariant v = fields.value(QStringLiteral("title"));
+        const QString trimmed = v.isNull() ? QString() : v.toString().trimmed();
+        if (trimmed.isEmpty()) {
+            ov.hasTitle = false;
+            ov.title.clear();
+        } else {
+            ov.hasTitle = true;
+            ov.title = trimmed;
+        }
+    }
+    if (fields.contains(QStringLiteral("author"))) {
+        const QVariant v = fields.value(QStringLiteral("author"));
+        if (v.isNull()) {
+            ov.hasAuthor = false;
+            ov.author.clear();
+        } else {
+            ov.hasAuthor = true;
+            ov.author = v.toString().trimmed();
+        }
+    }
+    if (fields.contains(QStringLiteral("series"))) {
+        const QVariant v = fields.value(QStringLiteral("series"));
+        if (v.isNull()) {
+            ov.hasSeries = false;
+            ov.series.clear();
+        } else {
+            ov.hasSeries = true;
+            ov.series = v.toString().trimmed();
+        }
+    }
+    const bool hasSeriesIdxKey =
+        fields.contains(QStringLiteral("seriesIndex")) || fields.contains(QStringLiteral("series_index"));
+    if (hasSeriesIdxKey) {
+        const QVariant v = fields.contains(QStringLiteral("seriesIndex"))
+                               ? fields.value(QStringLiteral("seriesIndex"))
+                               : fields.value(QStringLiteral("series_index"));
+        if (v.isNull() || (v.typeId() == QMetaType::QString && v.toString().trimmed().isEmpty())) {
+            ov.hasSeriesIndex = false;
+            ov.seriesIndex = 0.0;
+        } else {
+            bool ok = false;
+            const double idx = v.toDouble(&ok);
+            if (ok && std::isfinite(idx) && idx >= 0.0) {
+                ov.hasSeriesIndex = true;
+                ov.seriesIndex = idx;
+            }
+        }
+    }
+    if (fields.contains(QStringLiteral("cover"))) {
+        const QVariant v = fields.value(QStringLiteral("cover"));
+        const QString trimmed = v.isNull() ? QString() : v.toString().trimmed();
+        if (trimmed.isEmpty()) {
+            ov.hasCover = false;
+            ov.cover.clear();
+        } else {
+            ov.hasCover = true;
+            ov.cover = trimmed;
+        }
+    }
+    ov.updatedAt = now();
+    return commitBookOverride(bookId, ov, oldCustomCover);
+}
+
+bool Library::setBookCustomCover(int bookId, const QUrl &imageUrl) {
+    Q_ASSERT(QThread::currentThread() == thread());
+    if (rejectIfReadOnly() || !m_books.contains(bookId))
+        return false;
+
+    QString localPath;
+    if (imageUrl.isLocalFile()) {
+        localPath = imageUrl.toLocalFile();
+    } else if (imageUrl.scheme().isEmpty()) {
+        localPath = imageUrl.toString();
+    } else {
+        m_error = tr("Custom covers must be local image files.");
+        return false;
+    }
+    const QFileInfo fi(localPath);
+    if (!fi.exists() || !fi.isFile()) {
+        m_error = tr("%1 doesn't exist.").arg(localPath);
+        return false;
+    }
+
+    static std::once_flag limitOnce;
+    std::call_once(limitOnce, [] { QImageReader::setAllocationLimit(64); });
+
+    QImageReader reader(localPath);
+    reader.setAutoTransform(true);
+    const QSize nativeSize = reader.size();
+    if (nativeSize.isValid()) {
+        if (nativeSize.width() <= 0 || nativeSize.height() <= 0) {
+            m_error = tr("Invalid cover image.");
+            return false;
+        }
+        const bool transposed = (int(reader.transformation()) & int(QImageIOHandler::TransformationRotate90)) != 0;
+        const QSize bounds = transposed ? QSize(kMaxCustomCoverOutputH, kMaxCustomCoverOutputW)
+                                        : QSize(kMaxCustomCoverOutputW, kMaxCustomCoverOutputH);
+        const qint64 pixels = qint64(nativeSize.width()) * qint64(nativeSize.height());
+        const bool oversized = nativeSize.width() > kMaxCustomCoverInputDim ||
+                               nativeSize.height() > kMaxCustomCoverInputDim || pixels > kMaxCustomCoverInputPixels;
+        const bool needsScale = oversized || nativeSize.width() > bounds.width() || nativeSize.height() > bounds.height();
+        if (needsScale) {
+            if (reader.supportsOption(QImageIOHandler::ScaledSize)) {
+                QSize scaled = nativeSize.scaled(bounds, Qt::KeepAspectRatio);
+                scaled.setWidth(qMax(1, scaled.width()));
+                scaled.setHeight(qMax(1, scaled.height()));
+                reader.setScaledSize(scaled);
+            } else if (oversized) {
+                m_error = tr("Cover image is too large.");
+                return false;
+            }
+        }
+    }
+
+    QImage img = reader.read();
+    if (img.isNull() || img.width() <= 0 || img.height() <= 0 || img.width() > kMaxCustomCoverInputDim ||
+        img.height() > kMaxCustomCoverInputDim ||
+        qint64(img.width()) * qint64(img.height()) > kMaxCustomCoverInputPixels) {
+        m_error = tr("Couldn't read cover image.");
+        return false;
+    }
+    if (img.width() > kMaxCustomCoverOutputW || img.height() > kMaxCustomCoverOutputH)
+        img = img.scaled(kMaxCustomCoverOutputW, kMaxCustomCoverOutputH, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    if (img.hasAlphaChannel()) {
+        QImage flat(img.size(), QImage::Format_RGB32);
+        flat.fill(Qt::white);
+        QPainter p(&flat);
+        p.drawImage(0, 0, img);
+        p.end();
+        img = std::move(flat);
+    }
+
+    QByteArray jpegBytes;
+    {
+        QBuffer buf(&jpegBytes);
+        if (!buf.open(QIODevice::WriteOnly))
+            return false;
+        QImageWriter writer(&buf, "jpeg");
+        writer.setQuality(88);
+        if (!writer.write(img)) {
+            m_error = tr("Couldn't encode cover image.");
+            return false;
+        }
+    }
+
+    const QString customDir = m_dataDirectory + QStringLiteral("/custom_covers");
+    if (!QDir().mkpath(customDir)) {
+        m_error = tr("Can't create %1.").arg(customDir);
+        return false;
+    }
+    const QString hash = QString::fromLatin1(
+        QCryptographicHash::hash(jpegBytes, QCryptographicHash::Sha256).toHex().left(16));
+    const QString relPath = QStringLiteral("custom_covers/%1-%2.jpg").arg(bookId).arg(hash);
+    const QString absPath = m_dataDirectory + QLatin1Char('/') + relPath;
+
+    QSaveFile save(absPath);
+    if (!save.open(QIODevice::WriteOnly) || save.write(jpegBytes) != jpegBytes.size() || !save.commit()) {
+        m_error = tr("Couldn't save custom cover.");
+        return false;
+    }
+
+    BookOverride ov = m_overrides.value(bookId);
+    ov.bookId = bookId;
+    const QString oldCustomCover = ov.hasCover ? ov.cover : QString();
+    ov.hasCover = true;
+    ov.cover = relPath;
+    ov.updatedAt = now();
+    if (!commitBookOverride(bookId, ov, oldCustomCover)) {
+        if (relPath != oldCustomCover)
+            QFile::remove(absPath);
+        return false;
+    }
+    return true;
+}
+
+bool Library::clearBookMetadataOverride(int bookId) {
+    Q_ASSERT(QThread::currentThread() == thread());
+    if (rejectIfReadOnly() || !m_books.contains(bookId))
+        return false;
+    const BookOverride prev = m_overrides.value(bookId);
+    const QString oldCustomCover = prev.hasCover ? prev.cover : QString();
+    BookOverride empty;
+    empty.bookId = bookId;
+    return commitBookOverride(bookId, empty, oldCustomCover);
+}
+
+bool Library::applySyncedMetadataOverride(int bookId, const BookOverride &ov) {
+    Q_ASSERT(QThread::currentThread() == thread());
+    if (rejectIfReadOnly() || !m_books.contains(bookId))
+        return false;
+    BookOverride merged = ov;
+    merged.bookId = bookId;
+    // Preserve this device's local custom cover if one exists.
+    const BookOverride existing = m_overrides.value(bookId);
+    if (!merged.hasCover && existing.hasCover) {
+        merged.hasCover = true;
+        merged.cover = existing.cover;
+    }
+    return commitBookOverride(bookId, merged, {});
 }
 
 int Library::lastOpenedBook() const {
@@ -1433,6 +1612,7 @@ void Library::savePosition(int id, const QString &position, double progress) {
     const double prevProgress = rec.progress;
     rec.position = position;
     rec.progress = progress;
+    m_positionUpdatedAt.insert(id, now());
     invalidatePaletteSnapshot();
     // Update only the changed book in WorksModel and emit targeted signals
     // instead of firing booksChanged()/collectionsChanged()/readingStatsChanged()
@@ -1556,384 +1736,116 @@ void Library::setChapterLengths(int id, const QList<int> &lengths) {
     }
 }
 
-void Library::invalidatePaletteSnapshot() {
+qint64 Library::positionUpdatedAt(int id) const {
     Q_ASSERT(QThread::currentThread() == thread());
-    m_paletteSnapshot.reset();
+    const qint64 inMem = m_positionUpdatedAt.value(id, 0);
+    const qint64 fromSetting = bookSetting(id, QStringLiteral("sync_position_updated_at")).toLongLong();
+    return qMax(qMax(inMem, fromSetting), m_books.value(id).openedAt);
 }
 
-std::shared_ptr<const Library::PaletteSnapshot> Library::paletteSnapshot() {
+qint64 Library::finishedUpdatedAt(int id) const {
     Q_ASSERT(QThread::currentThread() == thread());
-    if (m_paletteSnapshot)
-        return m_paletteSnapshot;
+    const qint64 inMem = m_finishedUpdatedAt.value(id, 0);
+    const qint64 fromSetting = bookSetting(id, QStringLiteral("sync_finished_updated_at")).toLongLong();
+    return qMax(qMax(inMem, fromSetting), m_books.value(id).finishedAt);
+}
 
-    auto snap = std::make_shared<PaletteSnapshot>();
-    snap->books.reserve(m_books.size());
-    for (const BookRecord &r : std::as_const(m_books)) {
-        if (!r.visible())
-            continue;
-        PaletteBookEntry entry;
-        entry.id = r.id;
-        entry.title = r.title;
-        entry.sortTitle = r.sortTitle;
-        entry.author = r.author;
-        entry.series = r.series;
-        entry.seriesIndex = r.seriesIndex;
-        entry.format = r.format;
-        entry.cover = coverUrl(r.id);
-        entry.editionLine = r.editionLine();
-        entry.progress = r.progress;
-        entry.finished = r.finishedAt > 0;
-        entry.openedAt = r.openedAt;
-        entry.addedAt = r.addedAt;
-        snap->books.append(std::move(entry));
+qint64 Library::wantUpdatedAt(int id) const {
+    Q_ASSERT(QThread::currentThread() == thread());
+    const qint64 inMem = m_wantUpdatedAt.value(id, 0);
+    const qint64 fromSetting = bookSetting(id, QStringLiteral("sync_want_updated_at")).toLongLong();
+    return qMax(qMax(inMem, fromSetting), m_books.value(id).wantAt);
+}
+
+bool Library::applySyncedState(int bookId, double progress, const QString &position, qint64 openedAt,
+                               qint64 finishedAt, qint64 wantAt, qint64 secondsRead, qint64 posUpdatedAt,
+                               qint64 finUpdatedAt, qint64 wntUpdatedAt) {
+    Q_ASSERT(QThread::currentThread() == thread());
+    if (rejectIfReadOnly() || !m_books.contains(bookId))
+        return false;
+    progress = std::isfinite(progress) ? std::clamp(progress, 0.0, 1.0) : 0.0;
+    secondsRead = qMax<qint64>(0, secondsRead);
+
+    QSqlDatabase db = database();
+    LibrarySavepoint sp(db, "apply_synced_state");
+    if (!sp.isActive())
+        return false;
+    if (!LibrarySchema::updateBookPosition(db, bookId, position, progress, &m_error) ||
+        !LibrarySchema::setBookIntColumn(db, bookId, "opened_at", openedAt, &m_error) ||
+        !LibrarySchema::setBookIntColumn(db, bookId, "finished_at", finishedAt, &m_error) ||
+        !LibrarySchema::setBookIntColumn(db, bookId, "want_at", wantAt, &m_error) ||
+        !LibrarySchema::setBookIntColumn(db, bookId, "seconds_read", secondsRead, &m_error)) {
+        return false;
     }
-    std::sort(snap->books.begin(), snap->books.end(),
-              [](const PaletteBookEntry &a, const PaletteBookEntry &b) {
-                  if (a.openedAt != b.openedAt)
-                      return a.openedAt > b.openedAt;
-                  if (a.addedAt != b.addedAt)
-                      return a.addedAt > b.addedAt;
-                  return a.sortTitle.localeAwareCompare(b.sortTitle) < 0;
-              });
-    snap->indexById.reserve(snap->books.size());
-    for (int i = 0; i < snap->books.size(); ++i)
-        snap->indexById.insert(snap->books[i].id, i);
+    if (posUpdatedAt > 0 &&
+        !LibrarySchema::writeBookSetting(db, bookId, QStringLiteral("sync_position_updated_at"),
+                                         QString::number(posUpdatedAt), &m_error)) {
+        return false;
+    }
+    if (finUpdatedAt > 0 &&
+        !LibrarySchema::writeBookSetting(db, bookId, QStringLiteral("sync_finished_updated_at"),
+                                         QString::number(finUpdatedAt), &m_error)) {
+        return false;
+    }
+    if (wntUpdatedAt > 0 &&
+        !LibrarySchema::writeBookSetting(db, bookId, QStringLiteral("sync_want_updated_at"),
+                                         QString::number(wntUpdatedAt), &m_error)) {
+        return false;
+    }
+    if (!sp.commit())
+        return false;
 
-    m_paletteSnapshot = snap;
-    return snap;
+    BookRecord &rec = m_books[bookId];
+    const BookRecord previous = rec;
+    rec.progress = progress;
+    rec.position = position;
+    rec.openedAt = openedAt;
+    rec.finishedAt = finishedAt;
+    rec.wantAt = wantAt;
+    rec.secondsRead = secondsRead;
+    if (posUpdatedAt > 0)
+        m_positionUpdatedAt.insert(bookId, posUpdatedAt);
+    if (finUpdatedAt > 0)
+        m_finishedUpdatedAt.insert(bookId, finUpdatedAt);
+    if (wntUpdatedAt > 0)
+        m_wantUpdatedAt.insert(bookId, wntUpdatedAt);
+
+    invalidatePaletteSnapshot();
+    m_works->updateBook(rec, &previous);
+    emit bookUpdated(bookId);
+    emit bookChanged(bookId);
+    changed(true, false);
+    return true;
+}
+
+void Library::invalidatePaletteSnapshot() {
+    Q_ASSERT(QThread::currentThread() == thread());
+    if (m_palette)
+        m_palette->invalidateBooks();
+}
+
+void Library::invalidatePaletteMarks() {
+    if (m_palette)
+        m_palette->invalidateMarks();
+}
+
+quint64 Library::paletteMarksCacheLoads() const {
+    return m_palette ? m_palette->marksCacheLoadCount() : 0;
 }
 
 void Library::cancelPaletteSearch() {
     Q_ASSERT(QThread::currentThread() == thread());
-    m_paletteGeneration.fetch_add(1, std::memory_order_acq_rel);
+    if (m_palette)
+        m_palette->cancel();
 }
 
 int Library::searchPaletteAsync(const QString &query, int currentBookId, int maxBooks, int maxPassages, int maxMarks,
                                 int scopeBookId, const QString &mode, const QString &indexPath) {
     Q_ASSERT(QThread::currentThread() == thread());
-    const int requestId = m_paletteGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
-    const QString trimmedQuery = query.trimmed();
-    const QString effectiveMode = mode.isEmpty() ? QStringLiteral("all") : mode;
-    const QString dbPath = m_dbPath;
+    if (!m_palette)
+        return 0;
     const QString resolvedIndexPath =
         indexPath.isEmpty() ? (m_cacheDirectory + QStringLiteral("/index.sqlite")) : indexPath;
-    const auto snap = paletteSnapshot();
-
-    Clothbound::startPoolTask(
-        &m_palettePool,
-        [this, requestId, snap, trimmedQuery, currentBookId, maxBooks, maxPassages, maxMarks, scopeBookId,
-         effectiveMode, dbPath, resolvedIndexPath]() mutable {
-            auto stale = [&] {
-                return m_paletteShuttingDown.load(std::memory_order_acquire) ||
-                       m_paletteGeneration.load(std::memory_order_acquire) != requestId;
-            };
-            if (stale())
-                return;
-
-            // 1. Normalized fuzzy book scoring completely off the GUI thread.
-            QVariantList bookResults;
-            if (effectiveMode == QLatin1String("all") && scopeBookId <= 0 && maxBooks > 0 && snap &&
-                !snap->books.isEmpty()) {
-                const QString normQ = normalizePaletteText(trimmedQuery).trimmed();
-                auto toBookVariant = [](const PaletteBookEntry &b, double score) {
-                    return QVariantMap{
-                        {QStringLiteral("id"), b.id},
-                        {QStringLiteral("title"), b.title},
-                        {QStringLiteral("author"), b.author},
-                        {QStringLiteral("series"), b.series},
-                        {QStringLiteral("seriesIndex"), b.seriesIndex},
-                        {QStringLiteral("format"), b.format},
-                        {QStringLiteral("cover"), b.cover},
-                        {QStringLiteral("editionLine"), b.editionLine},
-                        {QStringLiteral("progress"), b.progress},
-                        {QStringLiteral("finished"), b.finished},
-                        {QStringLiteral("score"), score},
-                    };
-                };
-
-                if (normQ.isEmpty()) {
-                    const int take = qMin(maxBooks, int(snap->books.size()));
-                    bookResults.reserve(take);
-                    for (int i = 0; i < take; ++i)
-                        bookResults.append(toBookVariant(snap->books[i], 1.0));
-                } else {
-                    // Normalize each snapshot's book fields at most once across worker threads.
-                    std::call_once(snap->normOnce, [&snap] {
-                        snap->normalized.reserve(snap->books.size());
-                        for (const PaletteBookEntry &b : snap->books) {
-                            QStringList metaParts;
-                            if (!b.author.isEmpty())
-                                metaParts.append(b.author);
-                            if (!b.series.isEmpty())
-                                metaParts.append(b.series);
-                            if (!b.format.isEmpty())
-                                metaParts.append(b.format);
-                            if (!b.editionLine.isEmpty())
-                                metaParts.append(b.editionLine);
-                            PaletteNormalizedEntry norm;
-                            norm.normTitle = normalizePaletteText(b.title);
-                            norm.normMeta = normalizePaletteText(metaParts.join(QLatin1Char(' ')));
-                            norm.normFull = norm.normMeta.isEmpty()
-                                                ? norm.normTitle
-                                                : (norm.normTitle + QLatin1Char(' ') + norm.normMeta);
-                            snap->normalized.append(std::move(norm));
-                        }
-                    });
-                    if (stale())
-                        return;
-
-                    static const QRegularExpression wsRe(QStringLiteral("\\s+"));
-                    const QStringList qTokens = normQ.split(wsRe, Qt::SkipEmptyParts);
-                    struct ScoredBook {
-                        double score = 0.0;
-                        int order = 0;
-                    };
-                    QList<ScoredBook> matched;
-                    for (int i = 0; i < snap->books.size(); ++i) {
-                        if ((i & 255) == 0 && stale())
-                            return;
-                        const PaletteNormalizedEntry &norm = snap->normalized[i];
-                        const double sc = fuzzyScorePalette(normQ, qTokens, norm.normTitle, norm.normMeta, norm.normFull);
-                        if (sc >= 0.0)
-                            matched.append({sc, i});
-                    }
-                    const int take = qMin(maxBooks, int(matched.size()));
-                    if (take > 0) {
-                        std::partial_sort(matched.begin(), matched.begin() + take, matched.end(),
-                                          [](const ScoredBook &a, const ScoredBook &b) {
-                                              return a.score != b.score ? a.score > b.score : a.order < b.order;
-                                          });
-                        bookResults.reserve(take);
-                        for (int i = 0; i < take; ++i)
-                            bookResults.append(toBookVariant(snap->books[matched[i].order], matched[i].score));
-                    }
-                }
-            }
-
-            if (stale())
-                return;
-
-            // 2. Read-only FTS5 index.sqlite passage search off the GUI thread.
-            QVariantList passageResults;
-            if (effectiveMode == QLatin1String("all") && trimmedQuery.size() >= 3 && maxPassages > 0 &&
-                !resolvedIndexPath.isEmpty()) {
-                const QString matchExpr = LibraryIndex::matchExpression(trimmedQuery);
-                if (!matchExpr.isEmpty()) {
-                    ReadOnlySqlConnection idxConn(resolvedIndexPath);
-                    if (idxConn.open && !stale()) {
-                        QSqlQuery q(idxConn.db);
-                        const int sqlLimit = qMin(64, qMax(maxPassages * 2, maxPassages));
-                        if (scopeBookId > 0) {
-                            q.prepare(QStringLiteral(
-                                "SELECT book, chapter, snippet(chapter_text, 0, '‹', '›', '…', 14), body "
-                                "FROM chapter_text WHERE chapter_text MATCH ? AND book = ? ORDER BY rank LIMIT ?"));
-                            q.addBindValue(matchExpr);
-                            q.addBindValue(scopeBookId);
-                            q.addBindValue(sqlLimit);
-                        } else {
-                            q.prepare(QStringLiteral(
-                                "SELECT book, chapter, snippet(chapter_text, 0, '‹', '›', '…', 14), body "
-                                "FROM chapter_text WHERE chapter_text MATCH ? ORDER BY rank LIMIT ?"));
-                            q.addBindValue(matchExpr);
-                            q.addBindValue(sqlLimit);
-                        }
-                        if (q.exec()) {
-                            static const QRegularExpression firstWord(QStringLiteral("[\\p{L}\\p{N}]+"));
-                            const QString first = firstWord.match(trimmedQuery).captured(0);
-                            while (q.next() && passageResults.size() < maxPassages) {
-                                if (stale())
-                                    return;
-                                const int hitBookId = q.value(0).toInt();
-                                const auto idxIt = snap ? snap->indexById.constFind(hitBookId) : QHash<int, int>::const_iterator{};
-                                if (!snap || idxIt == snap->indexById.cend())
-                                    continue;
-                                const PaletteBookEntry &book = snap->books[*idxIt];
-                                const int chapter = q.value(1).toInt();
-                                const QString rawSnippet = q.value(2).toString();
-                                const QString body = q.value(3).toString();
-                                qint64 offset = first.isEmpty() ? 0 : body.indexOf(first, 0, Qt::CaseInsensitive);
-                                if (offset < 0) {
-                                    const qsizetype a = rawSnippet.indexOf(QStringLiteral("‹"));
-                                    const qsizetype b = rawSnippet.indexOf(QStringLiteral("›"));
-                                    offset = a >= 0 && b > a
-                                                 ? qMax<qint64>(0, body.indexOf(rawSnippet.mid(a + 1, b - a - 1), 0,
-                                                                                Qt::CaseInsensitive))
-                                                 : 0;
-                                }
-                                passageResults.append(QVariantMap{
-                                    {QStringLiteral("bookId"), hitBookId},
-                                    {QStringLiteral("chapter"), chapter},
-                                    {QStringLiteral("offset"), double(offset)},
-                                    {QStringLiteral("snippet"), rawSnippet.simplified()},
-                                    {QStringLiteral("bookTitle"), book.title},
-                                    {QStringLiteral("author"), book.author},
-                                    {QStringLiteral("cover"), book.cover},
-                                    {QStringLiteral("format"), book.format},
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (stale())
-                return;
-
-            // 3. Read-only annotations mark search off the GUI thread.
-            QVariantList markResults;
-            if ((effectiveMode == QLatin1String("all") || effectiveMode == QLatin1String("marks")) && maxMarks > 0 &&
-                !dbPath.isEmpty()) {
-                ReadOnlySqlConnection libConn(dbPath);
-                if (libConn.open && !stale()) {
-                    const QStringList tokens =
-                        WorksModel::searchable(trimmedQuery).split(QLatin1Char(' '), Qt::SkipEmptyParts);
-                    struct ScoredMark {
-                        int score = 0;
-                        qint64 updatedAt = 0;
-                        QVariantMap map;
-                    };
-                    QList<ScoredMark> hits;
-                    {
-                        QSqlQuery sql(libConn.db);
-                        if (scopeBookId > 0) {
-                            sql.prepare(QStringLiteral(
-                                "SELECT a.id, a.book_id, a.kind, a.chapter, a.start, a.finish, a.text, a.note, "
-                                "a.color, a.label, a.created_at, a.updated_at, b.title, b.author "
-                                "FROM annotations a "
-                                "JOIN books b ON b.id = a.book_id "
-                                "WHERE b.hidden = 0 AND b.missing = 0 AND a.book_id = ? "
-                                "ORDER BY a.updated_at DESC, a.id DESC"));
-                            sql.addBindValue(scopeBookId);
-                        } else {
-                            sql.prepare(QStringLiteral(
-                                "SELECT a.id, a.book_id, a.kind, a.chapter, a.start, a.finish, a.text, a.note, "
-                                "a.color, a.label, a.created_at, a.updated_at, b.title, b.author "
-                                "FROM annotations a "
-                                "JOIN books b ON b.id = a.book_id "
-                                "WHERE b.hidden = 0 AND b.missing = 0 "
-                                "ORDER BY a.updated_at DESC, a.id DESC"));
-                        }
-                        if (sql.exec()) {
-                            int rowNum = 0;
-                            while (sql.next()) {
-                                if ((++rowNum & 63) == 0 && stale())
-                                    return;
-                                const int id = sql.value(0).toInt();
-                                const int bookId = sql.value(1).toInt();
-                                const QString kind = sql.value(2).toString();
-                                const int chapter = sql.value(3).toInt();
-                                const qint64 start = sql.value(4).toLongLong();
-                                const qint64 end = sql.value(5).toLongLong();
-                                const QString quote = sql.value(6).toString();
-                                const QString note = sql.value(7).toString();
-                                const QString color = sql.value(8).toString();
-                                const QString label = sql.value(9).toString();
-                                const qint64 createdAt = sql.value(10).toLongLong();
-                                const qint64 updatedAt = sql.value(11).toLongLong();
-                                const QString bookTitle = sql.value(12).toString();
-                                const QString bookAuthor = sql.value(13).toString();
-
-                                int score = (bookId == currentBookId && currentBookId > 0) ? 20 : 0;
-                                if (!tokens.isEmpty()) {
-                                    const QString hayNote = note.isEmpty() ? QString() : WorksModel::searchable(note);
-                                    const QString hayText = quote.isEmpty() ? QString() : WorksModel::searchable(quote);
-                                    const QString hayMeta = WorksModel::searchable(
-                                        label + QLatin1Char(' ') + bookTitle + QLatin1Char(' ') + bookAuthor);
-                                    bool ok = true;
-                                    for (const QString &tok : tokens) {
-                                        const bool inNote = !hayNote.isEmpty() && hayNote.contains(tok);
-                                        const bool inText = !hayText.isEmpty() && hayText.contains(tok);
-                                        const bool inMeta = !hayMeta.isEmpty() && hayMeta.contains(tok);
-                                        if (!inNote && !inText && !inMeta) {
-                                            ok = false;
-                                            break;
-                                        }
-                                        if (inNote)
-                                            score += 30;
-                                        if (inText)
-                                            score += 20;
-                                        if (inMeta)
-                                            score += 10;
-                                    }
-                                    if (!ok)
-                                        continue;
-                                    if (!trimmedQuery.isEmpty()) {
-                                        if (note.contains(trimmedQuery, Qt::CaseInsensitive))
-                                            score += 40;
-                                        if (quote.contains(trimmedQuery, Qt::CaseInsensitive))
-                                            score += 30;
-                                    }
-                                }
-                                hits.append(
-                                    {score, updatedAt,
-                                     QVariantMap{
-                                         {QStringLiteral("id"), id},
-                                         {QStringLiteral("bookId"), bookId},
-                                         {QStringLiteral("bookTitle"), bookTitle},
-                                         {QStringLiteral("bookAuthor"), bookAuthor},
-                                         {QStringLiteral("kind"), kind},
-                                         {QStringLiteral("chapter"), chapter},
-                                         {QStringLiteral("start"), start},
-                                         {QStringLiteral("end"), end},
-                                         {QStringLiteral("text"), quote},
-                                         {QStringLiteral("note"), note},
-                                         {QStringLiteral("color"), color},
-                                         {QStringLiteral("label"), label},
-                                         {QStringLiteral("created"), QDateTime::fromSecsSinceEpoch(createdAt)},
-                                         {QStringLiteral("updated"), QDateTime::fromSecsSinceEpoch(updatedAt)},
-                                     }});
-                                if (tokens.isEmpty() && hits.size() >= maxMarks)
-                                    break;
-                            }
-                        }
-                    }
-                    if (!tokens.isEmpty()) {
-                        std::sort(hits.begin(), hits.end(), [](const ScoredMark &a, const ScoredMark &b) {
-                            return a.score != b.score ? a.score > b.score : a.updatedAt > b.updatedAt;
-                        });
-                    }
-                    const int take = qMin(maxMarks, int(hits.size()));
-                    markResults.reserve(take);
-                    for (int i = 0; i < take; ++i)
-                        markResults.append(std::move(hits[i].map));
-                }
-            }
-
-            if (stale())
-                return;
-
-            QVariantMap payload{
-                {QStringLiteral("requestId"), requestId},
-                {QStringLiteral("query"), trimmedQuery},
-                {QStringLiteral("mode"), effectiveMode},
-                {QStringLiteral("scopeBookId"), scopeBookId},
-                {QStringLiteral("books"), std::move(bookResults)},
-                {QStringLiteral("passages"), std::move(passageResults)},
-                {QStringLiteral("marks"), std::move(markResults)},
-            };
-            {
-                std::lock_guard<std::mutex> lock(m_paletteDeliveryMutex);
-                m_paletteDeliveries.push_back({requestId, std::move(payload)});
-            }
-            QMetaObject::invokeMethod(this, &Library::drainPaletteDeliveries, Qt::QueuedConnection);
-        });
-
-    return requestId;
-}
-
-void Library::drainPaletteDeliveries() {
-    Q_ASSERT(QThread::currentThread() == thread());
-    std::vector<PendingPaletteDelivery> batch;
-    {
-        std::lock_guard<std::mutex> lock(m_paletteDeliveryMutex);
-        batch.swap(m_paletteDeliveries);
-    }
-    if (m_paletteShuttingDown.load(std::memory_order_acquire))
-        return;
-    const int latest = m_paletteGeneration.load(std::memory_order_acquire);
-    for (PendingPaletteDelivery &item : batch) {
-        if (item.requestId != latest)
-            continue;
-        emit paletteSearchReady(item.requestId, item.payload);
-    }
+    return m_palette->searchAsync(query, currentBookId, maxBooks, maxPassages, maxMarks, scopeBookId, mode, m_dbPath,
+                                  resolvedIndexPath, m_books, [this](int id) { return coverUrl(id); });
 }

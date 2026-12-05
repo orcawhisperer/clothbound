@@ -1,6 +1,7 @@
 #include "formats/coverprovider.h"
 
 #include "formats/bookinfo.h"
+#include "formats/pdfpages.h"
 #include "formats/tsanhandoff.h"
 
 #include <QCoreApplication>
@@ -133,18 +134,41 @@ private:
     QImage m_image;
 };
 
+QColor parseHexColorParam(QString raw) {
+    raw = raw.trimmed();
+    if (raw.isEmpty())
+        return {};
+    if ((raw.size() == 3 || raw.size() == 6 || raw.size() == 8) && !raw.startsWith(QLatin1Char('#'))) {
+        bool hexOnly = true;
+        for (const QChar c : raw) {
+            if (!c.isDigit() && !(c >= QLatin1Char('a') && c <= QLatin1Char('f')) &&
+                !(c >= QLatin1Char('A') && c <= QLatin1Char('F'))) {
+                hexOnly = false;
+                break;
+            }
+        }
+        if (hexOnly)
+            raw.prepend(QLatin1Char('#'));
+    }
+    const QColor c(raw);
+    return c.isValid() ? c : QColor();
+}
+
 }  // namespace
 
 class CoverResponse : public QQuickImageResponse, public QRunnable {
 public:
     CoverResponse(QString filePath, QString bookPath, QSize requestedSize, qreal radiusPx, qreal spineRadiusPx,
-                  qreal boxWidthPx)
+                  qreal boxWidthPx, bool pdfRecolor, QColor bg, QColor fg)
         : m_filePath(std::move(filePath)),
           m_bookPath(std::move(bookPath)),
           m_requestedSize(requestedSize),
           m_radiusPx(radiusPx),
           m_spineRadiusPx(spineRadiusPx),
-          m_boxWidthPx(boxWidthPx) {
+          m_boxWidthPx(boxWidthPx),
+          m_pdfRecolor(pdfRecolor),
+          m_bg(bg),
+          m_fg(fg) {
         setAutoDelete(false);
     }
 
@@ -155,9 +179,12 @@ public:
     void cancel() override { m_cancelled.store(true, std::memory_order_relaxed); }
 
     void run() override {
+        auto finishAsync = [this] {
+            QMetaObject::invokeMethod(this, &QQuickImageResponse::finished, Qt::QueuedConnection);
+        };
         Clothbound::acquirePoolRunnable(this);
         if (m_cancelled.load(std::memory_order_relaxed)) {
-            emit finished();
+            finishAsync();
             return;
         }
         CoverProvider::maybeScheduleCacheGc();
@@ -168,19 +195,23 @@ public:
                 fi.refresh();
         }
         if (m_cancelled.load(std::memory_order_relaxed) || !fi.exists() || !fi.isFile()) {
-            emit finished();
+            finishAsync();
             return;
         }
 
         auto makeKey = [&](qint64 mtimeSecs) {
-            return QStringLiteral("%1|%2|%3x%4|r=%5|sr=%6|bw=%7")
+            const bool activeRecolor = m_pdfRecolor && m_bg.isValid() && m_fg.isValid();
+            return QStringLiteral("%1|%2|%3x%4|r=%5|sr=%6|bw=%7|pdf=%8|bg=%9|fg=%10")
                 .arg(m_filePath)
                 .arg(mtimeSecs)
                 .arg(m_requestedSize.width())
                 .arg(m_requestedSize.height())
                 .arg(qRound(m_radiusPx))
                 .arg(qRound(m_spineRadiusPx))
-                .arg(qRound(m_boxWidthPx));
+                .arg(qRound(m_boxWidthPx))
+                .arg(activeRecolor ? 1 : 0)
+                .arg(activeRecolor ? m_bg.name(QColor::HexRgb) : QString())
+                .arg(activeRecolor ? m_fg.name(QColor::HexRgb) : QString());
         };
 
         qint64 mtimeSecs = fi.lastModified().toSecsSinceEpoch();
@@ -190,22 +221,23 @@ public:
             if (touchCoverMtimeIfStale(m_filePath, mtimeSecs, &newMtimeSecs) && newMtimeSecs != mtimeSecs)
                 CoverProvider::storeCached(makeKey(newMtimeSecs), hit);
             m_image = hit;
-            emit finished();
+            finishAsync();
             return;
         }
         if (touchCoverMtimeIfStale(m_filePath, mtimeSecs, &mtimeSecs)) {
             if (const QImage hit = CoverProvider::cached(makeKey(mtimeSecs)); !hit.isNull()) {
                 m_image = hit;
-                emit finished();
+                finishAsync();
                 return;
             }
         }
-        QImage out = CoverProvider::renderCoverImage(m_filePath, m_requestedSize, m_radiusPx, m_spineRadiusPx, m_boxWidthPx);
+        QImage out = CoverProvider::renderCoverImage(m_filePath, m_requestedSize, m_radiusPx, m_spineRadiusPx,
+                                                     m_boxWidthPx, m_pdfRecolor, m_bg, m_fg);
         if (!m_cancelled.load(std::memory_order_relaxed) && !out.isNull()) {
             CoverProvider::storeCached(makeKey(mtimeSecs), out);
             m_image = std::move(out);
         }
-        emit finished();
+        finishAsync();
     }
 
 private:
@@ -215,6 +247,9 @@ private:
     qreal m_radiusPx;
     qreal m_spineRadiusPx;
     qreal m_boxWidthPx;
+    bool m_pdfRecolor = false;
+    QColor m_bg;
+    QColor m_fg;
     std::atomic_bool m_cancelled{false};
     QImage m_image;
 };
@@ -238,8 +273,59 @@ void CoverProvider::storeCached(const QString &key, const QImage &image) {
     s_cache.insert(key, new QImage(image), int(bytes));
 }
 
+bool CoverProvider::isBrightPaperCover(const QImage &image) {
+    if (image.isNull() || image.width() <= 0 || image.height() <= 0)
+        return false;
+    QImage img = image;
+    const QImage::Format fmt = img.format();
+    if (fmt != QImage::Format_RGB32 && fmt != QImage::Format_ARGB32 && fmt != QImage::Format_ARGB32_Premultiplied)
+        img = img.convertToFormat(QImage::Format_ARGB32);
+
+    const bool checkAlpha = (img.format() != QImage::Format_RGB32);
+    const bool premul = (img.format() == QImage::Format_ARGB32_Premultiplied);
+    const int w = img.width();
+    const int h = img.height();
+    const int stepX = qMax(1, w / 32);
+    const int stepY = qMax(1, h / 32);
+
+    int total = 0;
+    int bright = 0;
+    for (int y = stepY / 2; y < h; y += stepY) {
+        const auto *line = reinterpret_cast<const QRgb *>(img.constScanLine(y));
+        for (int x = stepX / 2; x < w; x += stepX) {
+            const QRgb px = line[x];
+            int r = int((px >> 16) & 0xFFu);
+            int g = int((px >> 8) & 0xFFu);
+            int b = int(px & 0xFFu);
+            if (checkAlpha) {
+                const int a = int((px >> 24) & 0xFFu);
+                if (a == 0) {
+                    r = g = b = 255;
+                } else if (a < 255) {
+                    const int inv = 255 - a;
+                    if (premul) {
+                        r = std::min(255, r + inv);
+                        g = std::min(255, g + inv);
+                        b = std::min(255, b + inv);
+                    } else {
+                        r = (r * a + 255 * inv + 127) / 255;
+                        g = (g * a + 255 * inv + 127) / 255;
+                        b = (b * a + 255 * inv + 127) / 255;
+                    }
+                }
+            }
+            const int luma = (r * 19595 + g * 38470 + b * 7471 + 32768) >> 16;
+            if (luma > 215)
+                ++bright;
+            ++total;
+        }
+    }
+    return total > 0 && bright * 100 > total * 65;
+}
+
 QImage CoverProvider::renderCoverImage(const QString &filePath, const QSize &requestedSize, qreal radiusPx,
-                                       qreal spineRadiusPx, qreal boxWidthPx) {
+                                       qreal spineRadiusPx, qreal boxWidthPx, bool pdfRecolor, const QColor &bg,
+                                       const QColor &fg) {
     if (filePath.isEmpty())
         return {};
     static std::once_flag limitOnce;
@@ -285,6 +371,9 @@ QImage CoverProvider::renderCoverImage(const QString &filePath, const QSize &req
     }
     if (decoded.width() > maxW || decoded.height() > maxH)
         decoded = decoded.scaled(maxW, maxH, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+
+    if (pdfRecolor && bg.isValid() && fg.isValid() && isBrightPaperCover(decoded))
+        PdfPages::recolor(decoded, bg, fg);
 
     const int w = decoded.width();
     const int h = decoded.height();
@@ -427,10 +516,17 @@ QQuickImageResponse *CoverProvider::requestImageResponse(const QString &id, cons
     const qreal radiusPx = query.queryItemValue(QStringLiteral("r")).toDouble();
     const qreal spineRadiusPx = query.queryItemValue(QStringLiteral("sr")).toDouble();
     const qreal boxWidthPx = query.queryItemValue(QStringLiteral("bw")).toDouble();
+    const QString pdfVal = query.queryItemValue(QStringLiteral("pdf")).trimmed();
+    const bool pdfRecolor =
+        (pdfVal == QLatin1String("1") || pdfVal.compare(QLatin1String("true"), Qt::CaseInsensitive) == 0);
+    const QColor bg = pdfRecolor ? parseHexColorParam(query.queryItemValue(QStringLiteral("bg"), QUrl::FullyDecoded))
+                                 : QColor();
+    const QColor fg = pdfRecolor ? parseHexColorParam(query.queryItemValue(QStringLiteral("fg"), QUrl::FullyDecoded))
+                                 : QColor();
 
     // Defer QFileInfo::exists()/stat() and disk decode off the GUI thread.
-    auto *response =
-        new CoverResponse(std::move(filePath), std::move(bookPath), requestedSize, radiusPx, spineRadiusPx, boxWidthPx);
+    auto *response = new CoverResponse(std::move(filePath), std::move(bookPath), requestedSize, radiusPx, spineRadiusPx,
+                                       boxWidthPx, pdfRecolor, bg, fg);
     Clothbound::startPoolRunnable(QThreadPool::globalInstance(), response);
     return response;
 }

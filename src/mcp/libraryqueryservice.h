@@ -1,6 +1,8 @@
 #pragma once
 
 #include "formats/bookrecord.h"
+#include "library/libraryreadstore.h"
+#include "library/libraryschema.h"
 
 #include <QHash>
 #include <QJsonObject>
@@ -21,10 +23,10 @@ class QSqlDatabase;
 // Strictly read-only library query engine shared by McpServer and the
 // WebEngine-free clothbound-mcp headless CLI.
 //
-// When no live Library* is injected, opens library.sqlite and index.sqlite
-// with QSQLITE_OPEN_READONLY + PRAGMA query_only=ON (falling back to SQLite
-// URI mode=ro&immutable=1 only for cleanly-closed WAL databases inside
-// non-writable directories), never creating files, sidecars, or schema writes.
+// Delegates read-only SQLite opening/book+collection loading to LibrarySchema
+// and FTS5, outline, passage extraction, and marks queries to LibraryReadStore,
+// while maintaining one persistent read-only index.sqlite handle and true
+// Reciprocal Rank Fusion (RRF) for hybrid semantic+lexical passage search.
 class LibraryQueryService {
 public:
     struct Options {
@@ -32,34 +34,8 @@ public:
         QString libraryPath;
     };
 
-    struct ReadPassageRequest {
-        int bookId = 0;
-        bool hasChapter = false;
-        int chapter = 0;
-        bool hasPage = false;
-        int page = 0;
-        bool hasPageEnd = false;
-        int pageEnd = 0;
-        int offset = 0;
-        int maxChars = 8000;
-    };
-
-    struct ReadPassageResult {
-        bool ok = false;
-        QString error;
-        BookRecord book;
-        int chapter = 0;
-        QString chapterTitle;
-        int page = 0;
-        int pageEnd = 0;
-        qsizetype offset = 0;
-        qsizetype totalChars = 0;
-        bool truncated = false;
-        QString citation;
-        QString text;
-
-        QJsonObject toJson() const;
-    };
+    using ReadPassageRequest = LibraryReadStore::PassageRequest;
+    using ReadPassageResult = LibraryReadStore::PassageExcerpt;
 
     explicit LibraryQueryService(Library *library = nullptr,
                                  LibraryIndex *index = nullptr,
@@ -75,8 +51,8 @@ public:
     static QString defaultIndexFile();
     static QString defaultLibraryFile();
 
-    // Opens an existing SQLite database strictly read-only. Never creates files,
-    // executes WAL pragmas, or writes migrations.
+    // Opens an existing SQLite database strictly read-only via
+    // LibrarySchema::openConnection(..., readOnly=true, ..., validateSchema=false).
     static bool openSqliteReadOnly(const QString &dbPath,
                                    const QString &connName,
                                    QSqlDatabase *outDb,
@@ -95,7 +71,7 @@ public:
     QString libraryDatabasePath() const;
     QString resolvedIndexPath() const;
     bool hasPassageVectors() const;
-    int readOnlyIndexOpenCount() const { return m_roIndexOpenCount; }
+    int readOnlyIndexOpenCount() const { return m_roIndex.openCount(); }
 
     // Book and collection accessors.
     QList<BookRecord> visibleRecords() const;
@@ -152,25 +128,16 @@ public:
                                 int *markCountOut = nullptr) const;
 
 private:
-    struct ReadOnlyCollection {
-        int id = 0;
-        QString name;
-    };
-
     struct CachedChapterTitles {
         qint64 mtime = 0;
         QString path;
         QHash<int, QString> titles;
     };
 
-    bool ensureReadOnlyIndexOpen(QSqlDatabase *dbOut) const;
-    void closeReadOnlyIndex() const;
-    QHash<int, QPair<qint64, QString>> readIndexedMapReadOnly() const;
+    QSqlDatabase activeLibraryDb() const;
     QVariantList searchFtsReadOnly(const QString &query, int limit, int bookId) const;
-    QString readPassageFromIndexReadOnly(int bookId, int chapter, qint64 start, qint64 end) const;
-    QString readChapterBodyFromIndexReadOnly(int bookId, int chapter) const;
-
-    QJsonObject listMarksReadOnly(int bookId, const QString &query, int limit, QString *errorOut) const;
+    QList<LibraryReadStore::AnnotationRow> queryAnnotations(int bookId, const QString &query, int limit,
+                                                            QString *errorOut) const;
 
     Library *m_library = nullptr;
     LibraryIndex *m_index = nullptr;
@@ -186,18 +153,11 @@ private:
     mutable qint64 m_roDataVersion = -1;
     mutable bool m_roSnapshotLoaded = false;
     mutable QHash<int, BookRecord> m_roBooks;
-    mutable QList<ReadOnlyCollection> m_roCollections;
-    mutable QHash<int, QString> m_roCollectionNames;
+    mutable QList<LibraryCollectionRow> m_roCollections;
     mutable QHash<int, QSet<int>> m_roBookCollections;
 
-    // Persistent strictly read-only SQLite connection for index.sqlite (reused across
-    // FTS5 searches and passage extracts; auto-reopened if path or inode changes).
-    mutable QString m_roIndexConn;
-    mutable QString m_roIndexPath;
-    mutable bool m_roIndexOpen = false;
-    mutable quint64 m_roIndexDev = 0;
-    mutable quint64 m_roIndexIno = 0;
-    mutable int m_roIndexOpenCount = 0;
+    // Persistent strictly read-only SQLite handle for index.sqlite.
+    mutable LibraryReadStore::IndexHandle m_roIndex;
 
     mutable QHash<int, CachedChapterTitles> m_chapterTitleCache;
 };

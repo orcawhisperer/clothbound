@@ -1,6 +1,10 @@
 #include "library/libraryschema.h"
 
+#include "formats/bookname.h"
+
 #include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QFileDevice>
 #include <QFileInfo>
 #include <QRegularExpression>
 #include <QScopeGuard>
@@ -159,50 +163,82 @@ void closeConnection(const QString &connectionName) {
     QSqlDatabase::removeDatabase(connectionName);
 }
 
-bool openConnection(const QString &connectionName, const QString &dbPath, bool readOnly, QString *errorOut) {
+bool openConnection(const QString &connectionName, const QString &dbPath, bool readOnly, QString *errorOut,
+                    bool validateSchema) {
     closeConnection(connectionName);
     if (readOnly) {
-        if (!QFileInfo::exists(dbPath)) {
+        if (dbPath.isEmpty() || !QFileInfo::exists(dbPath)) {
             setError(errorOut, QCoreApplication::translate("Library", "%1 doesn't exist.").arg(dbPath));
             return false;
         }
-        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-        db.setDatabaseName(dbPath);
-        db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
-
-        bool ready = db.open() && configureConnection(db, true, errorOut);
-        bool versionReadable = false;
-        if (ready) {
-            QSqlQuery probe(db);
-            versionReadable = probe.exec(QStringLiteral("PRAGMA user_version")) && probe.next();
-            if (!versionReadable)
-                setError(errorOut, probe.lastError().text());
-        } else {
-            setError(errorOut, db.lastError().text());
-        }
-
-        // A WAL-mode SQLite file inside a read-only directory (e.g. chmod 0555)
-        // cannot create a -shm index file. When no non-empty -wal sidecar exists,
-        // retry strictly with URI mode=ro&immutable=1 so zero disk writes occur.
+        const QFileInfo dbInfo(dbPath);
+        const QFileInfo dirInfo(dbInfo.absolutePath());
         const QFileInfo walInfo(dbPath + QStringLiteral("-wal"));
-        if ((!ready || !versionReadable) && (!walInfo.exists() || walInfo.size() == 0)) {
-            db = QSqlDatabase();
+        const bool hasWalData = walInfo.exists() && walInfo.size() > 0;
+        const auto writeBits = QFileDevice::WriteOwner | QFileDevice::WriteGroup | QFileDevice::WriteOther;
+        const bool lockedReadOnly = ((dbInfo.permissions() & writeBits) == 0) ||
+                                    ((dirInfo.permissions() & writeBits) == 0);
+
+        auto tryOpenReadOnly = [&](const QString &target, const QString &connectOpts) -> bool {
             closeConnection(connectionName);
-            setError(errorOut, QString());
-            const QString absPath = QFileInfo(dbPath).absoluteFilePath();
-            const QString uri = QStringLiteral("file:") + QString::fromUtf8(QUrl::toPercentEncoding(absPath, "/:")) +
-                                QStringLiteral("?mode=ro&immutable=1");
-            db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-            db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_URI;QSQLITE_OPEN_READONLY"));
-            db.setDatabaseName(uri);
-            ready = db.open() && configureConnection(db, true, errorOut);
-            if (!ready)
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
+            db.setDatabaseName(target);
+            db.setConnectOptions(connectOpts);
+            Q_ASSERT(db.connectOptions().contains(QLatin1String("QSQLITE_OPEN_READONLY")));
+            if (!db.open()) {
                 setError(errorOut, db.lastError().text());
+                db = QSqlDatabase();
+                closeConnection(connectionName);
+                return false;
+            }
+            if (!configureConnection(db, true, errorOut)) {
+                db = QSqlDatabase();
+                closeConnection(connectionName);
+                return false;
+            }
+            QSqlQuery probe(db);
+            if (!probe.exec(QStringLiteral("SELECT 1 FROM sqlite_master LIMIT 1"))) {
+                setError(errorOut, probe.lastError().text());
+                probe.finish();
+                db = QSqlDatabase();
+                closeConnection(connectionName);
+                return false;
+            }
+            return true;
+        };
+
+        auto immutableUri = [&]() -> QString {
+            return QUrl::fromLocalFile(dbInfo.absoluteFilePath()).toString(QUrl::FullyEncoded) +
+                   QStringLiteral("?mode=ro&immutable=1");
+        };
+
+        bool opened = false;
+        // When the DB file or its parent directory lacks write bits (e.g. 0444/0555)
+        // and no non-empty -wal sidecar exists, open immutable first so even root
+        // callers (CAP_DAC_OVERRIDE in CI/containers) never create -wal/-shm files.
+        if (lockedReadOnly && !hasWalData) {
+            opened = tryOpenReadOnly(immutableUri(), QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_OPEN_URI"));
         }
-        if (!ready || !validateReadOnly(db, errorOut)) {
-            db = QSqlDatabase();
-            closeConnection(connectionName);
+        if (!opened) {
+            opened = tryOpenReadOnly(dbPath, QStringLiteral("QSQLITE_OPEN_READONLY"));
+        }
+        // Fallback for WAL-mode SQLite files inside non-writable directories when
+        // no non-empty -wal sidecar exists.
+        if (!opened && dbInfo.isReadable() && !hasWalData) {
+            setError(errorOut, QString());
+            opened = tryOpenReadOnly(immutableUri(), QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_OPEN_URI"));
+        }
+        if (!opened)
             return false;
+        setError(errorOut, QString());
+
+        if (validateSchema) {
+            QSqlDatabase db = QSqlDatabase::database(connectionName, false);
+            if (!validateReadOnly(db, errorOut)) {
+                db = QSqlDatabase();
+                closeConnection(connectionName);
+                return false;
+            }
         }
         return true;
     }
@@ -635,6 +671,95 @@ bool migrate(QSqlDatabase &db, QString *errorOut) {
                 return false;
         }
 
+        // Migration 7: non-destructive user metadata overrides (`book_overrides`),
+        // annotation UUIDs for conflict-free cross-device sync, and deletion tombstones.
+        if (version < 7) {
+            const QStringList v7Tables = {
+                QStringLiteral(
+                    "CREATE TABLE IF NOT EXISTS book_overrides ("
+                    " book_id INTEGER PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,"
+                    " title TEXT, author TEXT, series TEXT, series_index REAL, cover TEXT,"
+                    " updated_at INTEGER NOT NULL)"),
+                QStringLiteral(
+                    "CREATE TABLE IF NOT EXISTS annotation_tombstones ("
+                    " book_fingerprint TEXT NOT NULL, uuid TEXT NOT NULL, deleted_at INTEGER NOT NULL,"
+                    " PRIMARY KEY (book_fingerprint, uuid))"),
+            };
+            if (!execList(v7Tables))
+                return false;
+
+            bool hasUuid = false;
+            if (!hasColumn(db, QStringLiteral("annotations"), QStringLiteral("uuid"), &hasUuid, errorOut))
+                return false;
+            if (!hasUuid &&
+                !execList({QStringLiteral("ALTER TABLE annotations ADD COLUMN uuid TEXT NOT NULL DEFAULT ''")}))
+                return false;
+            if (!execList({QStringLiteral("CREATE INDEX IF NOT EXISTS idx_annotations_uuid ON annotations (uuid)")}))
+                return false;
+
+            // Backfill deterministic UUIDs on any existing annotations so multi-device
+            // upgrades converge to identical mark identities without duplication.
+            QSet<QString> usedUuids;
+            {
+                QSqlQuery existing(db);
+                if (!existing.exec(QStringLiteral("SELECT uuid FROM annotations WHERE uuid != ''"))) {
+                    setError(errorOut, existing.lastError().text());
+                    return false;
+                }
+                while (existing.next())
+                    usedUuids.insert(existing.value(0).toString());
+            }
+            struct BackfillRow {
+                int id = 0;
+                QString uuid;
+            };
+            QList<BackfillRow> backfill;
+            {
+                QSqlQuery scan(db);
+                if (!scan.exec(QStringLiteral(
+                        "SELECT a.id, a.book_id, COALESCE(b.fingerprint, ''), a.kind, a.chapter, a.start, a.finish, "
+                        "a.text, a.created_at FROM annotations a LEFT JOIN books b ON b.id = a.book_id "
+                        "WHERE a.uuid = '' ORDER BY a.id ASC"))) {
+                    setError(errorOut, scan.lastError().text());
+                    return false;
+                }
+                while (scan.next()) {
+                    const int id = scan.value(0).toInt();
+                    const int bookId = scan.value(1).toInt();
+                    const QString fp = scan.value(2).toString();
+                    const QString scope = fp.isEmpty() ? QStringLiteral("book:%1").arg(bookId) : fp;
+                    const QString kind = scan.value(3).toString();
+                    const int chapter = scan.value(4).toInt();
+                    const qint64 start = scan.value(5).toLongLong();
+                    const qint64 end = scan.value(6).toLongLong();
+                    const QString quote = scan.value(7).toString();
+                    const qint64 createdAt = scan.value(8).toLongLong();
+                    int attempt = 0;
+                    QString generated;
+                    do {
+                        generated = deterministicAnnotationUuid(scope, kind, chapter, start, end, quote, createdAt, attempt);
+                        ++attempt;
+                    } while (usedUuids.contains(generated));
+                    usedUuids.insert(generated);
+                    backfill.append({id, std::move(generated)});
+                }
+            }
+            if (!backfill.isEmpty()) {
+                QSqlQuery upd(db);
+                upd.prepare(QStringLiteral("UPDATE annotations SET uuid = ? WHERE id = ?"));
+                for (const BackfillRow &row : std::as_const(backfill)) {
+                    upd.bindValue(0, row.uuid);
+                    upd.bindValue(1, row.id);
+                    if (!upd.exec()) {
+                        setError(errorOut, upd.lastError().text());
+                        return false;
+                    }
+                }
+            }
+            if (!setVersion(7))
+                return false;
+        }
+
         if (!finishTx())
             return false;
         }
@@ -695,6 +820,59 @@ BookRecord readBookRecord(const QSqlQuery &query) {
     return r;
 }
 
+QString deterministicAnnotationUuid(const QString &scope, const QString &kind, int chapter, qint64 start, qint64 end,
+                                    const QString &text, qint64 createdAt, int disambiguator) {
+    QByteArray payload;
+    payload.reserve(128);
+    payload.append("clothbound:mark:v1|");
+    payload.append(scope.toUtf8());
+    payload.append('|');
+    payload.append(kind.toUtf8());
+    payload.append('|');
+    payload.append(QByteArray::number(chapter));
+    payload.append('|');
+    payload.append(QByteArray::number(start));
+    payload.append('|');
+    payload.append(QByteArray::number(end));
+    payload.append('|');
+    payload.append(text.toUtf8());
+    payload.append('|');
+    payload.append(QByteArray::number(createdAt));
+    if (disambiguator > 0) {
+        payload.append("|#");
+        payload.append(QByteArray::number(disambiguator));
+    }
+    QByteArray hash = QCryptographicHash::hash(payload, QCryptographicHash::Sha256).left(16);
+    hash[6] = static_cast<char>((static_cast<unsigned char>(hash[6]) & 0x0Fu) | 0x50u);
+    hash[8] = static_cast<char>((static_cast<unsigned char>(hash[8]) & 0x3Fu) | 0x80u);
+    const QByteArray hex = hash.toHex();
+    return QString::fromLatin1(hex.mid(0, 8) + '-' + hex.mid(8, 4) + '-' + hex.mid(12, 4) + '-' + hex.mid(16, 4) + '-' +
+                               hex.mid(20, 12));
+}
+
+void applyBookOverride(BookRecord &record, const BookOverride &ov) {
+    if (ov.isEmpty())
+        return;
+    if (ov.hasTitle)
+        record.title = ov.title;
+    if (ov.hasAuthor)
+        record.author = ov.author;
+    if (ov.hasSeries)
+        record.series = ov.series;
+    if (ov.hasSeriesIndex)
+        record.seriesIndex = std::isfinite(ov.seriesIndex) ? ov.seriesIndex : 0.0;
+    if (ov.hasCover)
+        record.cover = ov.cover;
+    if (ov.hasTitle || ov.hasAuthor) {
+        const BookIdentity ident = BookName::identify(
+            QString(), record.title, record.author.isEmpty() ? QStringList{} : QStringList{record.author}, {}, {}, {});
+        record.sortTitle = BookName::sortTitle(record.title);
+        record.sortAuthor = !ident.sortAuthor.isEmpty() ? ident.sortAuthor : BookName::sortAuthor(record.author);
+        const int vol = BookName::volumeNumber(record.title);
+        record.workKey = !ident.workKey.isEmpty() ? ident.workKey : BookName::workKey(record.author, record.title, vol);
+    }
+}
+
 void loadFolders(const QSqlDatabase &db, QStringList &folders) {
     folders.clear();
     if (!db.isOpen())
@@ -707,47 +885,220 @@ void loadFolders(const QSqlDatabase &db, QStringList &folders) {
 }
 
 void loadBooks(const QSqlDatabase &db, QHash<int, BookRecord> &books, QHash<QString, int> &pathToId,
-               QHash<int, QString> &fingerprints, QMultiHash<QString, int> &fingerprintToIds) {
+               QHash<int, QString> &fingerprints, QMultiHash<QString, int> &fingerprintToIds,
+               QHash<int, BookOverride> *overridesOut) {
     books.clear();
     pathToId.clear();
     fingerprints.clear();
     fingerprintToIds.clear();
+    if (overridesOut)
+        overridesOut->clear();
     if (!db.isOpen())
         return;
 
-    bool hasWant = true, hasListened = true, hasFingerprint = true;
+    bool hasWant = true, hasListened = true, hasFingerprint = true, hasOverrides = false;
     hasColumn(db, QStringLiteral("books"), QStringLiteral("want_at"), &hasWant);
     hasColumn(db, QStringLiteral("books"), QStringLiteral("listened_at"), &hasListened);
     hasColumn(db, QStringLiteral("books"), QStringLiteral("fingerprint"), &hasFingerprint);
+    hasTable(db, QStringLiteral("book_overrides"), &hasOverrides);
 
-    QString sql;
-    if (hasWant && hasListened && hasFingerprint) {
-        sql = QStringLiteral("SELECT %1, fingerprint FROM books").arg(bookColumns());
+    QString sql = QStringLiteral(
+                      "SELECT b.id, b.path, b.format, b.size, b.mtime, b.title, b.sort_title, b.author, b.sort_author, "
+                      "b.editor, b.publisher, b.year, b.language, b.description, b.subjects, b.isbn, b.series, "
+                      "b.series_index, b.work_key, b.chapters, b.pages, b.length, b.cover, b.problem, b.added_at, "
+                      "b.opened_at, b.finished_at, b.progress, b.position, b.seconds_read, b.missing, b.hidden, "
+                      "b.loose, %1, %2, %3")
+                      .arg(hasWant ? QStringLiteral("b.want_at") : QStringLiteral("0"),
+                           hasListened ? QStringLiteral("b.listened_at") : QStringLiteral("0"),
+                           hasFingerprint ? QStringLiteral("b.fingerprint") : QStringLiteral("''"));
+    if (hasOverrides) {
+        sql += QStringLiteral(
+            ", o.title, o.author, o.series, o.series_index, o.cover, o.updated_at "
+            "FROM books b LEFT JOIN book_overrides o ON o.book_id = b.id");
     } else {
-        sql = QStringLiteral(
-                  "SELECT id, path, format, size, mtime, title, sort_title, author, sort_author, editor, publisher, "
-                  "year, language, description, subjects, isbn, series, series_index, work_key, chapters, pages, "
-                  "length, cover, problem, added_at, opened_at, finished_at, progress, position, seconds_read, "
-                  "missing, hidden, loose, %1, %2, %3 FROM books")
-                  .arg(hasWant ? QStringLiteral("want_at") : QStringLiteral("0"),
-                       hasListened ? QStringLiteral("listened_at") : QStringLiteral("0"),
-                       hasFingerprint ? QStringLiteral("fingerprint") : QStringLiteral("''"));
+        sql += QStringLiteral(" FROM books b");
     }
 
     QSqlQuery query(db);
     if (!query.exec(sql))
         return;
     while (query.next()) {
-        const BookRecord record = readBookRecord(query);
+        BookRecord record = readBookRecord(query);
+        // Column 35 is always fingerprint right after the 35 columns readBookRecord() consumes.
+        const QString fp = query.value(35).toString();
+        if (hasOverrides) {
+            BookOverride ov;
+            ov.bookId = record.id;
+            if (!query.value(36).isNull()) {
+                ov.hasTitle = true;
+                ov.title = query.value(36).toString();
+            }
+            if (!query.value(37).isNull()) {
+                ov.hasAuthor = true;
+                ov.author = query.value(37).toString();
+            }
+            if (!query.value(38).isNull()) {
+                ov.hasSeries = true;
+                ov.series = query.value(38).toString();
+            }
+            if (!query.value(39).isNull()) {
+                ov.hasSeriesIndex = true;
+                const double rawIdx = query.value(39).toDouble();
+                ov.seriesIndex = std::isfinite(rawIdx) ? rawIdx : 0.0;
+            }
+            if (!query.value(40).isNull()) {
+                ov.hasCover = true;
+                ov.cover = query.value(40).toString();
+            }
+            if (!query.value(41).isNull())
+                ov.updatedAt = query.value(41).toLongLong();
+            if (!ov.isEmpty()) {
+                applyBookOverride(record, ov);
+                if (overridesOut)
+                    overridesOut->insert(record.id, ov);
+            }
+        }
         books.insert(record.id, record);
         pathToId.insert(record.path, record.id);
-        // The fingerprint comes after every column readBookRecord() reads.
-        const QString fp = query.value(query.record().count() - 1).toString();
         if (!fp.isEmpty()) {
             fingerprints.insert(record.id, fp);
             fingerprintToIds.insert(fp, record.id);
         }
     }
+}
+
+bool loadBookRaw(const QSqlDatabase &db, int bookId, BookRecord *out) {
+    if (!db.isOpen() || bookId <= 0 || !out)
+        return false;
+    QSqlQuery q(db);
+    q.prepare(QStringLiteral("SELECT %1 FROM books WHERE id = ? LIMIT 1").arg(bookColumns()));
+    q.addBindValue(bookId);
+    if (!q.exec() || !q.next())
+        return false;
+    *out = readBookRecord(q);
+    return true;
+}
+
+BookOverride readBookOverride(const QSqlDatabase &db, int bookId) {
+    BookOverride ov;
+    if (!db.isOpen() || bookId <= 0)
+        return ov;
+    bool hasOverrides = false;
+    if (!hasTable(db, QStringLiteral("book_overrides"), &hasOverrides) || !hasOverrides)
+        return ov;
+    QSqlQuery q(db);
+    q.prepare(QStringLiteral(
+        "SELECT title, author, series, series_index, cover, updated_at FROM book_overrides WHERE book_id = ? LIMIT 1"));
+    q.addBindValue(bookId);
+    if (!q.exec() || !q.next())
+        return ov;
+    ov.bookId = bookId;
+    if (!q.value(0).isNull()) {
+        ov.hasTitle = true;
+        ov.title = q.value(0).toString();
+    }
+    if (!q.value(1).isNull()) {
+        ov.hasAuthor = true;
+        ov.author = q.value(1).toString();
+    }
+    if (!q.value(2).isNull()) {
+        ov.hasSeries = true;
+        ov.series = q.value(2).toString();
+    }
+    if (!q.value(3).isNull()) {
+        ov.hasSeriesIndex = true;
+        const double rawIdx = q.value(3).toDouble();
+        ov.seriesIndex = std::isfinite(rawIdx) ? rawIdx : 0.0;
+    }
+    if (!q.value(4).isNull()) {
+        ov.hasCover = true;
+        ov.cover = q.value(4).toString();
+    }
+    ov.updatedAt = q.value(5).toLongLong();
+    return ov;
+}
+
+bool writeBookOverride(QSqlDatabase &db, const BookOverride &ov, QString *errorOut) {
+    if (!db.isOpen() || ov.bookId <= 0)
+        return false;
+    if (ov.isEmpty())
+        return deleteBookOverride(db, ov.bookId, errorOut);
+    QSqlQuery q(db);
+    q.prepare(QStringLiteral(
+        "INSERT INTO book_overrides (book_id, title, author, series, series_index, cover, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(book_id) DO UPDATE SET "
+        "title = excluded.title, author = excluded.author, series = excluded.series, "
+        "series_index = excluded.series_index, cover = excluded.cover, updated_at = excluded.updated_at"));
+    q.addBindValue(ov.bookId);
+    q.addBindValue(ov.hasTitle ? QVariant(ov.title.isNull() ? QStringLiteral("") : ov.title) : QVariant());
+    q.addBindValue(ov.hasAuthor ? QVariant(ov.author.isNull() ? QStringLiteral("") : ov.author) : QVariant());
+    q.addBindValue(ov.hasSeries ? QVariant(ov.series.isNull() ? QStringLiteral("") : ov.series) : QVariant());
+    q.addBindValue(ov.hasSeriesIndex ? QVariant(std::isfinite(ov.seriesIndex) ? ov.seriesIndex : 0.0) : QVariant());
+    q.addBindValue(ov.hasCover ? QVariant(ov.cover.isNull() ? QStringLiteral("") : ov.cover) : QVariant());
+    q.addBindValue(ov.updatedAt);
+    return execChecked(q, errorOut);
+}
+
+bool deleteBookOverride(QSqlDatabase &db, int bookId, QString *errorOut) {
+    if (!db.isOpen() || bookId <= 0)
+        return false;
+    QSqlQuery q(db);
+    q.prepare(QStringLiteral("DELETE FROM book_overrides WHERE book_id = ?"));
+    q.addBindValue(bookId);
+    return execChecked(q, errorOut);
+}
+
+bool recordAnnotationTombstone(QSqlDatabase &db, const QString &bookFingerprint, const QString &uuid, qint64 deletedAt,
+                               QString *errorOut) {
+    if (!db.isOpen() || bookFingerprint.isEmpty() || uuid.isEmpty())
+        return true;
+    bool hasTbl = false;
+    if (!hasTable(db, QStringLiteral("annotation_tombstones"), &hasTbl, errorOut))
+        return false;
+    if (!hasTbl)
+        return true;
+    QSqlQuery q(db);
+    q.prepare(QStringLiteral(
+        "INSERT INTO annotation_tombstones (book_fingerprint, uuid, deleted_at) VALUES (?, ?, ?) "
+        "ON CONFLICT(book_fingerprint, uuid) DO UPDATE SET deleted_at = MAX(deleted_at, excluded.deleted_at)"));
+    q.addBindValue(bookFingerprint);
+    q.addBindValue(uuid);
+    q.addBindValue(deletedAt);
+    return execChecked(q, errorOut);
+}
+
+bool removeAnnotationTombstone(QSqlDatabase &db, const QString &bookFingerprint, const QString &uuid,
+                               QString *errorOut) {
+    if (!db.isOpen() || bookFingerprint.isEmpty() || uuid.isEmpty())
+        return true;
+    bool hasTbl = false;
+    if (!hasTable(db, QStringLiteral("annotation_tombstones"), &hasTbl, errorOut))
+        return false;
+    if (!hasTbl)
+        return true;
+    QSqlQuery q(db);
+    q.prepare(QStringLiteral("DELETE FROM annotation_tombstones WHERE book_fingerprint = ? AND uuid = ?"));
+    q.addBindValue(bookFingerprint);
+    q.addBindValue(uuid);
+    return execChecked(q, errorOut);
+}
+
+QHash<QString, qint64> loadAnnotationTombstones(const QSqlDatabase &db, const QString &bookFingerprint) {
+    QHash<QString, qint64> out;
+    if (!db.isOpen() || bookFingerprint.isEmpty())
+        return out;
+    bool hasTbl = false;
+    if (!hasTable(db, QStringLiteral("annotation_tombstones"), &hasTbl) || !hasTbl)
+        return out;
+    QSqlQuery q(db);
+    q.prepare(QStringLiteral("SELECT uuid, deleted_at FROM annotation_tombstones WHERE book_fingerprint = ?"));
+    q.addBindValue(bookFingerprint);
+    if (q.exec()) {
+        while (q.next())
+            out.insert(q.value(0).toString(), q.value(1).toLongLong());
+    }
+    return out;
 }
 
 void loadCollections(const QSqlDatabase &db, QHash<int, LibraryCollectionRow> &collections,
@@ -844,7 +1195,7 @@ void loadHighlightCounts(const QSqlDatabase &db, QHash<int, int> &highlightCount
 
 void loadAll(const QSqlDatabase &db, LibrarySnapshot &out) {
     loadFolders(db, out.folders);
-    loadBooks(db, out.books, out.pathToId, out.fingerprints, out.fingerprintToIds);
+    loadBooks(db, out.books, out.pathToId, out.fingerprints, out.fingerprintToIds, &out.overrides);
     loadCollections(db, out.collections, out.collectionBooks, out.bookCollections);
     loadAudioBadges(db, out.downloadedBooks, out.audiobookBooks);
     loadOnlineMeta(db, out.articleSettingIds, out.sourceUrls, out.voiceNames);
@@ -1040,7 +1391,7 @@ bool updateMissingFlags(QSqlDatabase &db, const QList<QPair<int, bool>> &updates
 bool setBookIntColumn(QSqlDatabase &db, int bookId, const char *column, qint64 value, QString *errorOut) {
     const bool valid = std::strcmp(column, "want_at") == 0 || std::strcmp(column, "listened_at") == 0 ||
                        std::strcmp(column, "finished_at") == 0 || std::strcmp(column, "hidden") == 0 ||
-                       std::strcmp(column, "opened_at") == 0;
+                       std::strcmp(column, "opened_at") == 0 || std::strcmp(column, "seconds_read") == 0;
     Q_ASSERT(valid);
     if (!valid)
         return false;
