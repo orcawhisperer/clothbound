@@ -47,6 +47,8 @@ Cast::Cast(AiServices *ai, AudioCache *cache, Reader *reader, Library *library, 
         connect(catalog, &VoiceCatalog::changed, this, &Cast::changed);
     if (packs)
         connect(packs, &VoicePacks::changed, this, &Cast::changed);
+    if (m_reader && m_reader->bookId() > 0)
+        load();
 }
 
 Cast::~Cast() {

@@ -2848,6 +2848,8 @@ void ClothboundTests::fixAudioScopedCastCancelDoesNotDeadlockSecondCaller() {
         QVERIFY(beforeCount >= 1);
         reloaded.learn(1, resultB);
         QCOMPARE(bobLines(reloaded.members()), beforeCount);
+        reloaded.learn(2, resultB);
+        QCOMPARE(bobLines(reloaded.members()), beforeCount + 1);
     }
 }
 
