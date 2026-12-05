@@ -29,6 +29,12 @@ public:
                     SLOT(onNotificationClosed(uint, uint)));
     }
 
+    // Desktop entry and icon identifier, honoring FLATPAK_ID inside Flatpak sandboxes.
+    static QString desktopEntryId(const QString &flatpakId = qEnvironmentVariable("FLATPAK_ID")) {
+        const QString trimmed = flatpakId.trimmed();
+        return trimmed.isEmpty() ? QStringLiteral("clothbound") : trimmed;
+    }
+
     // A clickable note emits clicked() when it's clicked.
     Q_INVOKABLE void notify(const QString &summary, const QString &body, bool clickable = false) {
         QDBusConnection bus = QDBusConnection::sessionBus();
@@ -39,9 +45,9 @@ public:
         // buttons show its label.
         const QStringList actions =
             clickable ? QStringList{QStringLiteral("default"), tr("Show Clothbound")} : QStringList();
-        const QVariantMap hints{{QStringLiteral("desktop-entry"), QStringLiteral("clothbound")}};
-        message << QStringLiteral("Clothbound") << uint(0) << QStringLiteral("clothbound") << summary << body << actions
-                << hints << int(-1);
+        const QString appId = desktopEntryId();
+        const QVariantMap hints{{QStringLiteral("desktop-entry"), appId}};
+        message << QStringLiteral("Clothbound") << uint(0) << appId << summary << body << actions << hints << int(-1);
         auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(message), this);
         connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, clickable](QDBusPendingCallWatcher *call) {
             const QDBusPendingReply<uint> reply = *call;
@@ -51,6 +57,7 @@ public:
         });
     }
 
+    void registerClickableIdForTesting(uint id) { m_clickable.insert(id); }
     int pendingCount() const { return int(m_clickable.size()); }
 
 signals:

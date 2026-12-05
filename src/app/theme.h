@@ -6,6 +6,7 @@
 #include <QLocalSocket>
 #include <QObject>
 #include <QPointer>
+#include <QStringList>
 #include <QTimer>
 #include <QVariantMap>
 
@@ -20,59 +21,59 @@
 // design's own neutrals. `appearance` can force dark or light over the desktop.
 class Theme : public QObject {
     Q_OBJECT
-    Q_PROPERTY(QString accent READ accent NOTIFY changed)
-    Q_PROPERTY(QString accentForeground READ accentForeground NOTIFY changed)
-    Q_PROPERTY(int radius READ radius NOTIFY changed)
+    Q_PROPERTY(QString accent READ accent NOTIFY paletteChanged)
+    Q_PROPERTY(QString accentForeground READ accentForeground NOTIFY paletteChanged)
+    Q_PROPERTY(int radius READ radius NOTIFY cornersChanged)
     // "match" (follow Hyprland rounding), "rounded", or "sharp".
-    Q_PROPERTY(QString corners READ corners WRITE setCorners NOTIFY changed)
-    Q_PROPERTY(bool light READ light NOTIFY changed)
-    Q_PROPERTY(bool omarchy READ omarchy NOTIFY changed)
-    Q_PROPERTY(bool omarchyAvailable READ omarchyAvailable NOTIFY changed)
+    Q_PROPERTY(QString corners READ corners WRITE setCorners NOTIFY cornersChanged)
+    Q_PROPERTY(bool light READ light NOTIFY paletteChanged)
+    Q_PROPERTY(bool omarchy READ omarchy NOTIFY paletteChanged)
+    Q_PROPERTY(bool omarchyAvailable READ omarchyAvailable NOTIFY paletteChanged)
     Q_PROPERTY(bool hyprlandAvailable READ hyprlandAvailable CONSTANT)
-    Q_PROPERTY(QString background READ background NOTIFY changed)
-    Q_PROPERTY(QString surface READ surface NOTIFY changed)
-    Q_PROPERTY(QString sunken READ sunken NOTIFY changed)
-    Q_PROPERTY(QString deep READ deep NOTIFY changed)
-    Q_PROPERTY(QString text READ text NOTIFY changed)
-    Q_PROPERTY(QString textSecondary READ textSecondary NOTIFY changed)
-    Q_PROPERTY(QString textTertiary READ textTertiary NOTIFY changed)
-    Q_PROPERTY(QString border READ border NOTIFY changed)
-    Q_PROPERTY(QString selection READ selection NOTIFY changed)
-    Q_PROPERTY(QVariantMap colors READ colors NOTIFY changed)
-    // "match" (follow Omarchy), "dark" or "light".
-    Q_PROPERTY(QString appearance READ appearance WRITE setAppearance NOTIFY changed)
+    Q_PROPERTY(QString background READ background NOTIFY paletteChanged)
+    Q_PROPERTY(QString surface READ surface NOTIFY paletteChanged)
+    Q_PROPERTY(QString sunken READ sunken NOTIFY paletteChanged)
+    Q_PROPERTY(QString deep READ deep NOTIFY paletteChanged)
+    Q_PROPERTY(QString text READ text NOTIFY paletteChanged)
+    Q_PROPERTY(QString textSecondary READ textSecondary NOTIFY paletteChanged)
+    Q_PROPERTY(QString textTertiary READ textTertiary NOTIFY paletteChanged)
+    Q_PROPERTY(QString border READ border NOTIFY paletteChanged)
+    Q_PROPERTY(QString selection READ selection NOTIFY paletteChanged)
+    Q_PROPERTY(QVariantMap colors READ colors NOTIFY paletteChanged)
+    // "match" (follow desktop/Omarchy), "dark" or "light".
+    Q_PROPERTY(QString appearance READ appearance WRITE setAppearance NOTIFY appearanceChanged)
     // The type scale, in pixels: caption 11, small 12, body 13, title 15, heading 20, display 28.
     Q_PROPERTY(QVariantMap scale READ scale CONSTANT)
-    Q_PROPERTY(QString ground READ ground NOTIFY changed)
-    Q_PROPERTY(QString sidebar READ sidebar NOTIFY changed)
-    Q_PROPERTY(QString drawer READ drawer NOTIFY changed)
-    Q_PROPERTY(QString raised READ raised NOTIFY changed)
-    Q_PROPERTY(QString overlay READ overlay NOTIFY changed)
-    Q_PROPERTY(QString ink1 READ ink1 NOTIFY changed)
-    Q_PROPERTY(QString ink2 READ ink2 NOTIFY changed)
-    Q_PROPERTY(QString ink3 READ ink3 NOTIFY changed)
-    Q_PROPERTY(QString ink4 READ ink4 NOTIFY changed)
-    Q_PROPERTY(QString quote READ quote NOTIFY changed)
-    Q_PROPERTY(QString hairline READ hairline NOTIFY changed)
-    Q_PROPERTY(QString separator READ separator NOTIFY changed)
-    Q_PROPERTY(QString fill READ fill NOTIFY changed)
-    Q_PROPERTY(QString fillHover READ fillHover NOTIFY changed)
-    Q_PROPERTY(QString fillPressed READ fillPressed NOTIFY changed)
-    Q_PROPERTY(QString accentInk READ accentInk NOTIFY changed)
-    Q_PROPERTY(QString accentOn READ accentOn NOTIFY changed)
-    Q_PROPERTY(QString accentSoft READ accentSoft NOTIFY changed)
-    Q_PROPERTY(QString accentRead READ accentRead NOTIFY changed)
-    Q_PROPERTY(QString focus READ focus NOTIFY changed)
-    Q_PROPERTY(QString positive READ positive NOTIFY changed)
-    Q_PROPERTY(QString positiveSoft READ positiveSoft NOTIFY changed)
-    Q_PROPERTY(QString positiveInk READ positiveInk NOTIFY changed)
-    Q_PROPERTY(QString cloud READ cloud NOTIFY changed)
-    Q_PROPERTY(QString cloudSoft READ cloudSoft NOTIFY changed)
-    Q_PROPERTY(QString cloudInk READ cloudInk NOTIFY changed)
-    Q_PROPERTY(QString danger READ danger NOTIFY changed)
-    Q_PROPERTY(QString scrim READ scrim NOTIFY changed)
-    Q_PROPERTY(QString shadow READ shadow NOTIFY changed)
-    Q_PROPERTY(bool reducedMotion READ reducedMotion WRITE setReducedMotion NOTIFY changed)
+    Q_PROPERTY(QString ground READ ground NOTIFY paletteChanged)
+    Q_PROPERTY(QString sidebar READ sidebar NOTIFY paletteChanged)
+    Q_PROPERTY(QString drawer READ drawer NOTIFY paletteChanged)
+    Q_PROPERTY(QString raised READ raised NOTIFY paletteChanged)
+    Q_PROPERTY(QString overlay READ overlay NOTIFY paletteChanged)
+    Q_PROPERTY(QString ink1 READ ink1 NOTIFY paletteChanged)
+    Q_PROPERTY(QString ink2 READ ink2 NOTIFY paletteChanged)
+    Q_PROPERTY(QString ink3 READ ink3 NOTIFY paletteChanged)
+    Q_PROPERTY(QString ink4 READ ink4 NOTIFY paletteChanged)
+    Q_PROPERTY(QString quote READ quote NOTIFY paletteChanged)
+    Q_PROPERTY(QString hairline READ hairline NOTIFY paletteChanged)
+    Q_PROPERTY(QString separator READ separator NOTIFY paletteChanged)
+    Q_PROPERTY(QString fill READ fill NOTIFY paletteChanged)
+    Q_PROPERTY(QString fillHover READ fillHover NOTIFY paletteChanged)
+    Q_PROPERTY(QString fillPressed READ fillPressed NOTIFY paletteChanged)
+    Q_PROPERTY(QString accentInk READ accentInk NOTIFY paletteChanged)
+    Q_PROPERTY(QString accentOn READ accentOn NOTIFY paletteChanged)
+    Q_PROPERTY(QString accentSoft READ accentSoft NOTIFY paletteChanged)
+    Q_PROPERTY(QString accentRead READ accentRead NOTIFY paletteChanged)
+    Q_PROPERTY(QString focus READ focus NOTIFY paletteChanged)
+    Q_PROPERTY(QString positive READ positive NOTIFY paletteChanged)
+    Q_PROPERTY(QString positiveSoft READ positiveSoft NOTIFY paletteChanged)
+    Q_PROPERTY(QString positiveInk READ positiveInk NOTIFY paletteChanged)
+    Q_PROPERTY(QString cloud READ cloud NOTIFY paletteChanged)
+    Q_PROPERTY(QString cloudSoft READ cloudSoft NOTIFY paletteChanged)
+    Q_PROPERTY(QString cloudInk READ cloudInk NOTIFY paletteChanged)
+    Q_PROPERTY(QString danger READ danger NOTIFY paletteChanged)
+    Q_PROPERTY(QString scrim READ scrim NOTIFY paletteChanged)
+    Q_PROPERTY(QString shadow READ shadow NOTIFY paletteChanged)
+    Q_PROPERTY(bool reducedMotion READ reducedMotion WRITE setReducedMotion NOTIFY motionChanged)
 
 public:
     enum class SystemColorScheme { Unknown, Dark, Light };
@@ -158,15 +159,22 @@ public:
     static QHash<QString, QString> fallbackLightPalette();
     // Black or white, whichever reads on `color` (WCAG relative luminance).
     static QString readableOn(const QString &color);
+    // Watched filesystem paths (exposed for tests and diagnostics).
+    QStringList watchedPaths() const { return m_watcher.files() + m_watcher.directories(); }
 
 signals:
+    void paletteChanged();
+    void appearanceChanged();
+    void cornersChanged();
+    void motionChanged();
+    // Aggregate signal emitted at most once per actual state change.
     void changed();
 
 private slots:
     void onPortalSettingChanged(const QString &namespaceName, const QString &key, const QDBusVariant &value);
 
 private:
-    void reload();
+    bool reload(bool emitAggregate = true);
     void connectSystemColorScheme();
     void connectHyprEvents();
     void refreshRounding();

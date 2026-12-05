@@ -1,70 +1,27 @@
-// Clothbound — an ebook reader for Omarchy: your EPUBs and PDFs in one library,
-// and a calm page to read them on.
+// Clothbound — a calm, local-first EPUB and PDF reader for Linux:
+// your books in one library, and a clean page to read them on.
 
-#include "ai/aiservices.h"
-#include "audio/audiocache.h"
-#include "formats/bookscheme.h"
-#include "formats/coverprovider.h"
-#include "ai/gemini.h"
-#include "ai/localmodels.h"
-#include "ai/companion.h"
-#include "audio/cast.h"
-#include "audio/audiobook.h"
-#include "ai/illustrator.h"
-#include "formats/pdfpages.h"
-#include "app/systemcheck.h"
-#include "ai/localsetup.h"
-#include "ai/keystore.h"
+#include "app/appcontext.h"
 #include "app/cli.h"
-#include "library/library.h"
-#include "library/libraryfinder.h"
-#include "library/libraryindex.h"
-#include "audio/narration.h"
-#include "audio/voicecatalog.h"
-#include "audio/mpris.h"
-#include "audio/download.h"
-#include "ai/booksearch.h"
-#include "library/marks.h"
-#include "audio/localspeech.h"
-#include "audio/voicepacks.h"
-#include "app/pointerdriver.h"
+#include "app/instance.h"
 #include "app/migration.h"
 #include "app/notifier.h"
-#include "app/instance.h"
-#include "app/portalfilepicker.h"
-#include "reader/reader.h"
-#include "reader/readerimageprovider.h"
+#include "app/pointerdriver.h"
 #include "app/surfacewatcher.h"
-#include "app/theme.h"
-#include "app/translator.h"
-#include "app/trayicon.h"
+#include "library/library.h"
 #include "mcp/mcpserver.h"
-#include "online/opdsclient.h"
-#include "online/webimporter.h"
 
 #include <QCommandLineParser>
 #include <QCoreApplication>
-#include <QDBusConnection>
-#include <QDBusMessage>
-#include <QDBusPendingCallWatcher>
-#include <QDBusPendingReply>
-#include <QDBusVariant>
 #include <QElapsedTimer>
 #include <QFile>
-#include <QFileInfo>
-#include <QFont>
-#include <QFontDatabase>
 #include <QGuiApplication>
 #include <QIcon>
 #include <QLoggingCategory>
-#include <QNetworkAccessManager>
-#include <QNetworkRequest>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
-#include <QQmlNetworkAccessManagerFactory>
 #include <QQmlExpression>
 #include <QQuickItem>
-#include <QQuickStyle>
 #include <QQuickWindow>
 #include <QSGRendererInterface>
 #include <QSettings>
@@ -72,68 +29,16 @@
 #include <QThread>
 #include <QTimer>
 #include <QUrl>
+#include <QVariant>
 #include <QWebEngineUrlScheme>
-#include <QWindow>
-#include <QtWebEngineQuick/QQuickWebEngineProfile>
 #include <QtWebEngineQuick/qtwebenginequickglobal.h>
 #include <cstdio>
+#include <memory>
 
 // Qt's own words in text fields' right-click menus, which reach the
 // Translator because it ignores the context.
 [[maybe_unused]] static const char *const qtStrings[] = {QT_TR_NOOP("Cut"), QT_TR_NOOP("Copy"), QT_TR_NOOP("Paste"),
                                                          QT_TR_NOOP("Select All")};
-
-// Normalizes either a local file path or a file:// URI to an absolute path.
-static QString normalizeBookArg(const QString &arg) {
-    if (arg.isEmpty())
-        return {};
-    if (arg.startsWith(QLatin1String("file://"), Qt::CaseInsensitive)) {
-        QUrl url = QUrl::fromEncoded(arg.toUtf8(), QUrl::StrictMode);
-        if (!url.isValid())
-            url = QUrl(arg);
-        if (url.isLocalFile())
-            return QFileInfo(url.toLocalFile()).absoluteFilePath();
-    }
-    return QFileInfo(arg).absoluteFilePath();
-}
-
-static bool passBooksToRunning(const QStringList &books) {
-    if (books.isEmpty())
-        return Instance::passToRunning({});
-    bool handed = false;
-    for (const QString &book : books) {
-        if (!Instance::passToRunning(book))
-            return handed;
-        handed = true;
-    }
-    return handed;
-}
-
-// The desktop's interface font, e.g. "Adwaita Sans 11", from the settings
-// portal (as Hype does), queried asynchronously so cold start never blocks.
-static void adoptDesktopFont(QObject *context) {
-    QDBusConnection bus = QDBusConnection::sessionBus();
-    if (!bus.isConnected())
-        return;
-    auto call = QDBusMessage::createMethodCall("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
-                                               "org.freedesktop.portal.Settings", "ReadOne");
-    call.setArguments({"org.gnome.desktop.interface", "font-name"});
-    auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(call), context);
-    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, context, [](QDBusPendingCallWatcher *pending) {
-        const QDBusPendingReply<QDBusVariant> reply = *pending;
-        pending->deleteLater();
-        if (!reply.isValid())
-            return;
-        const QString name = reply.value().variant().toString();
-        const int space = name.lastIndexOf(' ');
-        const double size = name.mid(space + 1).toDouble();
-        if (space <= 0 || size <= 0)
-            return;
-        QFont font(name.left(space));
-        font.setPointSizeF(size);
-        QGuiApplication::setFont(font);
-    });
-}
 
 static bool debugEnabled() {
     return qEnvironmentVariableIsSet("CLOTHBOUND_DEBUG") || qEnvironmentVariableIsSet("DOGEAR_DEBUG");
@@ -193,7 +98,8 @@ static void registerBookScheme() {
 
 static void configureParser(QCommandLineParser &args, QCommandLineOption &runOption, QCommandLineOption &delayOption,
                             QCommandLineOption &stepOption) {
-    args.setApplicationDescription(QStringLiteral("A calm, local-first EPUB and PDF reader for Linux.\n\n") + cliSummary());
+    args.setApplicationDescription(QStringLiteral("A calm, local-first EPUB and PDF reader for Linux.\n\n") +
+                                   cliSummary());
     args.addHelpOption();
     args.addVersionOption();
     args.addPositionalArgument(QStringLiteral("book"), QStringLiteral("One or more EPUB or PDF books to open"),
@@ -248,7 +154,8 @@ int main(int argc, char *argv[]) {
         }
 
         QCommandLineParser infoArgs;
-        QCommandLineOption infoRun(QStringLiteral("run"), QStringLiteral("Evaluate a QML expression in the window (repeatable)"),
+        QCommandLineOption infoRun(QStringLiteral("run"),
+                                   QStringLiteral("Evaluate a QML expression in the window (repeatable)"),
                                    QStringLiteral("expression"));
         QCommandLineOption infoDelay(QStringLiteral("delay"), QStringLiteral("Milliseconds before the first --run step"),
                                      QStringLiteral("ms"), QStringLiteral("1500"));
@@ -272,7 +179,8 @@ int main(int argc, char *argv[]) {
         QCoreApplication::setOrganizationDomain(QStringLiteral("clothbound.app"));
         QCoreApplication::setApplicationVersion(CLOTHBOUND_VERSION);
         QCommandLineParser preArgs;
-        QCommandLineOption preRun(QStringLiteral("run"), QStringLiteral("Evaluate a QML expression in the window (repeatable)"),
+        QCommandLineOption preRun(QStringLiteral("run"),
+                                  QStringLiteral("Evaluate a QML expression in the window (repeatable)"),
                                   QStringLiteral("expression"));
         QCommandLineOption preDelay(QStringLiteral("delay"), QStringLiteral("Milliseconds before the first --run step"),
                                     QStringLiteral("ms"), QStringLiteral("1500"));
@@ -287,7 +195,7 @@ int main(int argc, char *argv[]) {
             QStringList handoffBooks;
             for (const QString &arg : preArgs.positionalArguments())
                 handoffBooks.append(normalizeBookArg(arg));
-            if (passBooksToRunning(handoffBooks))
+            if (Instance::passBatchToRunning(handoffBooks))
                 return 0;
         } else if (!preArgs.errorText().isEmpty()) {
             // Invalid CLI option: fail fast without launching QtWebEngine.
@@ -354,249 +262,103 @@ int main(int argc, char *argv[]) {
         bookFiles.append(normalizeBookArg(arg));
     Instance instance;
     if (!scripted && !instance.claim()) {
-        if (passBooksToRunning(bookFiles))
+        if (Instance::passBatchToRunning(bookFiles))
             return 0;
         // Another instance holds the lock (possibly still starting up before
         // registering on D-Bus). Retry handoff briefly, then exit rather than
         // starting a second GUI against the same SQLite/audio stores.
         for (int attempt = 0; attempt < 10; ++attempt) {
             QThread::msleep(100);
-            if (passBooksToRunning(bookFiles))
+            if (Instance::passBatchToRunning(bookFiles))
                 return 0;
         }
         fprintf(stderr, "Another Clothbound instance is already running for this library.\n");
         return 1;
     }
 
-    // Installed before anything is translated, and every qsTr() binding is
-    // re-evaluated when the Omarchy language changes.
-    Translator translator;
-    app.installTranslator(&translator);
-    for (const char *font : {":/fonts/Literata.ttf", ":/fonts/Literata-Italic.ttf"})
-        QFontDatabase::addApplicationFont(font);
-    // Inter's variable font names its family "Inter Variable".
-    const QStringList interFamilies =
-        QFontDatabase::applicationFontFamilies(QFontDatabase::addApplicationFont(QStringLiteral(":/fonts/Inter.ttf")));
-    // The interface is set in Inter at 13 px, as designed, unless the reader
-    // asked for the desktop's own font in Settings.
     const QSettings appearance(QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) +
                                    QStringLiteral("/settings.ini"),
                                QSettings::IniFormat);
-    if (appearance.value(QStringLiteral("appearance/desktopFont"), false).toBool()) {
-        adoptDesktopFont(&app);
-    } else {
-        QFont inter(interFamilies.value(0, QStringLiteral("Inter")));
-        inter.setPixelSize(13);
-        inter.setHintingPreference(QFont::PreferNoHinting);
-        QGuiApplication::setFont(inter);
-    }
-    // Clothbound's own Controls style (src/ui/style/Clothbound), on top of Basic.
-    QQuickStyle::setStyle(QStringLiteral("Clothbound"));
-    prof.mark("fonts_and_style");
 
-    Theme theme;
-    theme.setAppearance(appearance.value(QStringLiteral("appearance/mode"), QStringLiteral("match")).toString());
-    theme.setCorners(appearance.value(QStringLiteral("appearance/corners"), QStringLiteral("match")).toString());
-    theme.setReducedMotion(appearance.value(QStringLiteral("appearance/reducedMotion"), false).toBool());
-    Library library;
-    if (!library.open()) {
-        fprintf(stderr, "The library can't be opened: %s\n", qPrintable(library.errorString()));
+    // Declared BEFORE QQmlApplicationEngine so every service in AppContext
+    // (including OpdsClient backing OpdsCoverProvider) strictly outlives QML
+    // engine teardown in reverse stack destruction order.
+    AppContext ctx;
+    if (!ctx.initialize(app, appearance, [&prof](const char *phase) { prof.mark(phase); })) {
+        fprintf(stderr, "The library can't be opened: %s\n", qPrintable(ctx.errorString()));
         return 1;
     }
-    PortalFilePicker picker;
-    prof.mark("theme_and_library");
-
-    // The reading surface's own profile: Qt's default QQuickWebEngineProfile is
-    // off-the-record with an in-memory HTTP cache (nothing written to disk, no
-    // cookies), serves books solely from their ZIPs, and blocks all network I/O.
-    // LazyWebProfile defers creating defaultProfile() (and Chromium's child
-    // processes) until the first EPUB is opened.
-    BookScheme bookScheme;
-    OfflineInterceptor offline;
-    LazyWebProfile webProfile(&bookScheme, &offline);
-    Reader reader(&library, &bookScheme);
-    prof.mark("webengine_profile");
-
-    // The composition root for intelligence: Gemini is today's provider,
-    // with its key in the keyring. Features only ever see AiServices.
-    GeminiProvider gemini;
-    SecretKeyStore keys;
-    AiServices ai(&gemini, nullptr, library.database().connectionName());
-    ai.lookUpKeyIn(&keys);
-    // Models the reader runs on this computer, for text work routed there.
-    LocalModels localModels;
-    ai.setLocalModels(&localModels);
-    prof.mark("services_ai");
-    // Built-in voices: made on this computer, from voices downloaded on request.
-    VoicePacks voicePacks(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/voices"));
-    LocalSpeech localSpeech(&voicePacks);
-    ai.setLocalSpeech(&localSpeech);
-    AudioCache audioCache(QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + QStringLiteral("/audio"),
-                          library.database().connectionName());
-    SystemCheck systemCheck(&ai, &localSpeech);
-    LocalSetup localSetup(&ai);
-    VoiceCatalog voices(&ai, &audioCache, &reader, library.database().connectionName(),
-                        QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + QStringLiteral("/voices.json"));
-    // Constructed before Narration and Download so Cast outlives both during
-    // stack unwinding (avoiding dangling m_cast pointers on shutdown).
-    Cast cast(&ai, &audioCache, &reader, &library, &voices, &voicePacks);
-    Narration narration(&ai, &audioCache, &reader, &library);
-    QObject::connect(&app, &QCoreApplication::aboutToQuit, &narration, &Narration::stop);
-    Mpris mpris(&narration, &reader, &library);
-    Download download(&ai, &audioCache, &reader, &narration);
-    narration.setCast(&cast);
-    download.setCast(&cast);
-    Audiobook audiobook(&audioCache, &download, &reader, &library);
-    prof.mark("services_audio");
-    BookSearch bookSearch(&reader);
-    bookSearch.setMeaning(&ai, library.database().connectionName());
-    Marks marks(&library);
-    Companion companion(&ai, &reader, library.database().connectionName());
-    Illustrator illustrator(&ai, &reader, library.database().connectionName(),
-                            QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/illustrations"));
-    // Declared after `library` and `keys` so both are destroyed first on shutdown.
-    const QString onlineStorageDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-    WebImporter webImporter(&library, onlineStorageDir);
-    OpdsClient opds(&library, &keys, onlineStorageDir);
-    QObject::connect(&reader, &Reader::bookChanged, &marks, [&marks, &reader] { marks.setBook(reader.bookId()); });
-
-    LibraryFinder libraryFinder;
-    // Every book's words, searchable from the palette, read in gently after
-    // start-up and after each scan.
-    LibraryIndex libraryIndex;
-    prof.mark("services_reader_online");
-    auto indexLibrary = [&library, &libraryIndex] {
-        QList<LibraryIndex::Source> books;
-        for (const BookRecord &r : library.visibleRecords())
-            books.append({r.id, r.path, r.format, r.mtime});
-        libraryIndex.update(books);
-    };
-    QObject::connect(&library, &Library::scanFinished, &libraryIndex, [indexLibrary] { indexLibrary(); });
-    QTimer::singleShot(8000, &libraryIndex, indexLibrary);
-
-    // Declared BEFORE QQmlApplicationEngine so every context object and the
-    // raw QQmlNetworkAccessManagerFactory outlive engine teardown in reverse
-    // stack destruction order.
-    Notifier notifier;
-    TrayIcon trayIcon;
-    SurfaceWatcher surfaceWatcher;
-    // Use HTTP/1.1 for QML remote cover thumbnails (e.g. covers.openlibrary.org)
-    // to prevent Qt 6 HTTP/2 "Data on closed stream" / half-closed stream errors.
-    class Http1NetworkAccessManager : public QNetworkAccessManager {
-    public:
-        using QNetworkAccessManager::QNetworkAccessManager;
-    protected:
-        QNetworkReply *createRequest(Operation op, const QNetworkRequest &originalReq,
-                                     QIODevice *outgoingData = nullptr) override {
-            QNetworkRequest req(originalReq);
-            if (req.url().scheme().startsWith(QLatin1String("http"), Qt::CaseInsensitive))
-                req.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
-            return QNetworkAccessManager::createRequest(op, req, outgoingData);
-        }
-    };
-    class Http1NamFactory : public QQmlNetworkAccessManagerFactory {
-    public:
-        QNetworkAccessManager *create(QObject *parent) override { return new Http1NetworkAccessManager(parent); }
-    };
-    Http1NamFactory qmlNetFactory;
 
     QQmlApplicationEngine engine;
-    engine.setNetworkAccessManagerFactory(&qmlNetFactory);
-    struct NamFactoryGuard {
-        QQmlApplicationEngine &engine;
-        ~NamFactoryGuard() { engine.setNetworkAccessManagerFactory(nullptr); }
-    } namFactoryGuard{engine};
-    engine.addImportPath(QStringLiteral("qrc:/ui/style"));
-    QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
-    QObject::connect(&engine, &QQmlEngine::warnings, [](const QList<QQmlError> &errors) {
-        for (const auto &error : errors)
-            fprintf(stderr, "%s\n", qPrintable(error.toString()));
-    });
-    engine.rootContext()->setContextProperty("translator", &translator);
-    engine.rootContext()->setContextProperty("theme", &theme);
-    engine.rootContext()->setContextProperty("library", &library);
-    engine.rootContext()->setContextProperty("libraryFinder", &libraryFinder);
-    engine.rootContext()->setContextProperty("libraryIndex", &libraryIndex);
-    engine.rootContext()->setContextProperty("picker", &picker);
-    engine.rootContext()->setContextProperty("reader", &reader);
-    engine.rootContext()->setContextProperty("ai", &ai);
-    engine.rootContext()->setContextProperty("narration", &narration);
-    engine.rootContext()->setContextProperty("voices", &voices);
-    engine.rootContext()->setContextProperty("download", &download);
-    engine.rootContext()->setContextProperty("bookSearch", &bookSearch);
-    engine.rootContext()->setContextProperty("marks", &marks);
-    engine.rootContext()->setContextProperty("companion", &companion);
-    engine.rootContext()->setContextProperty("cast", &cast);
-    engine.rootContext()->setContextProperty("audiobook", &audiobook);
-    engine.rootContext()->setContextProperty("illustrator", &illustrator);
-    engine.rootContext()->setContextProperty("voicePacks", &voicePacks);
-    engine.rootContext()->setContextProperty("webImporter", &webImporter);
-    engine.rootContext()->setContextProperty("opds", &opds);
-    engine.rootContext()->setContextProperty("desktop", &notifier);
-    engine.rootContext()->setContextProperty("trayIcon", &trayIcon);
-    engine.rootContext()->setContextProperty("instance", &instance);
-    engine.rootContext()->setContextProperty("surfaceWatcher", &surfaceWatcher);
-    engine.rootContext()->setContextProperty("systemCheck", &systemCheck);
-    engine.rootContext()->setContextProperty("localSetup", &localSetup);
-    engine.rootContext()->setContextProperty("localSpeech", &localSpeech);
-    engine.rootContext()->setContextProperty("audioCache", &audioCache);
-    engine.rootContext()->setContextProperty("webProfileProvider", &webProfile);
-    engine.rootContext()->setContextProperty("debugMode", debugEnabled());
-    engine.rootContext()->setContextProperty(
-        "settingsUrl", QUrl::fromLocalFile(QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) +
-                                           QStringLiteral("/settings.ini")));
-    engine.rootContext()->setContextProperty("executablePath", QCoreApplication::applicationFilePath());
-    engine.rootContext()->setContextProperty("hasCoverProvider", true);
-    engine.addImageProvider(QStringLiteral("cover"), new CoverProvider);
-    engine.addImageProvider(QStringLiteral("pdf"), new PdfPages);
-    engine.addImageProvider(QStringLiteral("bookimg"), new ReaderImageProvider);
-    engine.addImageProvider(QStringLiteral("opdscover"), new OpdsCoverProvider(&opds));
+    ctx.wireEngine(engine, instance, debugEnabled());
     engine.load(QUrl("qrc:/ui/Main.qml"));
     prof.mark("qml_engine_load");
     if (engine.rootObjects().isEmpty())
         return 1;
-    // Defer CLI book imports until the event loop is running so incoming D-Bus
-    // single-instance handoffs are serviced immediately instead of timing out.
-    if (!bookFiles.isEmpty()) {
-        QObject *root = engine.rootObjects().first();
-        QTimer::singleShot(0, root, [&library, &notifier, root, bookFiles] {
-            int bookToOpen = 0;
-            QStringList startupErrors;
-            for (const QString &file : bookFiles) {
-                const int id = library.addBookFile(file);
-                if (id) {
-                    if (!bookToOpen)
-                        bookToOpen = id;
+
+    QObject *root = engine.rootObjects().first();
+
+    // Shared incoming-argument handler for both cold start and warm D-Bus
+    // single-instance handoff. Validated clothbound://add?url=... links are
+    // routed to confirmDeepLinkAdd in QML (never silently imported).
+    auto handleIncomingItems = [&ctx, root](const QStringList &items) {
+        Library *library = ctx.library();
+        Notifier *notifier = ctx.notifier();
+        int bookToOpen = 0;
+        QStringList errors;
+        QStringList deepLinks;
+        for (const QString &raw : items) {
+            const QString item = normalizeBookArg(raw);
+            if (item.isEmpty())
+                continue;
+            if (isDeepLinkArg(item)) {
+                QString decodedUrl;
+                QString linkErr;
+                if (parseDeepLinkAddUrl(item, &decodedUrl, &linkErr)) {
+                    deepLinks.append(decodedUrl);
                 } else {
-                    fprintf(stderr, "%s\n", qPrintable(library.errorString()));
-                    startupErrors.append(library.errorString());
+                    fprintf(stderr, "Rejected deep link: %s\n", qPrintable(linkErr));
+                    errors.append(linkErr);
                 }
+                continue;
             }
-            if (bookToOpen)
-                QMetaObject::invokeMethod(root, "openBook", Q_ARG(QVariant, bookToOpen));
-            if (!startupErrors.isEmpty())
-                notifier.notify(QObject::tr("Clothbound can't open this book"), startupErrors.first());
-        });
-    }
-    // Opened again: the window comes back (Instance), and a book named then
-    // joins the library and opens.
-    if (QObject *root = engine.rootObjects().first()) {
-        instance.setWindow(qobject_cast<QWindow *>(root));
-        QObject::connect(&instance, &Instance::activated, root, [&library, &notifier, root](const QString &book) {
-            const QString file = normalizeBookArg(book);
-            if (file.isEmpty())
-                return;
-            if (const int id = library.addBookFile(file))
-                QMetaObject::invokeMethod(root, "openBook", Q_ARG(QVariant, id));
-            else
-                notifier.notify(QObject::tr("Clothbound can't open this book"), library.errorString());
-        });
-    }
-    // Watch window exposure, scene-graph rebuilds, and Hyprland workspace
-    // switches so the reading surface always acquires a fresh compositor frame
-    // on return (even when tiled and unfocused).
-    if (auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first())) {
-        surfaceWatcher.attach(window);
+            const int id = library->addBookFile(item);
+            if (id) {
+                if (!bookToOpen)
+                    bookToOpen = id;
+            } else {
+                fprintf(stderr, "%s\n", qPrintable(library->errorString()));
+                errors.append(library->errorString());
+            }
+        }
+        if (bookToOpen)
+            QMetaObject::invokeMethod(root, "openBook", Q_ARG(QVariant, bookToOpen));
+        for (const QString &decodedUrl : std::as_const(deepLinks))
+            QMetaObject::invokeMethod(root, "confirmDeepLinkAdd", Q_ARG(QVariant, decodedUrl));
+        if (!errors.isEmpty())
+            notifier->notify(QObject::tr("Clothbound can't open this book"), errors.first());
+    };
+
+    // Defer CLI book imports / deep links until the event loop is running so
+    // incoming D-Bus single-instance handoffs are serviced immediately.
+    if (!bookFiles.isEmpty())
+        QTimer::singleShot(0, root, [handleIncomingItems, bookFiles] { handleIncomingItems(bookFiles); });
+
+    // Opened again: the window comes back (Instance), and any books or
+    // validated deep links passed to the second launch are handled identically.
+    QObject::connect(&instance, &Instance::activated, root, [handleIncomingItems](const QString &book) {
+        if (!book.isEmpty())
+            handleIncomingItems({book});
+    });
+    QObject::connect(&instance, &Instance::activatedBatch, root, [handleIncomingItems](const QStringList &books) {
+        if (!books.isEmpty())
+            handleIncomingItems(books);
+    });
+
+    // Attach window to Instance, PortalFilePicker (parent_window), and
+    // SurfaceWatcher (exposure, scene-graph rebuilds, Hyprland workspace return).
+    if (auto *window = qobject_cast<QQuickWindow *>(root)) {
+        ctx.attachWindow(window, instance);
         if (prof.enabled) {
             auto firstFrameConn = std::make_shared<QMetaObject::Connection>();
             *firstFrameConn = QObject::connect(
@@ -610,7 +372,6 @@ int main(int argc, char *argv[]) {
                         api == QSGRendererInterface::OpenGL     ? "OpenGL"
                         : api == QSGRendererInterface::Vulkan   ? "Vulkan"
                         : api == QSGRendererInterface::Software ? "Software"
-                        : api == QSGRendererInterface::Metal    ? "Metal"
                                                                 : "Other";
                     // Emit metrics on the GUI thread right after the first frame swap.
                     QMetaObject::invokeMethod(
@@ -691,17 +452,11 @@ int main(int argc, char *argv[]) {
         }
         // While debugging, a pointer that --run can move.
         if (debugEnabled())
-            engine.rootContext()->setContextProperty("pointer", new PointerDriver(window, &app));
+            engine.rootContext()->setContextProperty(QStringLiteral("pointer"), new PointerDriver(window, &app));
     }
-    // The desktop's media controls can ask for the window.
-    QObject::connect(&mpris, &Mpris::raiseRequested, &instance, [&instance] { instance.bringBack(); });
-    // New books in watched folders are picked up each time Clothbound starts.
-    if (!library.folders().isEmpty())
-        QTimer::singleShot(400, &library, &Library::rescan);
 
     const QStringList steps = args.values(runOption);
     if (!steps.isEmpty() || args.isSet("screenshot")) {
-        QObject *root = engine.rootObjects().first();
         const int delay = args.value(delayOption).toInt(), step = args.value(stepOption).toInt();
         for (int i = 0; i < steps.size(); ++i)
             QTimer::singleShot(delay + i * step, root, [root, code = steps[i]] {

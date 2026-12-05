@@ -100,10 +100,16 @@ public:
     TrayMenuLayoutItem buildMenuLayout(int parentId, int recursionDepth) const;
     TrayPixmapList iconPixmaps() const;
     uint menuRevision() const { return m_menuRevision; }
+    static QString iconId(const QString &flatpakId = qEnvironmentVariable("FLATPAK_ID"));
+    static QString menuTextDirection();
 
     void handleMenuEvent(int id, const QString &eventId);
     void handleActivate();
     void handleSecondaryActivate();
+
+public slots:
+    // Retranslates tray menu labels after a live Translator language switch.
+    void retranslate();
 
 signals:
     void availableChanged();

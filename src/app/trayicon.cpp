@@ -8,6 +8,7 @@
 #include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
 #include <QDBusServiceWatcher>
+#include <QGuiApplication>
 #include <QIcon>
 #include <QImage>
 #include <QPixmap>
@@ -87,17 +88,14 @@ public:
     QString title() const { return QStringLiteral("Clothbound"); }
     QString status() const { return m_owner->visible() ? QStringLiteral("Active") : QStringLiteral("Passive"); }
     uint windowId() const { return 0; }
-    QString iconName() const {
-        const QString flatpakId = qEnvironmentVariable("FLATPAK_ID").trimmed();
-        return flatpakId.isEmpty() ? QStringLiteral("clothbound") : flatpakId;
-    }
+    QString iconName() const { return TrayIcon::iconId(); }
     TrayPixmapList iconPixmap() const { return m_owner->iconPixmaps(); }
     QString overlayIconName() const { return {}; }
     TrayPixmapList overlayIconPixmap() const { return {}; }
     QString attentionIconName() const { return {}; }
     TrayPixmapList attentionIconPixmap() const { return {}; }
     QString attentionMovieName() const { return {}; }
-    TrayToolTip toolTip() const { return {QStringLiteral("clothbound"), {}, QStringLiteral("Clothbound"), m_owner->tooltip()}; }
+    TrayToolTip toolTip() const { return {iconName(), {}, QStringLiteral("Clothbound"), m_owner->tooltip()}; }
     bool itemIsMenu() const { return false; }
     QDBusObjectPath menu() const { return QDBusObjectPath(QString::fromLatin1(kMenuPath)); }
 
@@ -132,7 +130,7 @@ public:
         : QDBusAbstractAdaptor(parent), m_owner(owner) {}
 
     uint version() const { return 3; }
-    QString textDirection() const { return QStringLiteral("ltr"); }
+    QString textDirection() const { return TrayIcon::menuTextDirection(); }
     QString status() const { return QStringLiteral("normal"); }
     QStringList iconThemePath() const { return {}; }
 
@@ -293,6 +291,17 @@ TrayIcon::TrayIcon(QObject *parent) : QObject(parent) {
 TrayIcon::~TrayIcon() { unregisterItem(); }
 
 TrayPixmapList TrayIcon::iconPixmaps() const { return m_pixmaps; }
+
+QString TrayIcon::iconId(const QString &flatpakId) {
+    const QString trimmed = flatpakId.trimmed();
+    return trimmed.isEmpty() ? QStringLiteral("clothbound") : trimmed;
+}
+
+QString TrayIcon::menuTextDirection() {
+    return QGuiApplication::layoutDirection() == Qt::RightToLeft ? QStringLiteral("rtl") : QStringLiteral("ltr");
+}
+
+void TrayIcon::retranslate() { notifyMenuChanged(); }
 
 void TrayIcon::setVisible(bool visible) {
     if (visible == m_visible)

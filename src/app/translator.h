@@ -10,6 +10,7 @@
 #include <QTranslator>
 #include <atomic>
 #include <memory>
+#include <optional>
 
 // Follows the language picked under Omarchy's Setup > Language. Catalogs are
 // flat JSON objects from English source text to translation, one per Omarchy
@@ -35,10 +36,15 @@ public:
                       int n = -1) const override;
 
     static QString readLanguage(const QString &path);
+    static QString systemLanguage(const QLocale &locale = QLocale::system());
+    static QString mapBaseLanguage(const QString &code);
     static QString pluralCategory(const QString &language, long long count);
     static QLocale formatLocale(const QString &language);
     static QStringList catalogSearchPaths();
     static QString resolveCatalogFile(const QString &code, const QString &explicitDirectory = {});
+
+    void setSystemLocaleForTesting(const QLocale &locale);
+    QStringList watchedPaths() const { return m_watcher.files() + m_watcher.directories(); }
 
 signals:
     void changed();
@@ -61,6 +67,7 @@ private:
         QHash<QByteArray, CatalogEntry> entries;
         bool empty = true;
         bool englishPluralsOnly = false;
+        bool hasContextualKeys = false;
     };
 
     // m_lock protects m_language and m_languageOverride; translate() and
@@ -69,6 +76,7 @@ private:
     mutable QReadWriteLock m_lock;
     QString m_language;
     QString m_languageOverride;
+    std::optional<QLocale> m_systemLocaleOverride;
     std::atomic<std::shared_ptr<const Catalog>> m_catalog;
     std::atomic_bool m_emptyCatalog{true};
     std::atomic_bool m_englishPluralsOnly{false};

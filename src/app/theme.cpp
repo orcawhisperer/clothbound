@@ -67,7 +67,7 @@ Theme::Theme(const QString &directory, QObject *parent, const QString &hyprSocke
     m_debounce.setInterval(80);
     connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] { m_debounce.start(); });
     connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, [this] { m_debounce.start(); });
-    connect(&m_debounce, &QTimer::timeout, this, &Theme::reload);
+    connect(&m_debounce, &QTimer::timeout, this, [this] { reload(); });
 
     // Corners follow Hyprland's effective rounding via Hyprland's UNIX sockets
     // directly: listen on .socket2.sock for configreloaded events (zero
@@ -209,8 +209,10 @@ void Theme::refreshRounding() {
         socket->deleteLater();
         if (value.isDouble() && value.toInt(-1) >= 0 && value.toInt() != m_desktopRadius) {
             m_desktopRadius = value.toInt();
-            if (m_corners == QLatin1String("match"))
+            if (m_corners == QLatin1String("match")) {
+                emit cornersChanged();
                 emit changed();
+            }
         }
     };
     connect(timeout, &QTimer::timeout, socket, [socket, finish] {
@@ -457,6 +459,7 @@ void Theme::setCorners(const QString &corners) {
     if (value == m_corners)
         return;
     m_corners = value;
+    emit cornersChanged();
     emit changed();
 }
 
@@ -465,7 +468,8 @@ void Theme::setAppearance(const QString &appearance) {
     if (value == m_appearance)
         return;
     m_appearance = value;
-    reload();
+    reload(false);
+    emit appearanceChanged();
     emit changed();
 }
 
@@ -473,6 +477,7 @@ void Theme::setReducedMotion(bool reduced) {
     if (reduced == m_reducedMotion)
         return;
     m_reducedMotion = reduced;
+    emit motionChanged();
     emit changed();
 }
 
@@ -481,21 +486,52 @@ QVariantMap Theme::scale() {
             {"heading", 20}, {"pageTitle", 22}, {"display", 28}};
 }
 
-void Theme::reload() {
+bool Theme::reload(bool emitAggregate) {
     connectHyprEvents();
     refreshRounding();
     const auto paths = m_watcher.files() + m_watcher.directories();
     if (!paths.isEmpty())
         m_watcher.removePaths(paths);
 
-    // A theme switch replaces symlinks and files, so watch the parents too and
-    // re-arm after every change. Watching the nearest existing ancestor means
-    // installing Omarchy later works without restarting the app.
-    QString ancestor = m_directory;
-    while (!QFileInfo::exists(ancestor) && ancestor != "/")
-        ancestor = QFileInfo(ancestor).absolutePath();
-    QStringList candidates{ancestor, QFileInfo(ancestor).absolutePath(), m_directory,
-                           m_directory + "/theme", m_directory + "/theme/colors.toml"};
+    // Watch Omarchy theme paths without ever walking up to noisy broad user
+    // directories ($HOME, ~/.local, ~/.config, /, /tmp) on non-Omarchy systems.
+    const QString homeDir = QDir::cleanPath(QDir::homePath());
+    const QString dotLocalDir = QDir::cleanPath(homeDir + QStringLiteral("/.local"));
+    const QString dotConfigDir = QDir::cleanPath(homeDir + QStringLiteral("/.config"));
+    const QString tempDir = QDir::cleanPath(QDir::tempPath());
+    auto isSafeToWatch = [&](const QString &raw) {
+        if (raw.isEmpty() || !QFileInfo::exists(raw))
+            return false;
+        const QString clean = QDir::cleanPath(raw);
+        return clean != QLatin1String("/") && clean != homeDir && clean != dotLocalDir &&
+               clean != dotConfigDir && clean != tempDir;
+    };
+
+    const QString cleanDir = QDir::cleanPath(m_directory);
+    const QString parentDir = QFileInfo(cleanDir).absolutePath();
+    const QString grandParentDir = QFileInfo(parentDir).absolutePath();
+    QStringList candidates;
+    if (QFileInfo::exists(cleanDir)) {
+        // Omarchy directory (or test directory) exists: watch parent too so
+        // atomic symlink replacement of `current` is caught.
+        if (isSafeToWatch(parentDir))
+            candidates.append(parentDir);
+        candidates.append(cleanDir);
+        const QString themeDir = cleanDir + QStringLiteral("/theme");
+        const QString colorsFile = themeDir + QStringLiteral("/colors.toml");
+        if (QFileInfo::exists(themeDir))
+            candidates.append(themeDir);
+        if (QFileInfo::exists(colorsFile))
+            candidates.append(colorsFile);
+    } else if (isSafeToWatch(parentDir)) {
+        candidates.append(parentDir);
+    } else if (QFileInfo(cleanDir).fileName() == QLatin1String("current") &&
+               QFileInfo(parentDir).fileName() == QLatin1String("omarchy") &&
+               isSafeToWatch(grandParentDir)) {
+        // Non-Omarchy system where ~/.local/state exists but ~/.local/state/omarchy
+        // does not: watch only ~/.local/state, never ~/.local or $HOME.
+        candidates.append(grandParentDir);
+    }
     candidates.removeDuplicates();
     for (const auto &path : candidates)
         if (QFileInfo::exists(path))
@@ -526,6 +562,10 @@ void Theme::reload() {
         m_light = light;
         m_omarchy = omarchy;
         m_omarchyAvailable = desktop;
-        emit changed();
+        emit paletteChanged();
+        if (emitAggregate)
+            emit changed();
+        return true;
     }
+    return false;
 }
