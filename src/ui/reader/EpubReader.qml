@@ -1933,40 +1933,53 @@ FocusScope {
         anchors.fill: parent
         z: 50
         property bool wantOpen: false
-        property int openGen: 0
-        active: wantOpen || (loaded !== null && loaded.visible)
+        property bool animatingOut: false
+        active: wantOpen || animatingOut
         readonly property ReaderLightbox loaded: item as ReaderLightbox
         readonly property bool open: loaded ? loaded.open : false
         readonly property real zoom: loaded ? loaded.zoom : 1.0
+        Timer {
+            id: lightboxUnload
+            interval: 0
+            repeat: false
+            onTriggered: {
+                if (!lightbox.loaded || !lightbox.loaded.open) {
+                    lightbox.animatingOut = lightbox.loaded !== null && lightbox.loaded.visible
+                    lightbox.wantOpen = false
+                }
+            }
+        }
+        Connections {
+            target: lightbox.loaded
+            enabled: lightbox.loaded !== null
+            function onVisibleChanged() {
+                if (!lightbox.wantOpen && lightbox.animatingOut && lightbox.loaded && !lightbox.loaded.visible)
+                    lightboxUnload.restart()
+            }
+        }
         function openImage(src, cap) {
             if (!src || src === "")
                 return
-            openGen++
-            wantOpen = true
-            if (loaded)
-                loaded.openImage(src, cap)
+            lightboxUnload.stop()
+            lightbox.wantOpen = true
+            lightbox.animatingOut = false
+            if (lightbox.loaded)
+                lightbox.loaded.openImage(src, cap)
         }
         function close() {
-            const gen = openGen
-            if (loaded)
-                loaded.close()
-            Qt.callLater(() => {
-                if (lightbox && lightbox.openGen === gen && (!lightbox.loaded || !lightbox.loaded.open))
-                    lightbox.wantOpen = false
-            })
+            if (lightbox.loaded)
+                lightbox.loaded.close()
+            if (lightbox.wantOpen || lightbox.animatingOut)
+                lightboxUnload.restart()
         }
         function setZoom(next) {
-            if (loaded)
-                loaded.setZoom(next)
+            if (lightbox.loaded)
+                lightbox.loaded.setZoom(next)
         }
         sourceComponent: ReaderLightbox {
             anchors.fill: parent
             onClosed: {
-                const gen = lightbox.openGen
-                Qt.callLater(() => {
-                    if (lightbox && lightbox.openGen === gen && (!lightbox.loaded || !lightbox.loaded.open))
-                        lightbox.wantOpen = false
-                })
+                lightboxUnload.restart()
                 view.focusPage()
             }
         }

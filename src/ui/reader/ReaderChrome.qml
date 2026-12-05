@@ -781,24 +781,41 @@ Item {
     Loader {
         id: listenOfferLoader
         property bool wantOpen: false
-        property int openGen: 0
-        active: wantOpen || (loaded !== null && loaded.visible)
+        property bool animatingOut: false
+        active: wantOpen || animatingOut
         readonly property ListenOffer loaded: item as ListenOffer
         readonly property bool open: loaded ? loaded.open : false
+        Timer {
+            id: listenOfferUnload
+            interval: 0
+            repeat: false
+            onTriggered: {
+                if (!listenOfferLoader.loaded || !listenOfferLoader.loaded.open) {
+                    listenOfferLoader.animatingOut = listenOfferLoader.loaded !== null && listenOfferLoader.loaded.visible
+                    listenOfferLoader.wantOpen = false
+                }
+            }
+        }
+        Connections {
+            target: listenOfferLoader.loaded
+            enabled: listenOfferLoader.loaded !== null
+            function onVisibleChanged() {
+                if (!listenOfferLoader.wantOpen && listenOfferLoader.animatingOut && listenOfferLoader.loaded && !listenOfferLoader.loaded.visible)
+                    listenOfferUnload.restart()
+            }
+        }
         function show() {
-            openGen++
-            wantOpen = true
-            if (loaded)
-                loaded.show()
+            listenOfferUnload.stop()
+            listenOfferLoader.wantOpen = true
+            listenOfferLoader.animatingOut = false
+            if (listenOfferLoader.loaded)
+                listenOfferLoader.loaded.show()
         }
         function close() {
-            const gen = openGen
-            if (loaded)
-                loaded.close()
-            Qt.callLater(() => {
-                if (listenOfferLoader && listenOfferLoader.openGen === gen && (!listenOfferLoader.loaded || !listenOfferLoader.loaded.open))
-                    listenOfferLoader.wantOpen = false
-            })
+            if (listenOfferLoader.loaded)
+                listenOfferLoader.loaded.close()
+            if (listenOfferLoader.wantOpen || listenOfferLoader.animatingOut)
+                listenOfferUnload.restart()
         }
         sourceComponent: ListenOffer {
             id: listenOfferInner
@@ -813,11 +830,7 @@ Item {
                                                     (root.width - 22) - root.listenButtonCenterX))
             onMoreVoices: root.showVoices()
             onClosed: {
-                const gen = listenOfferLoader.openGen
-                Qt.callLater(() => {
-                    if (listenOfferLoader && listenOfferLoader.openGen === gen && (!listenOfferLoader.loaded || !listenOfferLoader.loaded.open))
-                        listenOfferLoader.wantOpen = false
-                })
+                listenOfferUnload.restart()
                 root.focusPageRequested()
             }
         }
