@@ -64,10 +64,17 @@ QString McpServer::extractPassageText(int bookId, int chapter, qint64 start, qin
 QJsonObject McpServer::handleRequest(const QJsonObject &req) {
     Q_ASSERT(QThread::currentThread() == thread());
     const bool hasId = req.contains(QStringLiteral("id"));
-    const QJsonValue id = hasId ? req.value(QStringLiteral("id")) : QJsonValue(QJsonValue::Null);
+    const QJsonValue rawId = hasId ? req.value(QStringLiteral("id")) : QJsonValue(QJsonValue::Undefined);
+    if (hasId && !isValidRequestId(rawId)) {
+        return jsonRpcError(QJsonValue::Null, kErrInvalidRequest,
+                            QStringLiteral("Invalid Request: id must be a string or integer."));
+    }
+    const QJsonValue id = hasId ? rawId : QJsonValue(QJsonValue::Null);
 
-    if (req.value(QStringLiteral("jsonrpc")).toString() != QLatin1String("2.0"))
+    if (!req.value(QStringLiteral("jsonrpc")).isString() ||
+        req.value(QStringLiteral("jsonrpc")).toString() != QLatin1String("2.0")) {
         return jsonRpcError(id, kErrInvalidRequest, QStringLiteral("Invalid Request: jsonrpc must be \"2.0\"."));
+    }
 
     const QJsonValue methodVal = req.value(QStringLiteral("method"));
     if (!methodVal.isString() || methodVal.toString().isEmpty())
@@ -76,11 +83,14 @@ QJsonObject McpServer::handleRequest(const QJsonObject &req) {
     const QString method = methodVal.toString();
 
     // JSON-RPC notifications (no id) must not produce any reply.
-    if (method.startsWith(QLatin1String("notifications/")))
-        return hasId ? jsonRpcResult(id, QJsonObject{}) : QJsonObject{};
+    // Requests carrying an id with a `notifications/*` method are NOT valid
+    // RPC requests and fall through to return -32601 Method not found.
     if (!hasId)
         return QJsonObject{};
 
+    if (req.contains(QStringLiteral("params")) && !req.value(QStringLiteral("params")).isObject()) {
+        return jsonRpcError(id, kErrInvalidParams, QStringLiteral("Invalid params: expected an object."));
+    }
     const QJsonObject params = req.value(QStringLiteral("params")).toObject();
 
     if (method == QLatin1String("initialize"))
@@ -102,7 +112,10 @@ QJsonObject McpServer::handleRequest(const QJsonObject &req) {
 }
 
 QJsonObject McpServer::handleInitialize(const QJsonValue &id, const QJsonObject &params) {
-    const QString negotiated = negotiateProtocolVersion(params.value(QStringLiteral("protocolVersion")).toString());
+    QString requestedVersion;
+    if (!readOptionalString(params, QStringLiteral("protocolVersion"), &requestedVersion))
+        return jsonRpcError(id, kErrInvalidParams, QStringLiteral("Invalid params: protocolVersion must be a string."));
+    const QString negotiated = negotiateProtocolVersion(requestedVersion);
     return jsonRpcResult(id, buildInitializeResult(negotiated, QStringLiteral(CLOTHBOUND_VERSION)));
 }
 
@@ -114,11 +127,12 @@ QJsonObject McpServer::handleToolsCall(const QJsonValue &id, const QJsonObject &
     if (!isEnabled())
         return jsonRpcError(id, kErrMcpDisabled, disabledErrorMessage());
 
-    const QString name = params.value(QStringLiteral("name")).toString().trimmed();
-    if (name.isEmpty())
-        return jsonRpcError(id, kErrInvalidParams, QStringLiteral("Invalid params: missing tool name."));
-    if (params.contains(QStringLiteral("arguments")) && !params.value(QStringLiteral("arguments")).isObject() &&
-        !params.value(QStringLiteral("arguments")).isNull()) {
+    QString rawName;
+    bool hasName = false;
+    if (!readOptionalString(params, QStringLiteral("name"), &rawName, &hasName) || !hasName || rawName.trimmed().isEmpty())
+        return jsonRpcError(id, kErrInvalidParams, QStringLiteral("Invalid params: missing or non-string tool name."));
+    const QString name = rawName.trimmed();
+    if (params.contains(QStringLiteral("arguments")) && !params.value(QStringLiteral("arguments")).isObject()) {
         return jsonRpcError(id, kErrInvalidParams, QStringLiteral("Invalid params: arguments must be an object."));
     }
     const QJsonObject args = params.value(QStringLiteral("arguments")).toObject();
@@ -148,7 +162,7 @@ QJsonObject McpServer::handleResourcesList(const QJsonValue &id) {
         {QStringLiteral("uri"), QStringLiteral("clothbound://library/books")},
         {QStringLiteral("name"), QStringLiteral("Library books")},
         {QStringLiteral("description"), QStringLiteral("All visible books in the local Clothbound library.")},
-        {QStringLiteral("mimeType"), QStringLiteral("application/json")},
+        {QStringLiteral("mimeType"), QStringLiteral("text/plain")},
     });
 
     if (m_query.hasLibraryData()) {
@@ -162,19 +176,20 @@ QJsonObject McpServer::handleResourcesList(const QJsonValue &id) {
         const int take = qMin(kMaxListedBooks, int(books.size()));
         for (int i = 0; i < take; ++i) {
             const BookRecord &book = books[i];
+            const QString safeTitle = book.title.simplified();
             resources.append(QJsonObject{
                 {QStringLiteral("uri"), QStringLiteral("clothbound://book/%1/outline").arg(book.id)},
-                {QStringLiteral("name"), QStringLiteral("%1 — Outline").arg(book.title)},
+                {QStringLiteral("name"), QStringLiteral("%1 — Outline").arg(safeTitle)},
                 {QStringLiteral("description"),
-                 QStringLiteral("Metadata, table of contents, and page map for \"%1\".").arg(book.title)},
-                {QStringLiteral("mimeType"), QStringLiteral("application/json")},
+                 QStringLiteral("Metadata, table of contents, and page map for \"%1\".").arg(safeTitle)},
+                {QStringLiteral("mimeType"), QStringLiteral("text/plain")},
             });
             resources.append(QJsonObject{
                 {QStringLiteral("uri"), QStringLiteral("clothbound://book/%1/marks").arg(book.id)},
-                {QStringLiteral("name"), QStringLiteral("%1 — Marks").arg(book.title)},
+                {QStringLiteral("name"), QStringLiteral("%1 — Marks").arg(safeTitle)},
                 {QStringLiteral("description"),
-                 QStringLiteral("Highlights, bookmarks, and notes for \"%1\".").arg(book.title)},
-                {QStringLiteral("mimeType"), QStringLiteral("application/json")},
+                 QStringLiteral("Highlights, bookmarks, and notes for \"%1\".").arg(safeTitle)},
+                {QStringLiteral("mimeType"), QStringLiteral("text/plain")},
             });
         }
     }
@@ -190,16 +205,20 @@ QJsonObject McpServer::handleResourcesRead(const QJsonValue &id, const QJsonObje
     if (!isEnabled())
         return jsonRpcError(id, kErrMcpDisabled, disabledErrorMessage());
 
-    const QString uri = params.value(QStringLiteral("uri")).toString().trimmed();
-    if (uri.isEmpty())
-        return jsonRpcError(id, kErrInvalidParams, QStringLiteral("Invalid params: missing resource uri."));
+    QString rawUri;
+    bool hasUri = false;
+    if (!readOptionalString(params, QStringLiteral("uri"), &rawUri, &hasUri) || !hasUri || rawUri.trimmed().isEmpty())
+        return jsonRpcError(id, kErrInvalidParams, QStringLiteral("Invalid params: missing or non-string resource uri."));
+    const QString uri = rawUri.trimmed();
 
     auto makeContent = [&id, &uri](const QJsonObject &payload) {
-        const QString text = QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Indented));
+        QJsonObject tagged = payload;
+        tagged.insert(QStringLiteral("untrustedBookData"), true);
+        const QString text = wrapUntrustedData(QString::fromUtf8(QJsonDocument(tagged).toJson(QJsonDocument::Indented)));
         return jsonRpcResult(
             id, QJsonObject{{QStringLiteral("contents"),
                              QJsonArray{QJsonObject{{QStringLiteral("uri"), uri},
-                                                    {QStringLiteral("mimeType"), QStringLiteral("application/json")},
+                                                    {QStringLiteral("mimeType"), QStringLiteral("text/plain")},
                                                     {QStringLiteral("text"), text}}}}});
     };
 
@@ -211,7 +230,10 @@ QJsonObject McpServer::handleResourcesRead(const QJsonValue &id, const QJsonObje
     if (!m.hasMatch())
         return jsonRpcError(id, kErrResourceNotFound, QStringLiteral("Unknown resource URI: %1").arg(uri));
 
-    const int bookId = m.captured(1).toInt();
+    bool okId = false;
+    const int bookId = m.captured(1).toInt(&okId);
+    if (!okId || bookId <= 0)
+        return jsonRpcError(id, kErrResourceNotFound, QStringLiteral("Invalid book id in resource URI: %1").arg(uri));
     const QString kind = m.captured(2);
     QString err;
     if (kind == QLatin1String("outline")) {
@@ -227,23 +249,45 @@ QJsonObject McpServer::handleResourcesRead(const QJsonValue &id, const QJsonObje
 }
 
 QJsonObject McpServer::toolListBooks(const QJsonObject &args) {
+    static const QSet<QString> kAllowed = {QStringLiteral("query"), QStringLiteral("format"),
+                                           QStringLiteral("collection"), QStringLiteral("limit")};
+    QString unknownKey;
+    if (hasUnknownKeys(args, kAllowed, &unknownKey))
+        return toolError(QStringLiteral("Unknown parameter '%1'.").arg(unknownKey));
+
     int limit = 50;
     if (!readOptionalInt(args, QStringLiteral("limit"), &limit))
         return toolError(QStringLiteral("Invalid 'limit': expected an integer."));
     limit = qBound(1, limit, 200);
 
-    const QString format = args.value(QStringLiteral("format")).toString().trimmed().toLower();
+    QString formatRaw;
+    if (!readOptionalString(args, QStringLiteral("format"), &formatRaw))
+        return toolError(QStringLiteral("Invalid 'format': expected a string."));
+    const QString format = formatRaw.trimmed().toLower();
     if (!format.isEmpty() && format != QLatin1String("epub") && format != QLatin1String("pdf"))
         return toolError(QStringLiteral("Invalid 'format': must be 'epub' or 'pdf'."));
 
-    const QString query = args.value(QStringLiteral("query")).toString();
-    const QString collection = args.value(QStringLiteral("collection")).toString();
-    return toolSuccessJson(m_query.listBooks(query, format, collection, limit));
+    QString query;
+    if (!readOptionalString(args, QStringLiteral("query"), &query))
+        return toolError(QStringLiteral("Invalid 'query': expected a string."));
+    QString collection;
+    if (!readOptionalString(args, QStringLiteral("collection"), &collection))
+        return toolError(QStringLiteral("Invalid 'collection': expected a string."));
+    return toolSuccessUntrustedJson(m_query.listBooks(query, format, collection, limit));
 }
 
 QJsonObject McpServer::toolSearchLibrary(const QJsonObject &args) {
-    const QString query = args.value(QStringLiteral("query")).toString().trimmed();
-    if (query.isEmpty())
+    static const QSet<QString> kAllowed = {QStringLiteral("query"), QStringLiteral("book_id"), QStringLiteral("limit")};
+    QString unknownKey;
+    if (hasUnknownKeys(args, kAllowed, &unknownKey))
+        return toolError(QStringLiteral("Unknown parameter '%1'.").arg(unknownKey));
+
+    QString rawQuery;
+    bool hasQuery = false;
+    if (!readOptionalString(args, QStringLiteral("query"), &rawQuery, &hasQuery))
+        return toolError(QStringLiteral("Invalid 'query': expected a string."));
+    const QString query = rawQuery.trimmed();
+    if (!hasQuery || query.isEmpty())
         return toolError(QStringLiteral("Missing required parameter 'query'."));
 
     int bookId = 0;
@@ -266,8 +310,18 @@ QJsonObject McpServer::toolSearchLibrary(const QJsonObject &args) {
 }
 
 QJsonObject McpServer::toolSearchPassages(const QJsonObject &args) {
-    const QString query = args.value(QStringLiteral("query")).toString().trimmed();
-    if (query.isEmpty())
+    static const QSet<QString> kAllowed = {QStringLiteral("query"), QStringLiteral("book_id"),
+                                           QStringLiteral("collection"), QStringLiteral("limit")};
+    QString unknownKey;
+    if (hasUnknownKeys(args, kAllowed, &unknownKey))
+        return toolError(QStringLiteral("Unknown parameter '%1'.").arg(unknownKey));
+
+    QString rawQuery;
+    bool hasQuery = false;
+    if (!readOptionalString(args, QStringLiteral("query"), &rawQuery, &hasQuery))
+        return toolError(QStringLiteral("Invalid 'query': expected a string."));
+    const QString query = rawQuery.trimmed();
+    if (!hasQuery || query.isEmpty())
         return toolError(QStringLiteral("Missing required parameter 'query'."));
 
     int bookId = 0;
@@ -282,17 +336,27 @@ QJsonObject McpServer::toolSearchPassages(const QJsonObject &args) {
         return toolError(QStringLiteral("Invalid 'limit': expected an integer."));
     limit = qBound(1, limit, 25);
 
-    const QString collection = args.value(QStringLiteral("collection")).toString().trimmed();
+    QString rawCollection;
+    if (!readOptionalString(args, QStringLiteral("collection"), &rawCollection))
+        return toolError(QStringLiteral("Invalid 'collection': expected a string."));
+    const QString collection = rawCollection.trimmed();
+
     QString err;
     bool hadContent = false;
     const QJsonObject payload =
         m_query.searchPassages(query, hasBookId ? bookId : 0, collection, limit, &err, &hadContent);
     if (!err.isEmpty())
         return toolError(err);
-    return hadContent ? toolSuccessUntrustedJson(payload) : toolSuccessJson(payload);
+    Q_UNUSED(hadContent);
+    return toolSuccessUntrustedJson(payload);
 }
 
 QJsonObject McpServer::toolGetBookOutline(const QJsonObject &args) {
+    static const QSet<QString> kAllowed = {QStringLiteral("book_id")};
+    QString unknownKey;
+    if (hasUnknownKeys(args, kAllowed, &unknownKey))
+        return toolError(QStringLiteral("Unknown parameter '%1'.").arg(unknownKey));
+
     int bookId = 0;
     bool hasBookId = false;
     if (!readOptionalInt(args, QStringLiteral("book_id"), &bookId, &hasBookId) || !hasBookId || bookId <= 0)
@@ -302,10 +366,17 @@ QJsonObject McpServer::toolGetBookOutline(const QJsonObject &args) {
     const QJsonObject outline = m_query.bookOutline(bookId, &err);
     if (!err.isEmpty())
         return toolError(err);
-    return toolSuccessJson(outline);
+    return toolSuccessUntrustedJson(outline);
 }
 
 QJsonObject McpServer::toolReadPassage(const QJsonObject &args) {
+    static const QSet<QString> kAllowed = {QStringLiteral("book_id"),  QStringLiteral("chapter"),
+                                           QStringLiteral("page"),     QStringLiteral("page_end"),
+                                           QStringLiteral("offset"),   QStringLiteral("max_chars")};
+    QString unknownKey;
+    if (hasUnknownKeys(args, kAllowed, &unknownKey))
+        return toolError(QStringLiteral("Unknown parameter '%1'.").arg(unknownKey));
+
     LibraryQueryService::ReadPassageRequest req;
     bool hasBookId = false;
     if (!readOptionalInt(args, QStringLiteral("book_id"), &req.bookId, &hasBookId) || !hasBookId || req.bookId <= 0)
@@ -328,16 +399,25 @@ QJsonObject McpServer::toolReadPassage(const QJsonObject &args) {
     if (!res.ok)
         return toolError(res.error);
 
-    QString formatted = res.citation + QStringLiteral("\n\n") + wrapUntrustedData(res.text);
+    // Keep res.citation INSIDE the untrusted boundary because it contains book title,
+    // author, and TOC section title from untrusted EPUB/PDF metadata.
+    QString formatted = wrapUntrustedData(res.citation + QStringLiteral("\n\n") + res.text);
     if (res.truncated) {
         formatted += QStringLiteral("\n\n[Truncated at %1 chars (offset %2 of %3). Pass offset=%4 to continue.]")
                          .arg(QString::number(res.text.size()), QString::number(res.offset),
                               QString::number(res.totalChars), QString::number(res.offset + res.text.size()));
     }
-    return toolSuccess(formatted, res.toJson());
+    QJsonObject structured = res.toJson();
+    structured.insert(QStringLiteral("untrustedBookData"), true);
+    return toolSuccess(formatted, structured);
 }
 
 QJsonObject McpServer::toolListMarks(const QJsonObject &args) {
+    static const QSet<QString> kAllowed = {QStringLiteral("book_id"), QStringLiteral("query"), QStringLiteral("limit")};
+    QString unknownKey;
+    if (hasUnknownKeys(args, kAllowed, &unknownKey))
+        return toolError(QStringLiteral("Unknown parameter '%1'.").arg(unknownKey));
+
     int bookId = 0;
     bool hasBookId = false;
     if (!readOptionalInt(args, QStringLiteral("book_id"), &bookId, &hasBookId))
@@ -350,12 +430,14 @@ QJsonObject McpServer::toolListMarks(const QJsonObject &args) {
         return toolError(QStringLiteral("Invalid 'limit': expected an integer."));
     limit = qBound(1, limit, 200);
 
-    const QString query = args.value(QStringLiteral("query")).toString();
+    QString query;
+    if (!readOptionalString(args, QStringLiteral("query"), &query))
+        return toolError(QStringLiteral("Invalid 'query': expected a string."));
     QString err;
     const QJsonObject payload = m_query.listMarks(hasBookId ? bookId : 0, query, limit, &err);
     if (!err.isEmpty())
         return toolError(err);
-    return toolSuccessJson(payload);
+    return toolSuccessUntrustedJson(payload);
 }
 
 void McpServer::runStdioLoop(std::FILE *in,

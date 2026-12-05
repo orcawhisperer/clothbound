@@ -1606,12 +1606,11 @@ void ClothboundTests::wave2CompanionRecapsFirstSeenResumeSdcvSseGeminiIllustrato
         QCOMPARE(splitEvents[0].name, QByteArray("step.delta"));
         QCOMPARE(splitEvents[0].data, QByteArray("line1\nline2"));
 
-        // Bare CR preserves a trailing '\r' across chunk boundaries so a chunk-split CRLF
-        // isn't prematurely split, and flushes cleanly once followed by another line or finish().
-        QVERIFY(sse.feed("data: bare1\rdata: bare2\r\r").isEmpty());
-        const auto bareCr = sse.finish();
+        // Bare CR emits '\n' immediately without stalling across chunks while preserving chunk-split CRLF.
+        const auto bareCr = sse.feed("data: bare1\rdata: bare2\r\r");
         QCOMPARE(bareCr.size(), 1);
         QCOMPARE(bareCr[0].data, QByteArray("bare1\nbare2"));
+        QVERIFY(sse.finish().isEmpty());
     }
 
     // 6. GeminiReply: mid-stream SSE error mapping & single-emit abort().
@@ -2014,8 +2013,19 @@ void ClothboundTests::wave4McpProtocolKillSwitchToolsAndResources() {
                                               {QStringLiteral("book_id"), pdfId},
                                               {QStringLiteral("limit"), 1}})
                                         .value(QStringLiteral("structuredContent")).toObject();
-    QCOMPARE(semPassages.value(QStringLiteral("mode")).toString(), QStringLiteral("semantic"));
+    QCOMPARE(semPassages.value(QStringLiteral("mode")).toString(), QStringLiteral("hybrid"));
     QCOMPARE(semPassages.value(QStringLiteral("count")).toInt(), 1);
+    QCOMPARE(semPassages.value(QStringLiteral("passages")).toArray()[0].toObject().value(QStringLiteral("match")).toString(),
+             QStringLiteral("hybrid"));
+
+    // Conceptual query without lexical overlap still uses pure semantic mode.
+    const QJsonObject pureSemPassages = callTool(170, QStringLiteral("search_passages"),
+                                                 {{QStringLiteral("query"), QStringLiteral("spooky correlation")},
+                                                  {QStringLiteral("book_id"), pdfId},
+                                                  {QStringLiteral("limit"), 1}})
+                                            .value(QStringLiteral("structuredContent")).toObject();
+    QCOMPARE(pureSemPassages.value(QStringLiteral("mode")).toString(), QStringLiteral("semantic"));
+    QCOMPARE(pureSemPassages.value(QStringLiteral("count")).toInt(), 1);
 
     // 7. get_book_outline (EPUB TOC/spine/page_map & PDF pages) + error for missing book.
     const QJsonObject epubOutline = callTool(18, QStringLiteral("get_book_outline"), {{QStringLiteral("book_id"), epubId}})
@@ -2077,7 +2087,16 @@ void ClothboundTests::wave4McpProtocolKillSwitchToolsAndResources() {
         const QJsonArray contents = readRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("contents")).toArray();
         QCOMPARE(contents.size(), 1);
         QCOMPARE(contents[0].toObject().value(QStringLiteral("uri")).toString(), uri);
-        QVERIFY(QJsonDocument::fromJson(contents[0].toObject().value(QStringLiteral("text")).toString().toUtf8()).isObject());
+        const QString wrapped = contents[0].toObject().value(QStringLiteral("text")).toString();
+        const QString openMarker = QStringLiteral("<<<UNTRUSTED_BOOK_CONTENT>>>\n");
+        const QString closeMarker = QStringLiteral("\n<<<END_UNTRUSTED_BOOK_CONTENT>>>");
+        const qsizetype startIdx = wrapped.indexOf(openMarker);
+        const qsizetype endIdx = wrapped.lastIndexOf(closeMarker);
+        QVERIFY2(startIdx >= 0 && endIdx > startIdx, qPrintable(wrapped));
+        const QString innerJson = wrapped.mid(startIdx + openMarker.size(), endIdx - (startIdx + openMarker.size()));
+        const QJsonDocument parsed = QJsonDocument::fromJson(innerJson.toUtf8());
+        QVERIFY(parsed.isObject());
+        QVERIFY(parsed.object().value(QStringLiteral("untrustedBookData")).toBool());
     }
     const QJsonObject badUri = rpc(29, QStringLiteral("resources/read"), {{QStringLiteral("uri"), QStringLiteral("clothbound://book/99999/outline")}});
     QCOMPARE(badUri.value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toInt(), -32002);
@@ -2415,8 +2434,10 @@ void ClothboundTests::fixAiMcpServerLockdownAndFraming() {
     const QString citation = readRes.value(QStringLiteral("structuredContent")).toObject().value(QStringLiteral("citation")).toString();
     QVERIFY2(citation.contains(QStringLiteral("Report %3 %4 Title")), qPrintable(citation));
     const QString displayText = readRes.value(QStringLiteral("content")).toArray()[0].toObject().value(QStringLiteral("text")).toString();
-    QVERIFY(displayText.contains(QStringLiteral("<<<UNTRUSTED_BOOK_CONTENT>>>")));
-    QVERIFY(displayText.contains(QStringLiteral("<<<END_UNTRUSTED_BOOK_CONTENT>>>")));
+    const qsizetype openBoundary = displayText.indexOf(QStringLiteral("<<<UNTRUSTED_BOOK_CONTENT>>>"));
+    const qsizetype citePos = displayText.indexOf(QStringLiteral("[Citation:"));
+    const qsizetype closeBoundary = displayText.indexOf(QStringLiteral("<<<END_UNTRUSTED_BOOK_CONTENT>>>"));
+    QVERIFY(openBoundary >= 0 && citePos > openBoundary && closeBoundary > citePos);
 
     // 4. Local-only guarantee: even with GEMINI_API_KEY set in env and passage_vectors present,
     //    MCP search_passages NEVER sends queries to Gemini cloud or writes ai_usage.
@@ -2497,7 +2518,7 @@ void ClothboundTests::fixAiMcpServerLockdownAndFraming() {
             }},
         }},
     }).value(QStringLiteral("result")).toObject().value(QStringLiteral("structuredContent")).toObject();
-    QCOMPARE(scopedSem.value(QStringLiteral("mode")).toString(), QStringLiteral("semantic"));
+    QCOMPARE(scopedSem.value(QStringLiteral("mode")).toString(), QStringLiteral("hybrid"));
     QCOMPARE(scopedSem.value(QStringLiteral("count")).toInt(), 1);
     QCOMPARE(scopedSem.value(QStringLiteral("passages")).toArray()[0].toObject().value(QStringLiteral("book_id")).toInt(), b2);
 

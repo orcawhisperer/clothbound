@@ -10,6 +10,7 @@
 #include <QSet>
 #include <QString>
 #include <QStringList>
+#include <QThreadPool>
 #include <QTimer>
 #include <functional>
 
@@ -47,7 +48,8 @@ public:
     void store(const QString &key, const QByteArray &pcm, int sampleRate, const QList<qint64> &boundaries = {});
     bool isStoring(const QString &key) const;
     bool hasPendingStores() const;
-    QList<qint64> boundaries(const QString &key);
+    QList<qint64> boundaries(const QString &key, int targetSampleRate = 0);
+    int clipSampleRate(const QString &key) const;
     // A director's answer for a chapter, kept with the audio it shapes: a
     // chapter heard again is read the same way, and found in the cache.
     QString directions(const QString &key);
@@ -75,8 +77,10 @@ signals:
     void stored(const QString &key);
     void storeFailed(const QString &key);
     void storesIdle();
+    void cleared();
 
 private:
+    friend class ClothboundTests;
     struct EncodeJob {
         QString key;
         QByteArray pcm;
@@ -91,14 +95,16 @@ private:
         std::function<void(const QByteArray &pcm, bool ok)> done;
     };
 
-    void evict();
+    void evict(const QString &keepKey = {});
+    void evictDirections(const QString &keepKey = {});
     void syncStats();
-    bool hasBoundaries() const;
+    bool hasColumn(const QString &column) const;
     void cleanupPartials();
     void cleanupOrphanedTrash();
     void flushTouches();
     void pumpTrash();
-    void indexClip(const QString &key, const QString &name, double seconds, const QString &joined);
+    void killProcessAsync(QProcess *proc, const QString &partial = {});
+    void indexClip(const QString &key, const QString &name, double seconds, const QString &joined, int sampleRate);
     void pumpEncodes();
     void pumpDecodes();
 
@@ -114,6 +120,7 @@ private:
     QStringList m_pendingTrash;
     QFuture<void> m_clearFuture;
     QFuture<void> m_orphanFuture;
+    QThreadPool m_wavDecodePool;
     QHash<QString, qint64> m_pendingTouches;
     QTimer m_touchTimer;
     QList<EncodeJob> m_encodeQueue;
@@ -121,8 +128,12 @@ private:
     QHash<QProcess *, QString> m_encodePartials;
     QHash<QProcess *, QString> m_encodeKeys;
     QList<QPointer<QProcess>> m_decodeProcesses;
+    QList<QPointer<QProcess>> m_dyingProcesses;
     QSet<QString> m_activeEncodeKeys;
+    QHash<QString, int> m_activeDecodeFiles;
     int m_activeEncodes = 0;
     int m_activeDecodes = 0;
     quint64 m_tempSeq = 0;
+    int m_maxDirections = 2000;
+    qint64 m_directionsTtlSecs = 90LL * 24 * 3600;
 };

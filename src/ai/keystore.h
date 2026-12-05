@@ -28,7 +28,7 @@ public:
 // The Secret Service (GNOME Keyring, KWallet) through libsecret.
 class SecretKeyStore : public KeyStore {
 public:
-    QString load(const QString &provider) override { return lookup(provider); }
+    QString load(const QString &provider) override;
     // Looked up, saved and cleared on a worker thread, as libsecret asks of interface threads.
     QFuture<QString> loadLater(const QString &provider) override;
     bool save(const QString &provider, const QString &key, QString *error = nullptr) override;
@@ -39,8 +39,11 @@ public:
 
 private:
     // Static, so a keyring operation still running owes nothing to the store.
-    static QString lookup(const QString &provider);
-    static QPair<bool, QString> store(const QString &provider, const QString &key, const QByteArray &label);
+    // All translated strings are resolved on the calling thread and passed in
+    // by value so worker threads never call QCoreApplication::translate().
+    static QString lookup(const QString &provider, const QByteArray &migrationLabel, const QString &unavailableMessage);
+    static QPair<bool, QString> store(const QString &provider, const QString &key, const QByteArray &label,
+                                      const QString &unavailableMessage);
     static bool clear(const QString &provider);
 };
 

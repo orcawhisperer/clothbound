@@ -5,6 +5,7 @@
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QJsonArray>
@@ -21,6 +22,10 @@
 #include <QWindow>
 #include <functional>
 #include <memory>
+#ifdef Q_OS_UNIX
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 // One Clothbound per library: opening it again (from the launcher, a terminal, or
 // a book file) brings back the one already running, hidden in the background
@@ -64,7 +69,22 @@ public:
         if (!dataDir.isEmpty())
             return dataDir + QStringLiteral("/.instance.lock");
         const QByteArray digest = QCryptographicHash::hash(serviceName().toUtf8(), QCryptographicHash::Sha1).toHex().left(12);
-        return QDir::tempPath() + QStringLiteral("/clothbound-instance-") + QString::fromLatin1(digest) +
+        const QString runtimeDir = qEnvironmentVariable("XDG_RUNTIME_DIR");
+        if (!runtimeDir.isEmpty() && isOwnedDir(runtimeDir)) {
+            return runtimeDir + QStringLiteral("/clothbound-instance-") + QString::fromLatin1(digest) +
+                   QStringLiteral(".lock");
+        }
+        const QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+        if (!cacheDir.isEmpty()) {
+            return cacheDir + QStringLiteral("/.instance-") + QString::fromLatin1(digest) +
+                   QStringLiteral(".lock");
+        }
+        const QString configDir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+        if (!configDir.isEmpty()) {
+            return configDir + QStringLiteral("/.instance-") + QString::fromLatin1(digest) +
+                   QStringLiteral(".lock");
+        }
+        return QDir::homePath() + QStringLiteral("/.clothbound-instance-") + QString::fromLatin1(digest) +
                QStringLiteral(".lock");
     }
 
@@ -121,19 +141,16 @@ public:
     // Shows the window to the user: a hidden one comes back where they are,
     // and one open elsewhere (another workspace) is gone to.
     Q_INVOKABLE void bringBack(const QString &token = {}) {
+        Q_UNUSED(token);
         if (!m_window)
             return;
         const bool wasShown = m_window->isVisible();
-        const bool applyWaylandToken = !token.isEmpty() && token.size() <= 4096 && !token.contains(QChar(0)) &&
-                                       QGuiApplication::platformName() == QLatin1String("wayland");
-        if (applyWaylandToken)
-            qputenv("XDG_ACTIVATION_TOKEN", token.toUtf8());
+        // Never mutate POSIX environ (qputenv/qunsetenv) after threads may be
+        // running; rely on standard activation and Hyprland's IPC socket.
         m_window->setWindowStates(m_window->windowStates() & ~Qt::WindowMinimized);
         m_window->show();
         m_window->raise();
         m_window->requestActivate();
-        if (applyWaylandToken)
-            qunsetenv("XDG_ACTIVATION_TOKEN");
         // Shown again, the window is new to the compositor, which focuses it;
         // one already open needs Hyprland asked asynchronously over its IPC socket.
         if (wasShown)
@@ -159,22 +176,50 @@ public slots:
 private:
     static QString path() { return QStringLiteral("/app/clothbound/Reader"); }
 
+    static bool isOwnedDir(const QString &dirPath) {
+#ifdef Q_OS_UNIX
+        struct stat st {};
+        return ::lstat(QFile::encodeName(dirPath).constData(), &st) == 0 && S_ISDIR(st.st_mode) &&
+               st.st_uid == ::geteuid();
+#else
+        const QFileInfo fi(dirPath);
+        return fi.exists() && fi.isDir() && !fi.isSymLink();
+#endif
+    }
+
+    static bool isOwnedSocket(const QString &socketPath) {
+#ifdef Q_OS_UNIX
+        struct stat st {};
+        return ::lstat(QFile::encodeName(socketPath).constData(), &st) == 0 && S_ISSOCK(st.st_mode) &&
+               st.st_uid == ::geteuid();
+#else
+        const QFileInfo fi(socketPath);
+        return fi.exists() && !fi.isSymLink();
+#endif
+    }
+
+    static bool isValidHyprSignature(const QString &signature) {
+        return !signature.isEmpty() && !signature.contains(QLatin1Char('/')) &&
+               !signature.contains(QLatin1Char('\\')) && !signature.contains(QStringLiteral(".."));
+    }
+
     QString hyprSocketPath() const {
         if (!m_hyprSocketOverride.isEmpty())
             return m_hyprSocketOverride;
         if (QGuiApplication::platformName() != QLatin1String("wayland"))
             return {};
         const QString signature = qEnvironmentVariable("HYPRLAND_INSTANCE_SIGNATURE");
-        if (signature.isEmpty())
+        if (!isValidHyprSignature(signature))
             return {};
         const QString runtime = qEnvironmentVariable("XDG_RUNTIME_DIR");
         if (!runtime.isEmpty()) {
             const QString socket = runtime + QStringLiteral("/hypr/") + signature + QStringLiteral("/.socket.sock");
-            if (QFileInfo::exists(socket))
+            if (isOwnedSocket(socket))
                 return socket;
         }
-        const QString legacy = QStringLiteral("/tmp/hypr/") + signature + QStringLiteral("/.socket.sock");
-        return QFileInfo::exists(legacy) ? legacy : QString();
+        const QString legacyDir = QStringLiteral("/tmp/hypr/") + signature;
+        const QString legacy = legacyDir + QStringLiteral("/.socket.sock");
+        return (isOwnedDir(legacyDir) && isOwnedSocket(legacy)) ? legacy : QString();
     }
 
     void sendHyprCommand(const QString &socketPath, const QByteArray &command,

@@ -2,10 +2,12 @@
 
 #include "audio/audiocache.h"
 #include "audio/download.h"
+#include "audio/speech.h"
+#include "formats/audiopcm.h"
 #include "library/library.h"
 #include "reader/reader.h"
-#include "audio/speech.h"
 
+#include <QCoreApplication>
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDBusPendingCallWatcher>
@@ -43,23 +45,70 @@ QString escaped(const QString &value) {
     return out;
 }
 
-// Reads {channels, sampleRate} from a standard PCM WAV header; returns {0, 0} if non-standard.
+// Reads {channels, sampleRate} from a valid PCM WAV (supporting leading JUNK/LIST chunks via AudioPcm).
 QPair<int, int> wavFormat(const QString &path) {
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly))
         return {0, 0};
-    char hdr[36];
-    if (f.read(hdr, sizeof(hdr)) < 28)
+    const QByteArray bytes = f.readAll();
+    int rate = 0;
+    if (bytes.size() < 20 || AudioPcm::pcmFromWav(bytes, &rate, true).isEmpty() || rate <= 0)
         return {0, 0};
-    if (std::memcmp(hdr, "RIFF", 4) != 0 || std::memcmp(hdr + 8, "WAVE", 4) != 0 ||
-        std::memcmp(hdr + 12, "fmt ", 4) != 0)
-        return {0, 0};
-    const quint16 audioFmt = qFromLittleEndian<quint16>(hdr + 20);
-    const quint16 channels = qFromLittleEndian<quint16>(hdr + 22);
-    const quint32 rate = qFromLittleEndian<quint32>(hdr + 24);
-    if (audioFmt != 1 || channels == 0 || rate == 0)
-        return {0, 0};
-    return {int(channels), int(rate)};
+    // Scan RIFF chunks (skipping leading JUNK/LIST/etc.) to read the original channel count.
+    const char *raw = bytes.constData();
+    const qint64 total = bytes.size();
+    qint64 at = 12;
+    while (at + 8 <= total) {
+        const quint32 size = qFromLittleEndian<quint32>(raw + at + 4);
+        const qint64 available = total - (at + 8);
+        if (std::memcmp(raw + at, "fmt ", 4) == 0 && size >= 16 && available >= 16) {
+            const quint16 channels = qFromLittleEndian<quint16>(raw + at + 10);
+            if (channels == 1 || channels == 2)
+                return {int(channels), rate};
+            return {0, 0};
+        }
+        const qint64 step = 8 + qint64(size) + qint64(size & 1u);
+        if (step <= 0 || at > total - step)
+            break;
+        at += step;
+    }
+    return {0, 0};
+}
+
+// Direct WriteOnly|Truncate fallback for single-file XDG Portal mounts where
+// creating sibling temp files or renaming over the mount fails.
+bool copyDirectToTarget(const QString &sourcePath, const QString &targetPath) {
+    QFile src(sourcePath);
+    if (!src.open(QIODevice::ReadOnly))
+        return false;
+    QFile dst(targetPath);
+    if (!dst.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        return false;
+    const qint64 expected = src.size();
+    qint64 written = 0;
+    QByteArray chunk(65536, Qt::Uninitialized);
+    while (!src.atEnd()) {
+        const qint64 n = src.read(chunk.data(), chunk.size());
+        if (n < 0)
+            return false;
+        if (n == 0)
+            break;
+        qint64 off = 0;
+        while (off < n) {
+            const qint64 w = dst.write(chunk.constData() + off, n - off);
+            if (w <= 0)
+                return false;
+            off += w;
+        }
+        written += n;
+    }
+    if (src.error() != QFileDevice::NoError || written != expected || !dst.flush() ||
+        dst.error() != QFileDevice::NoError)
+        return false;
+    dst.close();
+    src.close();
+    QFile::remove(sourcePath);
+    return true;
 }
 
 }  // namespace
@@ -171,7 +220,7 @@ void Audiobook::revealSaved() const {
     QDesktopServices::openUrl(QUrl::fromLocalFile(folderPath));
 }
 
-void Audiobook::save() {
+void Audiobook::save(const QString &targetPath) {
     Q_ASSERT(QThread::currentThread() == thread());
     if (m_busy)
         return;
@@ -180,12 +229,16 @@ void Audiobook::save() {
     m_cancelled = false;
     const QString ffmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
     if (ffmpeg.isEmpty()) {
-        fail(tr("Saving an audiobook needs ffmpeg: install it with omarchy-pkg-add ffmpeg."));
+        fail(tr("Saving an audiobook needs ffmpeg. Install ffmpeg via your package manager."));
         return;
     }
     // Snapshot book identity and metadata before any async prep runs so
     // switching books mid-export never corrupts the M4B or marks the wrong book.
     const int exportBookId = m_reader ? m_reader->bookId() : 0;
+    if (exportBookId <= 0 || !m_download || m_download->bookId() != exportBookId) {
+        fail(tr("Download the narration first."));
+        return;
+    }
     const QString exportTitle = m_reader ? m_reader->title() : QString();
     const QString exportAuthor = m_reader ? m_reader->author() : QString();
     QString exportCoverPath;
@@ -317,51 +370,87 @@ void Audiobook::save() {
         }
     }
 
-    QString music = QStandardPaths::writableLocation(QStandardPaths::MusicLocation);
-    if (music.isEmpty())
-        music = QDir::homePath() + QStringLiteral("/Music");
-    const QString folder = music + QStringLiteral("/Clothbound");
-    if (!QDir().mkpath(folder)) {
-        fail(tr("Couldn't create the folder %1.").arg(folder));
-        return;
-    }
-    static const QRegularExpression badChars(QStringLiteral("[/\\\\:*?\"<>|\\x00-\\x1f\\x7f]"));
-    QString name = exportTitle.left(80);
-    name.replace(badChars, QStringLiteral(" "));
-    name = name.simplified();
-    while (name.startsWith(QLatin1Char('.')))
-        name.remove(0, 1);
-    name = name.simplified();
-    if (name.isEmpty())
-        name = tr("Audiobook");
+    QString target;
+    QString customPath = targetPath.trimmed();
+    if (!customPath.isEmpty()) {
+        const QUrl targetUrl(customPath);
+        if (targetUrl.isLocalFile())
+            customPath = targetUrl.toLocalFile();
+        const QFileInfo targetInfo(customPath);
+        if (targetInfo.isDir()) {
+            fail(tr("Couldn't move the audiobook into %1.").arg(customPath));
+            return;
+        }
+        const QString parentDir = targetInfo.absolutePath();
+        if (!parentDir.isEmpty() && !QDir(parentDir).exists() && !QDir().mkpath(parentDir)) {
+            fail(tr("Couldn't create the folder %1.").arg(parentDir));
+            return;
+        }
+        target = targetInfo.absoluteFilePath();
+    } else {
+        QString music = QStandardPaths::writableLocation(QStandardPaths::MusicLocation);
+        if (music.isEmpty())
+            music = QDir::homePath() + QStringLiteral("/Music");
+        const QString folder = music + QStringLiteral("/Clothbound");
+        if (!QDir().mkpath(folder)) {
+            fail(tr("Couldn't create the folder %1.").arg(folder));
+            return;
+        }
+        static const QRegularExpression badChars(QStringLiteral("[/\\\\:*?\"<>|\\x00-\\x1f\\x7f]"));
+        QString name = exportTitle.left(80);
+        name.replace(badChars, QStringLiteral(" "));
+        name = name.simplified();
+        while (name.startsWith(QLatin1Char('.')))
+            name.remove(0, 1);
+        name = name.simplified();
+        if (name.isEmpty())
+            name = tr("Audiobook");
 
-    // Append chapter range on partial exports (e.g. "Book (Ch 3–5).m4b") so
-    // exporting one chapter or a subset never clobbers a full-book .m4b.
-    const QVariantList spine = m_reader->manifest().value(QStringLiteral("spine")).toList();
-    QList<int> allLinear;
-    QList<int> allLinearRaw;
-    for (int i = 0; i < spine.size(); ++i) {
-        if (spine[i].toMap().value(QStringLiteral("linear")).toBool()) {
-            allLinearRaw.append(i);
-            if (m_reader->charactersIn(i) > 0)
-                allLinear.append(i);
+        // Append chapter range on partial exports (e.g. "Book (Ch 3–5).m4b") so
+        // exporting one chapter or a subset never clobbers a full-book .m4b.
+        const QVariantList spine = m_reader->manifest().value(QStringLiteral("spine")).toList();
+        QList<int> allLinear;
+        QList<int> allLinearRaw;
+        for (int i = 0; i < spine.size(); ++i) {
+            if (spine[i].toMap().value(QStringLiteral("linear")).toBool()) {
+                allLinearRaw.append(i);
+                if (m_reader->charactersIn(i) > 0)
+                    allLinear.append(i);
+            }
+        }
+        const QList<int> &bookChapters = !allLinear.isEmpty() ? allLinear : allLinearRaw;
+        const QList<int> exportedChapters = planned.keys();
+        if (!bookChapters.isEmpty() && !exportedChapters.isEmpty() && exportedChapters.size() < bookChapters.size()) {
+            const int firstIdx = int(bookChapters.indexOf(exportedChapters.first()));
+            const int lastIdx = int(bookChapters.indexOf(exportedChapters.last()));
+            const int firstNum = firstIdx >= 0 ? firstIdx + 1 : exportedChapters.first() + 1;
+            const int lastNum = lastIdx >= 0 ? lastIdx + 1 : exportedChapters.last() + 1;
+            if (firstNum == lastNum)
+                name += QStringLiteral(" (Ch %1)").arg(firstNum);
+            else
+                name += QStringLiteral(" (Ch %1\u2013%2)").arg(firstNum).arg(lastNum);
+        }
+
+        target = QDir(folder).filePath(name + QStringLiteral(".m4b"));
+    }
+
+    QString partial = QStringLiteral("%1.part.%2.%3.m4b")
+                          .arg(target)
+                          .arg(QCoreApplication::applicationPid())
+                          .arg(++m_tempSeq);
+    if (!customPath.isEmpty()) {
+        // Single-file XDG Portal mounts (/run/user/<uid>/doc/<id>/<file>) forbid creating
+        // sibling temp files; probe once and stage inside m_work if sibling creation fails.
+        QFile probe(partial);
+        if (probe.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
+            probe.close();
+            QFile::remove(partial);
+        } else {
+            partial = m_work->filePath(QStringLiteral("audiobook.%1.%2.m4b")
+                                           .arg(QCoreApplication::applicationPid())
+                                           .arg(m_tempSeq));
         }
     }
-    const QList<int> &bookChapters = !allLinear.isEmpty() ? allLinear : allLinearRaw;
-    const QList<int> exportedChapters = planned.keys();
-    if (!bookChapters.isEmpty() && !exportedChapters.isEmpty() && exportedChapters.size() < bookChapters.size()) {
-        const int firstIdx = int(bookChapters.indexOf(exportedChapters.first()));
-        const int lastIdx = int(bookChapters.indexOf(exportedChapters.last()));
-        const int firstNum = firstIdx >= 0 ? firstIdx + 1 : exportedChapters.first() + 1;
-        const int lastNum = lastIdx >= 0 ? lastIdx + 1 : exportedChapters.last() + 1;
-        if (firstNum == lastNum)
-            name += QStringLiteral(" (Ch %1)").arg(firstNum);
-        else
-            name += QStringLiteral(" (Ch %1\u2013%2)").arg(firstNum).arg(lastNum);
-    }
-
-    const QString target = QDir(folder).filePath(name + QStringLiteral(".m4b"));
-    const QString partial = target + QStringLiteral(".part.m4b");
     m_ffmpegPath = ffmpeg;
     m_target = target;
     m_partial = partial;
@@ -541,7 +630,7 @@ void Audiobook::startMux() {
                            .arg(QString::fromUtf8(process->readAllStandardError()).trimmed().left(200)));
             return;
         }
-        if (!Speech::atomicReplace(partial, target)) {
+        if (!Speech::atomicReplace(partial, target) && !copyDirectToTarget(partial, target)) {
             fail(tr("Couldn't move the audiobook into %1.").arg(target));
             return;
         }

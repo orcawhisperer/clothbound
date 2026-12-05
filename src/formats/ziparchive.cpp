@@ -45,6 +45,13 @@ bool ZipArchive::open() {
     m_entries.clear();
     m_folded.clear();
     m_names.clear();
+    {
+        QMutexLocker lock(&m_budgetMutex);
+        m_uniqueInflatedBytes = 0;
+        m_uniquePendingBytes = 0;
+        m_inFlightBytes = 0;
+        m_entryInflated.clear();
+    }
     m_inflatedBytes.store(0, std::memory_order_relaxed);
     if (!m_file.open(QIODevice::ReadOnly))
         return fail(m_file.errorString());
@@ -123,14 +130,17 @@ bool ZipArchive::readCentralDirectory(const QByteArray &directory, quint64 count
     struct Span {
         quint64 start = 0;
         quint64 end = 0;
+        QString name;
     };
     QList<Span> spans;
     spans.reserve(qsizetype(qMin<quint64>(count, maxEntryCount)));
     const quint64 dirEnd = directoryOffset + directorySize;
 
-    for (quint64 i = 0; i < count && pos + 46 <= size; ++i) {
+    for (quint64 i = 0; i < count; ++i) {
         if (i >= maxEntryCount)
             return fail(QStringLiteral("ZIP archive has too many entries"));
+        if (pos + 46 > size)
+            return fail(QStringLiteral("truncated ZIP directory"));
         const char *header = data + pos;
         if (u32(header) != 0x02014b50)
             return fail(QStringLiteral("damaged ZIP directory"));
@@ -181,7 +191,7 @@ bool ZipArchive::readCentralDirectory(const QByteArray &directory, quint64 count
         const quint64 spanEnd = entry.offset + 30ull + entry.compressed;
         if (spanStart < dirEnd && spanEnd > directoryOffset)
             return fail(QStringLiteral("overlapping ZIP entries"));
-        spans.append({spanStart, spanEnd});
+        spans.append({spanStart, spanEnd, name});
 
         if (!m_entries.contains(name))
             m_names.append(name);
@@ -192,9 +202,18 @@ bool ZipArchive::readCentralDirectory(const QByteArray &directory, quint64 count
     std::sort(spans.begin(), spans.end(), [](const Span &a, const Span &b) {
         return a.start != b.start ? a.start < b.start : a.end < b.end;
     });
-    for (qsizetype i = 1; i < spans.size(); ++i) {
-        if (spans[i].start < spans[i - 1].end)
+    for (qsizetype i = 0; i < spans.size(); ++i) {
+        if (i > 0 && spans[i].start < spans[i - 1].end)
             return fail(QStringLiteral("overlapping ZIP entries"));
+        // Record each entry's exclusive upper offset ceiling so read() can
+        // reject a forged local-header `skip` that aliases into the next entry
+        // or the central directory.
+        quint64 limit = (i + 1 < spans.size()) ? spans[i + 1].start : fileSize;
+        if (spans[i].start < directoryOffset && limit > directoryOffset)
+            limit = directoryOffset;
+        auto it = m_entries.find(spans[i].name);
+        if (it != m_entries.end() && it->offset == spans[i].start)
+            it->maxEnd = limit;
     }
     return true;
 }
@@ -213,7 +232,9 @@ QString ZipArchive::resolve(const QString &name) const {
 
 qint64 ZipArchive::size(const QString &name) const {
     const auto it = m_entries.constFind(resolve(name));
-    return it == m_entries.cend() ? -1 : qint64(it->uncompressed);
+    if (it == m_entries.cend() || it->uncompressed > maxFileOffset)
+        return -1;
+    return qint64(it->uncompressed);
 }
 
 bool ZipArchive::encrypted(const QString &name) const {
@@ -227,7 +248,8 @@ QByteArray ZipArchive::read(const QString &name, QString *error) const {
             *error = message;
         return QByteArray();
     };
-    const auto it = m_entries.constFind(resolve(name));
+    const QString resolved = resolve(name);
+    const auto it = m_entries.constFind(resolved);
     if (!m_open || it == m_entries.cend())
         return setError(QStringLiteral("%1 is not in the book").arg(name));
     const Entry entry = *it;
@@ -238,13 +260,90 @@ QByteArray ZipArchive::read(const QString &name, QString *error) const {
     if (entry.uncompressed > maxEntrySize || entry.compressed > maxEntrySize)
         return setError(QStringLiteral("%1 is too large").arg(name));
 
-    const quint64 already = m_inflatedBytes.load(std::memory_order_relaxed);
-    if (already >= m_maxArchiveInflateBytes)
+    // Atomically enforces BOTH:
+    //  1) Per-unique-entry cumulative budget (so re-reading entries in a long
+    //     session never exhausts the archive budget), AND
+    //  2) Active in-flight memory budget across concurrent reader threads (so
+    //     parallel reads cannot TOCTOU-burst past the memory ceiling).
+    struct BudgetGuard {
+        const ZipArchive *archive;
+        const QString &entryName;
+        quint64 reservedInFlight = 0;
+        quint64 reservedUnique = 0;
+
+        ~BudgetGuard() {
+            if (reservedInFlight == 0 && reservedUnique == 0)
+                return;
+            QMutexLocker lock(&archive->m_budgetMutex);
+            archive->m_inFlightBytes -= reservedInFlight;
+            archive->m_uniquePendingBytes -= reservedUnique;
+            reservedInFlight = 0;
+            reservedUnique = 0;
+        }
+
+        quint64 maxAllowed() const {
+            QMutexLocker lock(&archive->m_budgetMutex);
+            const quint64 budget = archive->m_maxArchiveInflateBytes.load(std::memory_order_relaxed);
+            const quint64 remInFlight =
+                (archive->m_inFlightBytes <= budget) ? (budget - archive->m_inFlightBytes) : 0ull;
+            const quint64 capInFlight =
+                (reservedInFlight <= maxEntrySize - qMin(remInFlight, maxEntrySize))
+                    ? (reservedInFlight + remInFlight)
+                    : maxEntrySize;
+            const quint64 prevCommitted = archive->m_entryInflated.value(entryName, 0);
+            const quint64 uniqueUsed = archive->m_uniqueInflatedBytes + archive->m_uniquePendingBytes;
+            const quint64 remUnique = (uniqueUsed <= budget) ? (budget - uniqueUsed) : 0ull;
+            const quint64 baseUnique = qMin<quint64>(maxEntrySize, prevCommitted) + qMin<quint64>(maxEntrySize, reservedUnique);
+            const quint64 capUnique = (baseUnique >= maxEntrySize) ? maxEntrySize : qMin<quint64>(maxEntrySize, baseUnique + qMin<quint64>(maxEntrySize, remUnique));
+            return qMin<quint64>(maxEntrySize, qMin<quint64>(capInFlight, capUnique));
+        }
+
+        bool reserve(quint64 targetBytes) {
+            if (targetBytes == 0)
+                return true;
+            QMutexLocker lock(&archive->m_budgetMutex);
+            const quint64 budget = archive->m_maxArchiveInflateBytes.load(std::memory_order_relaxed);
+            if (targetBytes > maxEntrySize || targetBytes > budget)
+                return false;
+            const quint64 needInFlight = targetBytes > reservedInFlight ? (targetBytes - reservedInFlight) : 0ull;
+            const quint64 prevCommitted = archive->m_entryInflated.value(entryName, 0);
+            const quint64 desiredUnique = targetBytes > prevCommitted ? (targetBytes - prevCommitted) : 0ull;
+            const quint64 needUnique = desiredUnique > reservedUnique ? (desiredUnique - reservedUnique) : 0ull;
+
+            if (archive->m_inFlightBytes > budget || needInFlight > budget - archive->m_inFlightBytes)
+                return false;
+            const quint64 uniqueUsed = archive->m_uniqueInflatedBytes + archive->m_uniquePendingBytes;
+            if (uniqueUsed > budget || needUnique > budget - uniqueUsed)
+                return false;
+
+            archive->m_inFlightBytes += needInFlight;
+            reservedInFlight += needInFlight;
+            archive->m_uniquePendingBytes += needUnique;
+            reservedUnique += needUnique;
+            return true;
+        }
+
+        bool commit(quint64 actualBytes) {
+            QMutexLocker lock(&archive->m_budgetMutex);
+            archive->m_uniquePendingBytes -= reservedUnique;
+            reservedUnique = 0;
+            const quint64 budget = archive->m_maxArchiveInflateBytes.load(std::memory_order_relaxed);
+            const quint64 prevCommitted = archive->m_entryInflated.value(entryName, 0);
+            if (actualBytes > prevCommitted) {
+                const quint64 delta = actualBytes - prevCommitted;
+                if (archive->m_uniqueInflatedBytes > budget || delta > budget - archive->m_uniqueInflatedBytes)
+                    return false;
+                archive->m_entryInflated.insert(entryName, actualBytes);
+                archive->m_uniqueInflatedBytes += delta;
+                archive->m_inflatedBytes.store(archive->m_uniqueInflatedBytes, std::memory_order_relaxed);
+            }
+            return true;
+        }
+    };
+
+    BudgetGuard budgetGuard{this, resolved};
+    if (entry.uncompressed > budgetGuard.maxAllowed())
         return setError(QStringLiteral("%1 is too large (archive budget exceeded)").arg(name));
-    const quint64 remainingBudget = m_maxArchiveInflateBytes - already;
-    if (entry.uncompressed > remainingBudget)
-        return setError(QStringLiteral("%1 is too large (archive budget exceeded)").arg(name));
-    const quint64 entryBudget = qMin<quint64>(maxEntrySize, remainingBudget);
 
     QByteArray compressed;
     {
@@ -257,6 +356,11 @@ QByteArray ZipArchive::read(const QString &name, QString *error) const {
         if (local.size() < 30 || u32(local.constData()) != 0x04034b50)
             return setError(QStringLiteral("%1 is damaged").arg(name));
         const quint64 skip = quint64(u16(local.constData() + 26)) + quint64(u16(local.constData() + 28));
+        if (entry.offset > entry.maxEnd || 30ull > entry.maxEnd - entry.offset ||
+            skip > entry.maxEnd - entry.offset - 30ull ||
+            entry.compressed > entry.maxEnd - entry.offset - 30ull - skip) {
+            return setError(QStringLiteral("%1 overlaps another entry").arg(name));
+        }
         if (entry.offset > maxFileOffset - 30 - skip || !m_file.seek(qint64(entry.offset + 30 + skip)))
             return setError(QStringLiteral("%1 could not be read").arg(name));
         compressed = m_file.read(qint64(entry.compressed));
@@ -269,22 +373,27 @@ QByteArray ZipArchive::read(const QString &name, QString *error) const {
         return actual == entry.crc;
     };
     if (entry.method == 0) {
-        if (quint64(compressed.size()) > entryBudget)
+        if (!budgetGuard.reserve(quint64(compressed.size())))
             return setError(QStringLiteral("%1 is too large (archive budget exceeded)").arg(name));
         if (!validCrc(compressed))
             return setError(QStringLiteral("%1 is damaged").arg(name));
-        const quint64 prev = m_inflatedBytes.fetch_add(quint64(compressed.size()), std::memory_order_relaxed);
-        if (prev > m_maxArchiveInflateBytes || quint64(compressed.size()) > m_maxArchiveInflateBytes - prev)
+        if (!budgetGuard.commit(quint64(compressed.size())))
             return setError(QStringLiteral("%1 is too large (archive budget exceeded)").arg(name));
         return compressed;
     }
 
     // Start with a small buffer rather than trusting entry.uncompressed, and
-    // grow strictly up to entryBudget (min of maxEntrySize and remaining archive budget).
-    const quint64 initial =
-        qMax<quint64>(1, qMin<quint64>(qMax<quint64>(entry.uncompressed, 4096), qMin<quint64>(initialInflateCap, entryBudget)));
+    // grow strictly up to the live atomic budget ceiling.
+    const quint64 initialCap = budgetGuard.maxAllowed();
+    if (entry.uncompressed > initialCap)
+        return setError(QStringLiteral("%1 is too large (archive budget exceeded)").arg(name));
+    const quint64 initialReserve =
+        qMin<quint64>(qMax<quint64>(entry.uncompressed, 4096), qMin<quint64>(initialInflateCap, initialCap));
+    if (initialReserve > 0 && !budgetGuard.reserve(initialReserve))
+        return setError(QStringLiteral("%1 is too large (archive budget exceeded)").arg(name));
+
     QByteArray output;
-    output.resize(qsizetype(initial));
+    output.resize(qsizetype(qMax<quint64>(1, initialReserve)));
     z_stream stream{};
     if (inflateInit2(&stream, -MAX_WBITS) != Z_OK)
         return setError(QStringLiteral("%1 could not be decompressed").arg(name));
@@ -295,29 +404,32 @@ QByteArray ZipArchive::read(const QString &name, QString *error) const {
     int result = inflate(&stream, Z_NO_FLUSH);
     while (result == Z_OK && stream.avail_out == 0) {
         const quint64 used = quint64(output.size());
-        if (used >= entryBudget) {
-            m_inflatedBytes.fetch_add(quint64(stream.total_out), std::memory_order_relaxed);
+        const quint64 currentCap = budgetGuard.maxAllowed();
+        if (used >= currentCap) {
             inflateEnd(&stream);
-            return setError(QStringLiteral("%1 is too large").arg(name));
+            return setError(QStringLiteral("%1 is too large (archive budget exceeded)").arg(name));
         }
-        const quint64 nextSize = qMin<quint64>(qMax<quint64>(used * 2, 4096), entryBudget);
+        const quint64 nextSize = qMin<quint64>(qMax<quint64>(used * 2, 4096), currentCap);
+        if (nextSize <= used || !budgetGuard.reserve(nextSize)) {
+            inflateEnd(&stream);
+            return setError(QStringLiteral("%1 is too large (archive budget exceeded)").arg(name));
+        }
         output.resize(qsizetype(nextSize));
         stream.next_out = reinterpret_cast<Bytef *>(output.data() + used);
         stream.avail_out = uInt(nextSize - used);
         result = inflate(&stream, Z_NO_FLUSH);
     }
-    const qsizetype produced = qsizetype(stream.total_out);
+    const quint64 produced = quint64(stream.total_out);
     inflateEnd(&stream);
-    const quint64 prev = m_inflatedBytes.fetch_add(quint64(produced), std::memory_order_relaxed);
     if (result != Z_STREAM_END) {
-        if (quint64(produced) >= entryBudget)
-            return setError(QStringLiteral("%1 is too large").arg(name));
+        if (produced >= maxEntrySize || produced >= budgetGuard.maxAllowed())
+            return setError(QStringLiteral("%1 is too large (archive budget exceeded)").arg(name));
         return setError(QStringLiteral("%1 is damaged").arg(name));
     }
-    if (prev > m_maxArchiveInflateBytes || quint64(produced) > m_maxArchiveInflateBytes - prev)
-        return setError(QStringLiteral("%1 is too large (archive budget exceeded)").arg(name));
-    output.truncate(produced);
+    output.truncate(qsizetype(produced));
     if (!validCrc(output))
         return setError(QStringLiteral("%1 is damaged").arg(name));
+    if (!budgetGuard.commit(produced))
+        return setError(QStringLiteral("%1 is too large (archive budget exceeded)").arg(name));
     return output;
 }

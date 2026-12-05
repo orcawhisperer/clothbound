@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ai/ai.h"
+#include "audio/sherpaonnx.h"
 #include "audio/voicepacks.h"
 
 #include <QHash>
@@ -53,11 +54,11 @@ private:
 
     QLibrary m_library;
     bool m_loaded = false;
-    void *m_create = nullptr;
-    void *m_destroy = nullptr;
-    void *m_generate = nullptr;
-    void *m_free = nullptr;
-    void *m_rateOf = nullptr;
+    SherpaOnnx::CreateOfflineTts m_create = nullptr;
+    SherpaOnnx::DestroyOfflineTts m_destroy = nullptr;
+    SherpaOnnx::GenerateWithConfig m_generate = nullptr;
+    SherpaOnnx::DestroyGeneratedAudio m_free = nullptr;
+    SherpaOnnx::SampleRate m_rateOf = nullptr;
     const SherpaOnnx::OfflineTts *m_tts = nullptr;
     QString m_key;
     int m_rate = 0;
@@ -104,8 +105,8 @@ public:
     int threads() const { return SherpaEngine::threads(); }
     // Records a measured pace (from the worker).
     void noteSpeed(const QString &modelKey, double speed);
-    // Stops active work and queues unloading the voice model on the worker thread
-    // without blocking the GUI thread.
+    // Stops active work and synchronously unloads the voice model and engine
+    // handle on the worker thread so pack files can be safely replaced or removed.
     void unloadEngine();
     VoicePacks *packs() const { return m_packs; }
     bool packsSupported() const { return m_packs && m_packs->supported(); }

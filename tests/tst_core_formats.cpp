@@ -9,6 +9,7 @@
 #include "app/translator.h"
 #include "app/trayicon.h"
 #include "audio/audiocache.h"
+#include "formats/audiopcm.h"
 #include "formats/bookinfo.h"
 #include "formats/bookname.h"
 #include "formats/bookscheme.h"
@@ -118,6 +119,8 @@ void ClothboundTests::themeAppearanceCanOverrideTheDesktop() {
     QVERIFY(theme.light());
     // Forced light sets the dark theme's palette aside but keeps its accent,
     // darkened where it is used as ink on the light ground.
+    QVERIFY(!theme.omarchy());
+    QVERIFY(theme.omarchyAvailable());
     QCOMPARE(theme.ground(), QString("#fbfbfc"));
     QCOMPARE(theme.accent(), QString("#7aa2f7"));
     QVERIFY(Theme::contrast(theme.accentInk(), theme.ground()) >= 4.5);
@@ -140,6 +143,8 @@ void ClothboundTests::themeFollowsSystemColorSchemeWithoutOmarchy() {
     QTemporaryDir emptyDir;
     Theme standalone(emptyDir.path());
     QVERIFY(!standalone.omarchy());
+    QVERIFY(!standalone.omarchyAvailable());
+    QVERIFY(!standalone.hyprlandAvailable());
     QVERIFY(!standalone.light());
     QCOMPARE(standalone.ground(), QStringLiteral("#121214"));
 
@@ -170,6 +175,8 @@ void ClothboundTests::themeFollowsSystemColorSchemeWithoutOmarchy() {
     Theme omarchy(omarchyDir.path());
     omarchy.setSystemColorScheme(Theme::SystemColorScheme::Light);
     QVERIFY(omarchy.omarchy());
+    QVERIFY(omarchy.omarchyAvailable());
+    QVERIFY(!omarchy.hyprlandAvailable());
     QVERIFY(!omarchy.light());
     QCOMPARE(omarchy.ground(), QStringLiteral("#1a1b26"));
 }
@@ -305,6 +312,8 @@ void ClothboundTests::themeFollowsHyprlandRounding() {
     });
 
     Theme theme(dir.path(), nullptr, dir.path());
+    QVERIFY(theme.hyprlandAvailable());
+    QVERIFY(!theme.omarchyAvailable());
     QTRY_VERIFY(eventClient != nullptr);
     QCOMPARE(theme.corners(), QString("match"));
     QCOMPARE(theme.radius(), 0);
@@ -1048,6 +1057,21 @@ void ClothboundTests::instanceFocusesHyprlandOverSocketWithoutMutatingEnv() {
     QCOMPARE(commands[0], QString("j/clients"));
     QVERIFY(commands[1].contains("address:0xdeadbeef"));
     QCOMPARE(commands[2], QString("dispatch focuswindow address:0xdeadbeef"));
+
+    // Even when XDG_ACTIVATION_TOKEN is pre-set in environ, bringBack() with a
+    // different non-empty token must neither overwrite nor unset it.
+    qputenv("XDG_ACTIVATION_TOKEN", "preserve-existing-token");
+    auto restoreEnv = qScopeGuard([] { qunsetenv("XDG_ACTIVATION_TOKEN"); });
+    inst.bringBack(QStringLiteral("new-launcher-token"));
+    QCOMPARE(qEnvironmentVariable("XDG_ACTIVATION_TOKEN"), QStringLiteral("preserve-existing-token"));
+
+    // Instance::lockFilePath() must use AppDataLocation (never directly in world-writable /tmp).
+    const QString lockPath = Instance::lockFilePath();
+    QVERIFY(!lockPath.isEmpty());
+    const QString expectedAppDataLock =
+        QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/.instance.lock");
+    QCOMPARE(lockPath, expectedAppDataLock);
+    QVERIFY2(QFileInfo(lockPath).absolutePath() != QLatin1String("/tmp"), qPrintable(lockPath));
 }
 
 void ClothboundTests::notifierTracksTokensPerIdAndCleansClosed() {
@@ -2156,6 +2180,33 @@ void ClothboundTests::wave5PdfLineBandsAndRealPageTurnSfx() {
                  qPrintable(QStringLiteral("line1.bottom=%1 line2.top=%2").arg(out[1].bottom()).arg(out[2].top())));
     }
 
+    // 7b. O(B log B) stress test: 2,400 out-of-order word boxes across 60 two-column lines.
+    {
+        QList<QRectF> dense;
+        dense.reserve(2400);
+        for (int line = 0; line < 60; ++line) {
+            const qreal y = 0.04 + line * 0.015;
+            // Left column: 20 words in [0.05..0.44], right column: 20 words in [0.54..0.93] (gutter 0.10).
+            for (int w = 0; w < 20; ++w) {
+                dense.append(QRectF(0.05 + w * 0.0195, y, 0.016, 0.010));
+                dense.append(QRectF(0.54 + w * 0.0195, y, 0.016, 0.010));
+            }
+        }
+        // Reverse order to defeat trivial append-only heuristics.
+        std::reverse(dense.begin(), dense.end());
+        QElapsedTimer timer;
+        timer.start();
+        const QList<QRectF> out = PdfBook::mergeLineRects(dense);
+        const qint64 elapsedMs = timer.elapsed();
+        QCOMPARE(out.size(), 120);
+        for (const QRectF &band : out) {
+            const bool crossesGutter = band.left() < 0.45 && band.right() > 0.53;
+            QVERIFY2(!crossesGutter,
+                     qPrintable(QStringLiteral("Dense merge bridged gutter: [%1..%2]").arg(band.left()).arg(band.right())));
+        }
+        QVERIFY2(elapsedMs < 300, qPrintable(QStringLiteral("mergeLineRects(2400 boxes) took %1 ms").arg(elapsedMs)));
+    }
+
     // 8. Reader::playPageTurnDryRun(): single signature page_turn.wav loads cleanly,
     //    consecutive forward turns are consistent (c0 == c1, clipIndex == 0), 85 ms throttle
     //    blocks immediate repeats, backward gain is ~0.82x, and forward peak lies in -14..-18 dBFS.
@@ -2267,11 +2318,25 @@ void ClothboundTests::cacheDirectoryDeletionSelfHeals() {
     QVERIFY(LibraryIndex::indexBook(indexPath, {bookId, epubPath, QStringLiteral("epub"), 100}));
     QCOMPARE(index.bookCount(), 1);
 
-    // 3. Library::rescan() notices missing cached cover file and automatically re-extracts it.
+    // 3. Evicted/deleted cached cover does NOT force Library::rescan() to re-read
+    //    unchanged books (breaking the >5k-book cover GC thrashing loop); instead
+    //    CoverProvider lazily regenerates the cover on demand from library.coverUrl().
     QVERIFY(!QFileInfo::exists(library.coverDirectory() + QLatin1Char('/') + coverFile));
     QSignalSpy scanDone(&library, &Library::scanFinished);
     library.rescan();
     QTRY_VERIFY_WITH_TIMEOUT(scanDone.count() >= 1, 5000);
+    QCOMPARE(scanDone.first().at(0).toInt(), 0);
+    QCOMPARE(scanDone.first().at(1).toInt(), 0);
+
+    CoverProvider coverProvider;
+    const QString encodedCoverUrl =
+        QString::fromLatin1(QUrl::toPercentEncoding(library.coverUrl(bookId))) + QStringLiteral("?r=5&sr=3&bw=120");
+    std::unique_ptr<QQuickImageResponse> regenResp(coverProvider.requestImageResponse(encodedCoverUrl, QSize(160, 240)));
+    QSignalSpy regenDone(regenResp.get(), &QQuickImageResponse::finished);
+    QTRY_COMPARE_WITH_TIMEOUT(regenDone.count(), 1, 5000);
+    std::unique_ptr<QQuickTextureFactory> regenFactory(regenResp->textureFactory());
+    QVERIFY(regenFactory != nullptr);
+    QVERIFY(!regenFactory->image().isNull());
     QVERIFY(QFileInfo::exists(library.coverDirectory() + QLatin1Char('/') + library.record(bookId).cover));
 }
 
@@ -2546,6 +2611,102 @@ void ClothboundTests::fixCoreMigrationRewritesPathsAndSafeCopy() {
         }
         QSqlDatabase::removeDatabase(conn);
     }
+
+    // Regression: WAL busy checkpoint check in copySqliteCleanly() must NOT
+    // treat a busy/incomplete PRAGMA wal_checkpoint(TRUNCATE) as clean fallback!
+    {
+        const QString busyDir = dir.filePath(QStringLiteral("wal-busy"));
+        QVERIFY(QDir().mkpath(busyDir));
+        const QString busyDb = busyDir + QStringLiteral("/busy.sqlite");
+        const QString writerConn = QStringLiteral("fix-core-wal-busy-writer");
+        const QString readerConn = QStringLiteral("fix-core-wal-busy-reader");
+        {
+            QSqlDatabase wdb = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), writerConn);
+            wdb.setDatabaseName(busyDb);
+            QVERIFY(wdb.open());
+            QSqlQuery wq(wdb);
+            QVERIFY(wq.exec(QStringLiteral("PRAGMA journal_mode = WAL")));
+            QVERIFY(wq.exec(QStringLiteral("PRAGMA wal_autocheckpoint = 0")));
+            QVERIFY(wq.exec(QStringLiteral("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)")));
+            QVERIFY(wq.exec(QStringLiteral("INSERT INTO items VALUES (1, 'committed')")));
+            QVERIFY(wq.exec(QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)")));
+
+            // Hold a read transaction on the pre-WAL snapshot so WAL cannot truncate.
+            QSqlDatabase rdb = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), readerConn);
+            rdb.setDatabaseName(busyDb);
+            QVERIFY(rdb.open());
+            QSqlQuery rq(rdb);
+            QVERIFY(rq.exec(QStringLiteral("BEGIN")));
+            QVERIFY(rq.exec(QStringLiteral("SELECT val FROM items")) && rq.next());
+
+            // Write row 2 exclusively to -wal while reader pins the old snapshot.
+            QVERIFY(wq.exec(QStringLiteral("INSERT INTO items VALUES (2, 'wal-only')")));
+
+            // Without VACUUM INTO, busy checkpoint MUST fail instead of silently
+            // copying the stale main DB without 'wal-only'.
+            const QString dstNoVac = busyDir + QStringLiteral("/dst-novac.sqlite");
+            QVERIFY(!Migration::copySqliteCleanly(busyDb, dstNoVac, false));
+            QVERIFY(!QFileInfo::exists(dstNoVac));
+
+            // With VACUUM INTO enabled, the consistent WAL snapshot copies both rows.
+            const QString dstVac = busyDir + QStringLiteral("/dst-vac.sqlite");
+            QVERIFY(Migration::copySqliteCleanly(busyDb, dstVac, true));
+            {
+                const QString chkConn = QStringLiteral("fix-core-wal-vac-chk");
+                {
+                    QSqlDatabase cdb = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), chkConn);
+                    cdb.setDatabaseName(dstVac);
+                    QVERIFY(cdb.open());
+                    QSqlQuery cq(cdb);
+                    QVERIFY(cq.exec(QStringLiteral("SELECT COUNT(*) FROM items")) && cq.next());
+                    QCOMPARE(cq.value(0).toInt(), 2);
+                    cdb.close();
+                }
+                QSqlDatabase::removeDatabase(chkConn);
+            }
+
+            QVERIFY(rq.exec(QStringLiteral("COMMIT")));
+            rdb.close();
+            wdb.close();
+        }
+        QSqlDatabase::removeDatabase(readerConn);
+        QSqlDatabase::removeDatabase(writerConn);
+
+        // Once the blocking reader releases, wal_checkpoint(TRUNCATE) reports
+        // busy == 0 and the non-vacuum fallback succeeds with all rows intact.
+        const QString dstAfter = busyDir + QStringLiteral("/dst-after.sqlite");
+        QVERIFY(Migration::copySqliteCleanly(busyDb, dstAfter, false));
+        {
+            const QString chkConn = QStringLiteral("fix-core-wal-after-chk");
+            {
+                QSqlDatabase cdb = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), chkConn);
+                cdb.setDatabaseName(dstAfter);
+                QVERIFY(cdb.open());
+                QSqlQuery cq(cdb);
+                QVERIFY(cq.exec(QStringLiteral("SELECT COUNT(*) FROM items")) && cq.next());
+                QCOMPARE(cq.value(0).toInt(), 2);
+                cdb.close();
+            }
+            QSqlDatabase::removeDatabase(chkConn);
+        }
+    }
+
+    // Regression: Migration::run() short-circuits with zero lock creation when
+    // no legacy directories or voice sentinels exist.
+    {
+        const QString cleanRoot = dir.filePath(QStringLiteral("clean-no-legacy"));
+        const Migration::Paths cleanPaths{
+            cleanRoot + QStringLiteral("/cfg-dogear"),   cleanRoot + QStringLiteral("/cfg-clothbound"),
+            cleanRoot + QStringLiteral("/data-dogear"),  cleanRoot + QStringLiteral("/data-clothbound"),
+            cleanRoot + QStringLiteral("/cache-dogear"), cleanRoot + QStringLiteral("/cache-clothbound"),
+        };
+        const Migration::Result noop = Migration::run(cleanPaths);
+        QVERIFY(!noop.configMigrated);
+        QVERIFY(!noop.dataMigrated);
+        QVERIFY(!noop.cacheMigrated);
+        QCOMPARE(noop.voiceSentinelsRenamed, 0);
+        QVERIFY(!QFileInfo::exists(cleanPaths.newConfigDir));
+    }
 }
 
 void ClothboundTests::fixCoreZipArchiveHardeningLimitsAndOverlap() {
@@ -2626,7 +2787,8 @@ void ClothboundTests::fixCoreZipArchiveHardeningLimitsAndOverlap() {
         QVERIFY2(zip.errorString().contains(QStringLiteral("too many")), qPrintable(zip.errorString()));
     }
 
-    // 3. Cumulative per-archive inflation budget.
+    // 3. Per-unique-entry inflation budget: repeated reads of the same entry
+    //    never brick an archive, while distinct entries still respect the cap.
     {
         const QByteArray chunk(64 * 1024, 'A');
         const QString budgetPath = dir.filePath(QStringLiteral("budget.zip"));
@@ -2634,10 +2796,135 @@ void ClothboundTests::fixCoreZipArchiveHardeningLimitsAndOverlap() {
         ZipArchive zip(budgetPath);
         zip.setMaxArchiveInflateBytes(96 * 1024);
         QVERIFY(zip.open());
-        QCOMPARE(zip.read(QStringLiteral("one.txt")), chunk);
+        for (int repeat = 0; repeat < 10; ++repeat)
+            QCOMPARE(zip.read(QStringLiteral("one.txt")), chunk);
+        QCOMPARE(zip.inflatedBytes(), quint64(chunk.size()));
         QString err;
         QVERIFY(zip.read(QStringLiteral("two.txt"), &err).isEmpty());
         QVERIFY2(err.contains(QStringLiteral("too large")), qPrintable(err));
+    }
+
+    // 4. Local-header `skip` aliasing attack is rejected even when central
+    //    directory spans appear non-overlapping.
+    {
+        const QByteArray dataA("AAAAAAAAAAAAAAAA");
+        const QByteArray dataB("BBBBBBBBBBBBBBBB");
+        const quint32 crcB = quint32(crc32(0, reinterpret_cast<const Bytef *>(dataB.constData()), uInt(dataB.size())));
+        const QByteArray nameA("a.txt");
+        const QByteArray nameB("b.txt");
+
+        QByteArray out;
+        // Entry A at offset 0: local header lies about extraLen so data skips into Entry B!
+        const quint32 offA = 0;
+        const quint16 realExtraA = 0;
+        const quint32 offB = 30 + quint32(nameA.size()) + realExtraA + quint32(dataA.size());
+        const quint16 forgedExtraA = quint16(offB + 30 + quint32(nameB.size()) - 30 - quint32(nameA.size()));
+        TestBooks::put32(out, 0x04034b50);
+        TestBooks::put16(out, 20);
+        TestBooks::put16(out, 0);
+        TestBooks::put16(out, 0);
+        TestBooks::put32(out, 0);
+        TestBooks::put32(out, crcB);
+        TestBooks::put32(out, quint32(dataA.size()));
+        TestBooks::put32(out, quint32(dataA.size()));
+        TestBooks::put16(out, quint16(nameA.size()));
+        TestBooks::put16(out, forgedExtraA);
+        out.append(nameA);
+        out.append(dataA);
+
+        QCOMPARE(quint32(out.size()), offB);
+        TestBooks::put32(out, 0x04034b50);
+        TestBooks::put16(out, 20);
+        TestBooks::put16(out, 0);
+        TestBooks::put16(out, 0);
+        TestBooks::put32(out, 0);
+        TestBooks::put32(out, crcB);
+        TestBooks::put32(out, quint32(dataB.size()));
+        TestBooks::put32(out, quint32(dataB.size()));
+        TestBooks::put16(out, quint16(nameB.size()));
+        TestBooks::put16(out, 0);
+        out.append(nameB);
+        out.append(dataB);
+
+        const quint32 cdOff = quint32(out.size());
+        QByteArray cd;
+        auto addCd = [&](const QByteArray &name, quint32 off, quint32 crc, quint32 sz) {
+            TestBooks::put32(cd, 0x02014b50);
+            TestBooks::put16(cd, 20);
+            TestBooks::put16(cd, 20);
+            TestBooks::put16(cd, 0);
+            TestBooks::put16(cd, 0);
+            TestBooks::put32(cd, 0);
+            TestBooks::put32(cd, crc);
+            TestBooks::put32(cd, sz);
+            TestBooks::put32(cd, sz);
+            TestBooks::put16(cd, quint16(name.size()));
+            TestBooks::put16(cd, 0);
+            TestBooks::put16(cd, 0);
+            TestBooks::put16(cd, 0);
+            TestBooks::put16(cd, 0);
+            TestBooks::put32(cd, 0);
+            TestBooks::put32(cd, off);
+            cd.append(name);
+        };
+        addCd(nameA, offA, crcB, quint32(dataA.size()));
+        addCd(nameB, offB, crcB, quint32(dataB.size()));
+        out.append(cd);
+        TestBooks::put32(out, 0x06054b50);
+        TestBooks::put16(out, 0);
+        TestBooks::put16(out, 0);
+        TestBooks::put16(out, 2);
+        TestBooks::put16(out, 2);
+        TestBooks::put32(out, quint32(cd.size()));
+        TestBooks::put32(out, cdOff);
+        TestBooks::put16(out, 0);
+
+        const QString aliasPath = dir.filePath(QStringLiteral("skip-alias.zip"));
+        QVERIFY(TestBooks::write(aliasPath, out));
+        ZipArchive zip(aliasPath);
+        QVERIFY(zip.open());
+        QString err;
+        QVERIFY(zip.read(QStringLiteral("a.txt"), &err).isEmpty());
+        QVERIFY2(err.contains(QStringLiteral("overlaps")), qPrintable(err));
+        QCOMPARE(zip.read(QStringLiteral("b.txt")), dataB);
+    }
+
+    // 5. Truncated central directory (EOCD count > entries in directory) fails open().
+    {
+        QByteArray trunc = TestBooks::zip({{"only.txt", "hello", false}});
+        const qsizetype eocd = trunc.lastIndexOf(QByteArray("\x50\x4b\x05\x06", 4));
+        QVERIFY(eocd >= 0 && eocd + 22 <= trunc.size());
+        trunc[eocd + 10] = 3;
+        trunc[eocd + 11] = 0;
+        const QString truncPath = dir.filePath(QStringLiteral("trunc-cd.zip"));
+        QVERIFY(TestBooks::write(truncPath, trunc));
+        ZipArchive zip(truncPath);
+        QVERIFY(!zip.open());
+        QVERIFY2(zip.errorString().contains(QStringLiteral("truncated")), qPrintable(zip.errorString()));
+    }
+
+    // 6. ZIP64 entry with uncompressed > INT64_MAX returns -1 from size().
+    {
+        QByteArray z64 = TestBooks::zip({{"huge.txt", "abc", false}}, true);
+        const qsizetype cdPos = z64.indexOf(QByteArray("\x50\x4b\x01\x02", 4));
+        QVERIFY(cdPos >= 0);
+        const quint16 nameLen = quint16(quint8(z64[cdPos + 28]) | (quint8(z64[cdPos + 29]) << 8));
+        const quint16 extraLen = quint16(quint8(z64[cdPos + 30]) | (quint8(z64[cdPos + 31]) << 8));
+        QVERIFY(extraLen >= 12);
+        // Set classic uncompressed field to 0xffffffff and write > INT64_MAX into zip64 extra.
+        for (int i = 0; i < 4; ++i)
+            z64[cdPos + 24 + i] = char(0xff);
+        const qsizetype extraPos = cdPos + 46 + nameLen;
+        QCOMPARE(quint8(z64[extraPos]), quint8(0x01));
+        QCOMPARE(quint8(z64[extraPos + 1]), quint8(0x00));
+        const quint64 hugeSize = quint64(std::numeric_limits<qint64>::max()) + 42ull;
+        for (int b = 0; b < 8; ++b)
+            z64[extraPos + 4 + b] = char((hugeSize >> (b * 8)) & 0xff);
+        const QString hugePath = dir.filePath(QStringLiteral("huge-size.zip"));
+        QVERIFY(TestBooks::write(hugePath, z64));
+        ZipArchive zip(hugePath);
+        QVERIFY(zip.open());
+        QCOMPARE(zip.size(QStringLiteral("huge.txt")), qint64(-1));
     }
 }
 
@@ -2866,13 +3153,38 @@ void ClothboundTests::aPlusCoreTranslatorFastPathAndPlurals() {
 }
 
 void ClothboundTests::aPlusCoreTokenizerAndCoverProviderGc() {
-    // 1. HtmlTokenizer::decodeEntities() zero-alloc lookup & surrogate handling.
+    // 1. HtmlTokenizer::decodeEntities() zero-alloc lookup, math/typography
+    //    entities, surrogate handling, and zero-alloc prefixed HtmlNode::attribute().
     QCOMPARE(HtmlTokenizer::decodeEntities(u"&nbsp;&Alpha;&omega;&mdash;&ZeroWidthSpace;&#x1F516;"),
              QStringLiteral("\u00A0\u0391\u03C9\u2014\u200B\U0001F516"));
+    QCOMPARE(HtmlTokenizer::decodeEntities(u"&hbar;&ell;&ThinSpace;&lbrace;&rbrace;&approx;&reals;&mapsto;"),
+             QStringLiteral("\u210F\u2113\u2009{}\u2248\u211D\u21A6"));
     QCOMPARE(HtmlTokenizer::decodeEntities(u"&; &#; &#x; &#0; &#xD800; &#x110000; &caf\u00E9;"),
              QStringLiteral("&; &#; &#x; \uFFFD \uFFFD \uFFFD &caf\u00E9;"));
     QCOMPARE(HtmlTokenizer::decodeEntities(u"&thisEntityNameIsWayLongerThanFortyCharactersTotal; &#9999999999999999999;"),
              QStringLiteral("&thisEntityNameIsWayLongerThanFortyCharactersTotal; &#9999999999999999999;"));
+    {
+        auto doc = Html::parse(QStringLiteral("<dc:creator opf:role=\"aut\">Ada</dc:creator>"), false);
+        const HtmlNode *creator = doc->first(QStringLiteral("creator"));
+        QVERIFY(creator != nullptr);
+        QVERIFY(creator->hasAttribute(QStringLiteral("role")));
+        QCOMPARE(creator->attribute(QStringLiteral("role")), QStringLiteral("aut"));
+        QVERIFY(!creator->hasAttribute(QStringLiteral("missing")));
+    }
+    // AudioPcm strict-aliasing-free floatToPcm16 NaN guard + wavFromPcm16 byte-rate overflow check.
+    {
+        const QByteArray pcm = AudioPcm::floatToPcm16(
+            {0.0f, 1.0f, -1.0f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()});
+        QCOMPARE(pcm.size(), 10);
+        const QVector<float> back = AudioPcm::pcm16ToFloat(pcm);
+        QCOMPARE(back.size(), 5);
+        QCOMPARE(back[0], 0.0f);
+        QVERIFY(back[1] > 0.99f);
+        QVERIFY(back[2] < -0.99f);
+        QCOMPARE(back[3], 0.0f);
+        QCOMPARE(back[4], 0.0f);
+        QVERIFY(AudioPcm::wavFromPcm16(pcm, std::numeric_limits<int>::max(), 2).isEmpty());
+    }
 
     // 2. CoverProvider::pruneCoverCacheDirectory() enforces byte cap & file count cap, oldest first.
     QTemporaryDir dir;
@@ -2922,6 +3234,14 @@ void ClothboundTests::aPlusCoreTokenizerAndCoverProviderGc() {
         QImage img(100, 150, QImage::Format_RGB32);
         img.fill(QColor(80, 120, 160));
         QVERIFY(img.save(imgPath, "PNG"));
+        // Backdate cover mtime and verify CoverProvider touches it on read for true LRU.
+        const QDateTime oldTime = QDateTime::fromSecsSinceEpoch(1700000000);
+        {
+            QFile f(imgPath);
+            QVERIFY(f.open(QIODevice::ReadWrite));
+            QVERIFY(f.setFileTime(oldTime, QFileDevice::FileModificationTime));
+            f.close();
+        }
 
         const QString id = QString::fromLatin1(QUrl::toPercentEncoding(imgPath)) + QStringLiteral("?r=5&sr=3&bw=100");
         std::unique_ptr<QQuickImageResponse> okResp(provider.requestImageResponse(id, QSize(128, 128)));
@@ -2929,6 +3249,7 @@ void ClothboundTests::aPlusCoreTokenizerAndCoverProviderGc() {
         QTRY_COMPARE_WITH_TIMEOUT(doneSpy.count(), 1, 3000);
         std::unique_ptr<QQuickTextureFactory> factory(okResp->textureFactory());
         QVERIFY(factory != nullptr);
+        QVERIFY(QFileInfo(imgPath).lastModified().toSecsSinceEpoch() > oldTime.toSecsSinceEpoch() + 60);
     }
 }
 

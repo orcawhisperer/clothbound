@@ -698,12 +698,13 @@ Item {
         return null
     }
 
-    function prefetchAdjacent() {
-        if (!reader.open || surface.count <= 1 || surface.scrolling)
-            return
-        const first = surface.firstOfSpread(surface.current)
-        const nextFirst = Math.min(surface.count - 1, first + surface.step)
-        const prevFirst = Math.max(0, first - surface.step)
+    function adjacentPrefetchPages(curPage) {
+        if (surface.count <= 1 || surface.scrolling)
+            return []
+        const first = surface.firstOfSpread(curPage)
+        const advance = (surface.spread && first === 0) ? 1 : surface.step
+        const nextFirst = surface.firstOfSpread(Math.min(surface.count - 1, first + advance))
+        const prevFirst = surface.firstOfSpread(Math.max(0, first - surface.step))
         const targets = []
         const pushSpread = (start) => {
             if (start < 0 || start >= surface.count)
@@ -717,6 +718,13 @@ Item {
             pushSpread(nextFirst)
         if (prevFirst !== first)
             pushSpread(prevFirst)
+        return targets
+    }
+
+    function prefetchAdjacent() {
+        if (!reader.open || surface.count <= 1 || surface.scrolling)
+            return
+        const targets = adjacentPrefetchPages(surface.current)
         if (!targets.length)
             return
         const fullW = spreadRow.activeSlotItem ? (spreadRow.activeSlotItem.fitWidth / surface.crop.width) : 600
@@ -807,23 +815,50 @@ Item {
         }
         readonly property bool needsHiResTile: pageItem.page >= 0 && reader.pdfSource !== "" && targetPixelWidth > surface.maxBaseTextureWidth
         property string tileSource: ""
+        property int tileSeq: 0
+        property int pendingTileSeq: 0
+        property string pendingTileUrl: ""
         property rect pendingTileRect: Qt.rect(0, 0, 0, 0)
         property int pendingTilePage: -1
         property string pendingTileColors: ""
         property int pendingTileFullW: 0
+        property int loadedTileSeq: 0
+        property string loadedTileUrl: ""
         property rect loadedTileRect: Qt.rect(0, 0, 0, 0)
         property int loadedTilePage: -1
         property string loadedTileColors: ""
         property int loadedTileFullW: 0
         property bool tileHasLoaded: false
+        // Compute highlight rects and margin note badges once per marksVersion/page
+        // change instead of calling reader.pdfRects() 2-3x redundantly per mark.
+        readonly property var pageMarkLayout: {
+            void surface.marksVersion
+            const highlightRects = []
+            const noteBadges = []
+            if (pageItem.page < 0)
+                return { highlightRects: highlightRects, noteBadges: noteBadges }
+            for (const mark of marks.highlightsIn(pageItem.page)) {
+                const rects = reader.pdfRects(pageItem.page, mark.start, mark.end)
+                for (const rect of rects)
+                    highlightRects.push({ rect: rect, color: mark.color, id: mark.id, noted: !!mark.noted })
+                if (mark.noted && mark.note && rects.length > 0)
+                    noteBadges.push({ id: mark.id, color: mark.color, note: mark.note, rect: rects[0] })
+            }
+            return { highlightRects: highlightRects, noteBadges: noteBadges }
+        }
         width: fullWidth * surface.crop.width
         height: fullHeight * surface.crop.height
 
         function clearTile() {
             tileDebounce.stop()
+            ++tileSeq
             tileSource = ""
             tileHasLoaded = false
+            pendingTileSeq = 0
+            pendingTileUrl = ""
             pendingTileRect = Qt.rect(0, 0, 0, 0)
+            loadedTileSeq = 0
+            loadedTileUrl = ""
             loadedTileRect = Qt.rect(0, 0, 0, 0)
             pendingTilePage = -1
             loadedTilePage = -1
@@ -890,6 +925,9 @@ Item {
             const url = surface.buildTileUrl(page, surface.colors, normRect, targetPixelWidth)
             if (url === "" || url === tileSource)
                 return
+            const seq = ++tileSeq
+            pendingTileSeq = seq
+            pendingTileUrl = url
             pendingTileRect = normRect
             pendingTilePage = page
             pendingTileColors = surface.colors
@@ -1016,14 +1054,22 @@ Item {
                     fillMode: Image.Stretch
                     source: pageItem.tileSource
                     onStatusChanged: {
-                        if (status === Image.Ready && pageItem.tileSource !== "") {
+                        const curSrc = source.toString()
+                        if (status === Image.Ready && curSrc !== ""
+                            && curSrc === pageItem.pendingTileUrl
+                            && pageItem.pendingTileSeq === pageItem.tileSeq
+                            && pageItem.pendingTilePage === pageItem.page
+                            && pageItem.pendingTileColors === surface.colors) {
                             pageItem.loadedTileRect = pageItem.pendingTileRect
                             pageItem.loadedTilePage = pageItem.pendingTilePage
                             pageItem.loadedTileColors = pageItem.pendingTileColors
                             pageItem.loadedTileFullW = pageItem.pendingTileFullW
+                            pageItem.loadedTileUrl = curSrc
+                            pageItem.loadedTileSeq = pageItem.pendingTileSeq
                             pageItem.tileHasLoaded = true
                         } else if (status === Image.Error || status === Image.Null) {
-                            pageItem.tileHasLoaded = false
+                            if (curSrc === "" || curSrc === pageItem.pendingTileUrl)
+                                pageItem.tileHasLoaded = false
                         }
                     }
                 }
@@ -1032,18 +1078,9 @@ Item {
                     interval: 180
                     onTriggered: if (pageImage.status === Image.Loading && !pageItem.suppressPlaceholder) pageItem.showPlaceholder = true
                 }
-                // Highlights.
+                // Highlights (precomputed once in pageItem.pageMarkLayout).
                 Repeater {
-                    model: {
-                        void surface.marksVersion
-                        const out = []
-                        if (pageItem.page < 0)
-                            return out
-                        for (const mark of marks.highlightsIn(pageItem.page))
-                            for (const rect of reader.pdfRects(pageItem.page, mark.start, mark.end))
-                                out.push({ rect: rect, color: mark.color, id: mark.id, noted: !!mark.noted })
-                        return out
-                    }
+                    model: pageItem.pageMarkLayout.highlightRects
                     delegate: Rectangle {
                         required property var modelData
                         x: modelData.rect.x * whole.width
@@ -1226,20 +1263,7 @@ Item {
 
         // Compact 22×22 margin note badges beside noted PDF highlights (02_reading.html).
         Repeater {
-            model: {
-                void surface.marksVersion
-                const out = []
-                if (pageItem.page < 0)
-                    return out
-                for (const mark of marks.highlightsIn(pageItem.page)) {
-                    if (!mark.noted || !mark.note)
-                        continue
-                    const rects = reader.pdfRects(pageItem.page, mark.start, mark.end)
-                    if (rects.length > 0)
-                        out.push({ id: mark.id, color: mark.color, note: mark.note, rect: rects[0] })
-                }
-                return out
-            }
+            model: pageItem.pageMarkLayout.noteBadges
             delegate: AbstractButton {
                 id: pdfNoteBadge
                 required property var modelData
@@ -1432,14 +1456,15 @@ Item {
                 }
                 reader.selectionChanged({})
                 const x = pageItem.toPageX(event.x), y = pageItem.toPageY(event.y)
-                // A highlight under the click opens it.
-                for (const mark of marks.highlightsIn(pageItem.page))
-                    for (const r of reader.pdfRects(pageItem.page, mark.start, mark.end))
-                        if (x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height) {
-                            const at = whole.mapToItem(surface, r.x * whole.width, r.y * whole.height)
-                            reader.markClicked(mark.id, { x: at.x, y: at.y, width: r.width * whole.width, height: r.height * whole.height })
-                            return
-                        }
+                // A highlight under the click opens it (reusing cached pageMarkLayout rects).
+                for (const entry of pageItem.pageMarkLayout.highlightRects) {
+                    const r = entry.rect
+                    if (x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height) {
+                        const at = whole.mapToItem(surface, r.x * whole.width, r.y * whole.height)
+                        reader.markClicked(entry.id, { x: at.x, y: at.y, width: r.width * whole.width, height: r.height * whole.height })
+                        return
+                    }
+                }
                 // Clickable PDF link: external URL, or internal citation/figure Quick-Look peek
                 // (Ctrl+click or Shift+click jumps immediately with history).
                 const link = pageItem.linkAt(x, y)
@@ -1861,7 +1886,7 @@ Item {
         }
     }
 
-    // --- Zero-Jump Citation & Figure Peek Card (Apple Quick-Look) ----------------
+    // --- Citation & Figure Peek Card (Zero-Jump Quick-Look) ----------------------
     MouseArea {
         id: peekBackdrop
         anchors.fill: parent

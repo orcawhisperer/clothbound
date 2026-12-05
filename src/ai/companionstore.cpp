@@ -1,12 +1,19 @@
 #include "ai/companionstore.h"
 
 #include <QDateTime>
+#include <QDir>
+#include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QRegularExpression>
+#include <QSet>
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QThread>
+
+#include <algorithm>
 
 CompanionStore::CompanionStore(const QString &databaseConnection)
     : m_connection(databaseConnection), m_ownerThread(QThread::currentThread()) {}
@@ -257,6 +264,13 @@ void CompanionStore::ensurePictureTable() {
         query.exec(QStringLiteral("ALTER TABLE illustrations ADD COLUMN style TEXT NOT NULL DEFAULT 'auto'"));
     if (!hasPassage)
         query.exec(QStringLiteral("ALTER TABLE illustrations ADD COLUMN passage TEXT NOT NULL DEFAULT ''"));
+    QSqlQuery hasBooks(db);
+    if (hasBooks.exec(QStringLiteral("SELECT 1 FROM sqlite_master WHERE type='table' AND name='books'")) && hasBooks.next()) {
+        query.exec(QStringLiteral(
+            "CREATE TRIGGER IF NOT EXISTS illustrations_cleanup_book AFTER DELETE ON books BEGIN "
+            "DELETE FROM illustrations WHERE book_id = OLD.id; "
+            "END"));
+    }
 }
 
 QString CompanionStore::loadReadingMode(int bookId) const {
@@ -416,31 +430,117 @@ bool CompanionStore::saveConversation(int bookId, const QList<Turn> &turns) {
     QSqlDatabase db = QSqlDatabase::database(m_connection, false);
     if (!db.isOpen())
         return false;
+
+    struct ExistingRow {
+        qint64 id = 0;
+        int fromUser = 0;
+        QString text;
+        QString sources;
+        QString provenance;
+        int isLocal = 0;
+        QString snipUrl;
+        int chapter = -1;
+        qint64 offset = -1;
+    };
+
     const bool inTx = db.transaction();
-    QSqlQuery del(db);
-    del.prepare(QStringLiteral("DELETE FROM companion_threads WHERE book_id = ?"));
-    del.addBindValue(bookId);
-    bool ok = del.exec();
+    QHash<int, ExistingRow> existingBySeq;
+    QList<qint64> duplicateOrExtraIds;
+    bool ok = true;
+    {
+        QSqlQuery sel(db);
+        sel.prepare(QStringLiteral(
+            "SELECT id, seq, from_user, text, sources, provenance, is_local, snip_url, chapter, offset "
+            "FROM companion_threads WHERE book_id = ? ORDER BY seq ASC, id ASC"));
+        sel.addBindValue(bookId);
+        ok = sel.exec();
+        while (ok && sel.next()) {
+            const qint64 rowId = sel.value(0).toLongLong();
+            const int seq = sel.value(1).toInt();
+            if (seq < 0 || seq >= turns.size() || existingBySeq.contains(seq)) {
+                duplicateOrExtraIds.append(rowId);
+                continue;
+            }
+            ExistingRow row;
+            row.id = rowId;
+            row.fromUser = sel.value(2).toInt();
+            row.text = sel.value(3).toString();
+            row.sources = sel.value(4).toString();
+            row.provenance = sel.value(5).toString();
+            row.isLocal = sel.value(6).toInt();
+            row.snipUrl = sel.value(7).toString();
+            row.chapter = sel.value(8).toInt();
+            row.offset = sel.value(9).toLongLong();
+            existingBySeq.insert(seq, std::move(row));
+        }
+    }
+
+    if (ok && !duplicateOrExtraIds.isEmpty()) {
+        QSqlQuery delId(db);
+        delId.prepare(QStringLiteral("DELETE FROM companion_threads WHERE id = ?"));
+        for (qint64 rowId : std::as_const(duplicateOrExtraIds)) {
+            delId.bindValue(0, rowId);
+            if (!delId.exec()) {
+                ok = false;
+                break;
+            }
+        }
+    }
+
     const qint64 now = QDateTime::currentSecsSinceEpoch();
+    QSqlQuery upd(db);
+    upd.prepare(QStringLiteral(
+        "UPDATE companion_threads "
+        "SET from_user = ?, text = ?, sources = ?, provenance = ?, is_local = ?, snip_url = ?, chapter = ?, offset = ?, created_at = ? "
+        "WHERE id = ?"));
+    QSqlQuery ins(db);
+    ins.prepare(QStringLiteral(
+        "INSERT INTO companion_threads "
+        "(book_id, seq, from_user, text, sources, provenance, is_local, snip_url, chapter, offset, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"));
+
     for (int i = 0; i < turns.size() && ok; ++i) {
         const Turn &turn = turns[i];
-        QSqlQuery ins(db);
-        ins.prepare(QStringLiteral(
-            "INSERT INTO companion_threads "
-            "(book_id, seq, from_user, text, sources, provenance, is_local, snip_url, chapter, offset, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"));
-        ins.addBindValue(bookId);
-        ins.addBindValue(i);
-        ins.addBindValue(turn.fromUser ? 1 : 0);
-        ins.addBindValue(turn.text.isNull() ? QStringLiteral("") : turn.text);
-        ins.addBindValue(QString::fromUtf8(QJsonDocument(citationsToJson(turn.sources)).toJson(QJsonDocument::Compact)));
-        ins.addBindValue(turn.provenance.isNull() ? QStringLiteral("") : turn.provenance);
-        ins.addBindValue(turn.local ? 1 : 0);
-        ins.addBindValue(turn.fromUser && !turn.snipDataUrl.isEmpty() ? turn.snipDataUrl : QStringLiteral(""));
-        ins.addBindValue(turn.chapter);
-        ins.addBindValue(turn.offset);
-        ins.addBindValue(now);
-        ok = ins.exec();
+        const int fromUserInt = turn.fromUser ? 1 : 0;
+        const QString textVal = turn.text.isNull() ? QStringLiteral("") : turn.text;
+        const QString sourcesVal = QString::fromUtf8(QJsonDocument(citationsToJson(turn.sources)).toJson(QJsonDocument::Compact));
+        const QString provVal = turn.provenance.isNull() ? QStringLiteral("") : turn.provenance;
+        const int isLocalInt = turn.local ? 1 : 0;
+        const QString snipVal = (turn.fromUser && !turn.snipDataUrl.isEmpty()) ? turn.snipDataUrl : QStringLiteral("");
+
+        const auto it = existingBySeq.constFind(i);
+        if (it != existingBySeq.cend()) {
+            const ExistingRow &ex = *it;
+            if (ex.fromUser == fromUserInt && ex.text == textVal && ex.sources == sourcesVal &&
+                ex.provenance == provVal && ex.isLocal == isLocalInt && ex.snipUrl == snipVal &&
+                ex.chapter == turn.chapter && ex.offset == turn.offset) {
+                continue;  // unchanged turn: avoid unnecessary SQLite write
+            }
+            upd.bindValue(0, fromUserInt);
+            upd.bindValue(1, textVal);
+            upd.bindValue(2, sourcesVal);
+            upd.bindValue(3, provVal);
+            upd.bindValue(4, isLocalInt);
+            upd.bindValue(5, snipVal);
+            upd.bindValue(6, turn.chapter);
+            upd.bindValue(7, turn.offset);
+            upd.bindValue(8, now);
+            upd.bindValue(9, ex.id);
+            ok = upd.exec();
+        } else {
+            ins.bindValue(0, bookId);
+            ins.bindValue(1, i);
+            ins.bindValue(2, fromUserInt);
+            ins.bindValue(3, textVal);
+            ins.bindValue(4, sourcesVal);
+            ins.bindValue(5, provVal);
+            ins.bindValue(6, isLocalInt);
+            ins.bindValue(7, snipVal);
+            ins.bindValue(8, turn.chapter);
+            ins.bindValue(9, turn.offset);
+            ins.bindValue(10, now);
+            ok = ins.exec();
+        }
     }
     if (inTx)
         ok = ok ? db.commit() : (db.rollback(), false);
@@ -784,6 +884,64 @@ QString CompanionStore::deletePicture(int id) {
     return file;
 }
 
+int CompanionStore::pruneOrphanPictures(const QString &folder) {
+    Q_ASSERT(QThread::currentThread() == m_ownerThread);
+    QSqlDatabase db = QSqlDatabase::database(m_connection, false);
+    if (!db.isOpen())
+        return 0;
+
+    int removed = 0;
+    QSqlQuery hasBooks(db);
+    if (hasBooks.exec(QStringLiteral("SELECT 1 FROM sqlite_master WHERE type='table' AND name='books'")) && hasBooks.next()) {
+        QList<QPair<int, QString>> orphans;
+        QSqlQuery q(db);
+        if (q.exec(QStringLiteral("SELECT id, file FROM illustrations WHERE book_id NOT IN (SELECT id FROM books)"))) {
+            while (q.next())
+                orphans.append({q.value(0).toInt(), q.value(1).toString()});
+        }
+        if (!orphans.isEmpty()) {
+            QSqlQuery del(db);
+            del.prepare(QStringLiteral("DELETE FROM illustrations WHERE id = ?"));
+            for (const auto &[id, file] : std::as_const(orphans)) {
+                del.bindValue(0, id);
+                if (del.exec())
+                    ++removed;
+                if (!file.isEmpty() && QFile::exists(file))
+                    QFile::remove(file);
+            }
+        }
+    }
+
+    if (!folder.isEmpty() && QFileInfo::exists(folder)) {
+        QSet<QString> referencedFiles;
+        QSqlQuery live(db);
+        if (live.exec(QStringLiteral("SELECT file FROM illustrations"))) {
+            while (live.next()) {
+                const QString path = live.value(0).toString();
+                if (path.isEmpty())
+                    continue;
+                const QFileInfo fi(path);
+                const QString canon = fi.canonicalFilePath();
+                referencedFiles.insert(canon.isEmpty() ? fi.absoluteFilePath() : canon);
+            }
+        }
+        static const QRegularExpression generatedName(QStringLiteral("^\\d+-\\d+\\.(png|jpe?g|webp)$"),
+                                                      QRegularExpression::CaseInsensitiveOption);
+        const QDir dir(folder);
+        for (const QFileInfo &entry : dir.entryInfoList(QDir::Files | QDir::NoDotAndDotDot)) {
+            if (!generatedName.match(entry.fileName()).hasMatch())
+                continue;
+            const QString canon = entry.canonicalFilePath();
+            const QString key = canon.isEmpty() ? entry.absoluteFilePath() : canon;
+            if (!referencedFiles.contains(key)) {
+                if (QFile::remove(entry.absoluteFilePath()))
+                    ++removed;
+            }
+        }
+    }
+    return removed;
+}
+
 bool CompanionStore::isTurnVisible(const Turn &turn, bool filterSpoiler, int readerChapter, qint64 readerPageEnd) {
     if (!filterSpoiler || turn.chapter < 0)
         return true;
@@ -828,6 +986,7 @@ QVariantList CompanionStore::conversationToVariant(const QList<Turn> &turns, boo
 QList<Ai::Message> CompanionStore::buildHistoryMessages(const QList<Turn> &turns, qint64 budget, bool filterSpoiler,
                                                         int readerChapter, qint64 readerPageEnd) {
     QList<Ai::Message> selected;
+    selected.reserve(turns.size());
     for (qsizetype i = turns.size() - 1; i >= 0; --i) {
         const Turn &msg = turns[i];
         if (!isTurnVisible(msg, filterSpoiler, readerChapter, readerPageEnd))
@@ -835,8 +994,9 @@ QList<Ai::Message> CompanionStore::buildHistoryMessages(const QList<Turn> &turns
         if (!selected.isEmpty() && budget - msg.text.size() < 0)
             break;
         budget -= msg.text.size();
-        selected.prepend({msg.fromUser, msg.text});
+        selected.append({msg.fromUser, msg.text});
     }
+    std::reverse(selected.begin(), selected.end());
     if (!selected.isEmpty() && !selected.first().fromUser)
         selected.removeFirst();
     QList<Ai::Message> normalized;

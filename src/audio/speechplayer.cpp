@@ -1,6 +1,7 @@
 #include "audio/speechplayer.h"
 
 #include "audio/speech.h"
+#include "formats/audiopcm.h"
 
 #include <QAudioDevice>
 #include <QAudioFormat>
@@ -80,7 +81,8 @@ QAudioFormat negotiateFormat(const QAudioDevice &device, int requestedRate) {
     return {};
 }
 
-QByteArray convertForSink(const QByteArray &monoInt16, int srcRate, const QAudioFormat &dstFmt) {
+QByteArray convertForSink(const QByteArray &monoInt16, int srcRate, const QAudioFormat &dstFmt,
+                          StreamResampler &resampler) {
     if (monoInt16.isEmpty())
         return {};
     const int dstRate = dstFmt.sampleRate();
@@ -90,54 +92,58 @@ QByteArray convertForSink(const QByteArray &monoInt16, int srcRate, const QAudio
         return monoInt16;
 
     const qsizetype srcCount = monoInt16.size() / 2;
-    const auto *src = reinterpret_cast<const qint16 *>(monoInt16.constData());
     if (dstRate == srcRate && dstSampleFmt == QAudioFormat::Int16) {
         QByteArray out(srcCount * dstCh * 2, Qt::Uninitialized);
-        auto *dst = reinterpret_cast<qint16 *>(out.data());
+        const char *srcBytes = monoInt16.constData();
+        char *dstBytes = out.data();
         for (qsizetype i = 0; i < srcCount; ++i) {
-            const qint16 s = src[i];
+            qint16 s = 0;
+            std::memcpy(&s, srcBytes + i * 2, sizeof(s));
             for (int c = 0; c < dstCh; ++c)
-                dst[i * dstCh + c] = s;
+                std::memcpy(dstBytes + (i * dstCh + c) * 2, &s, sizeof(s));
         }
         return out;
     }
 
-    QVector<float> samples(srcCount);
-    for (qsizetype i = 0; i < srcCount; ++i)
-        samples[i] = float(src[i]) / 32768.0f;
-    if (dstRate != srcRate)
-        samples = Speech::resample(samples, srcRate, dstRate);
+    QVector<float> samples = AudioPcm::pcm16ToFloat(monoInt16);
+    if (dstRate != srcRate) {
+        if (resampler.srcRate() != srcRate || resampler.dstRate() != dstRate)
+            resampler.reset(srcRate, dstRate);
+        QVector<float> resampled;
+        resampler.process(samples.constData(), samples.size(), resampled);
+        samples = std::move(resampled);
+    }
 
     const qsizetype frames = samples.size();
     switch (dstSampleFmt) {
     case QAudioFormat::Int16: {
         QByteArray out(frames * dstCh * 2, Qt::Uninitialized);
-        auto *dst = reinterpret_cast<qint16 *>(out.data());
+        char *dstBytes = out.data();
         for (qsizetype i = 0; i < frames; ++i) {
             const qint16 s = clip16(samples[i] * 32767.0f);
             for (int c = 0; c < dstCh; ++c)
-                dst[i * dstCh + c] = s;
+                std::memcpy(dstBytes + (i * dstCh + c) * 2, &s, sizeof(s));
         }
         return out;
     }
     case QAudioFormat::Int32: {
         QByteArray out(frames * dstCh * 4, Qt::Uninitialized);
-        auto *dst = reinterpret_cast<qint32 *>(out.data());
+        char *dstBytes = out.data();
         for (qsizetype i = 0; i < frames; ++i) {
             const float clamped = std::clamp(samples[i], -1.0f, 1.0f);
             const qint32 s = qint32(std::llround(double(clamped) * 2147483647.0));
             for (int c = 0; c < dstCh; ++c)
-                dst[i * dstCh + c] = s;
+                std::memcpy(dstBytes + (i * dstCh + c) * 4, &s, sizeof(s));
         }
         return out;
     }
     case QAudioFormat::Float: {
         QByteArray out(frames * dstCh * 4, Qt::Uninitialized);
-        auto *dst = reinterpret_cast<float *>(out.data());
+        char *dstBytes = out.data();
         for (qsizetype i = 0; i < frames; ++i) {
             const float s = std::clamp(samples[i], -1.0f, 1.0f);
             for (int c = 0; c < dstCh; ++c)
-                dst[i * dstCh + c] = s;
+                std::memcpy(dstBytes + (i * dstCh + c) * 4, &s, sizeof(s));
         }
         return out;
     }
@@ -156,6 +162,192 @@ QByteArray convertForSink(const QByteArray &monoInt16, int srcRate, const QAudio
     }
 }
 }  // namespace
+
+void StreamResampler::reset(int srcRate, int dstRate) {
+    m_srcRate = srcRate;
+    m_dstRate = dstRate;
+    m_phase = 0.0;
+    m_buf.clear();
+    m_started = false;
+    m_trailingByte = 0;
+    m_hasTrailingByte = false;
+}
+
+void StreamResampler::runKernel(qsizetype limitExclusive, bool flushMode, QVector<float> &out) {
+    const double step = double(m_srcRate) / double(m_dstRate);
+    const bool downsampling = (m_srcRate > m_dstRate);
+    if (downsampling) {
+        constexpr double kPi = 3.14159265358979323846;
+        const int halfWidth = std::clamp(int(std::ceil(8.0 * step)), 8, 32);
+        const double winRadius = double(halfWidth);
+        const double cutoff = 0.45 * double(m_dstRate) / double(m_srcRate);
+        const double omega = 2.0 * kPi * cutoff;
+        const double cosOmega = std::cos(omega);
+        const double sinOmega = std::sin(omega);
+        const double winStep = kPi / winRadius;
+        const double cosWinStep = std::cos(winStep);
+        const double sinWinStep = std::sin(winStep);
+
+        while (true) {
+            if (flushMode) {
+                if (m_phase >= double(limitExclusive) - 1e-9)
+                    break;
+            } else {
+                const qsizetype center = qsizetype(std::floor(m_phase));
+                if (center + halfWidth >= limitExclusive)
+                    break;
+            }
+            const qsizetype center = qsizetype(std::floor(m_phase));
+            const qsizetype kStart = center - halfWidth + 1;
+            const qsizetype kEnd = center + halfWidth;
+
+            const double d0 = double(kStart) - m_phase;
+            double alpha = omega * d0;
+            double sinA = std::sin(alpha);
+            double cosA = std::cos(alpha);
+            const double beta0 = winStep * d0;
+            double sinB = std::sin(beta0);
+            double cosB = std::cos(beta0);
+
+            double sum = 0.0;
+            double weightSum = 0.0;
+            const qsizetype maxIdx = qsizetype(m_buf.size()) - 1;
+            for (qsizetype k = kStart; k <= kEnd; ++k) {
+                const double sinc = (std::abs(alpha) < 1e-7) ? 1.0 : (sinA / alpha);
+                const double cos2B = 2.0 * cosB * cosB - 1.0;
+                const double win = 0.42 + 0.50 * cosB + 0.08 * cos2B;
+                const double w = sinc * win;
+                const qsizetype clampedK = std::clamp<qsizetype>(k, 0, maxIdx);
+                sum += w * double(m_buf[size_t(clampedK)]);
+                weightSum += w;
+
+                alpha += omega;
+                const double nextSinA = sinA * cosOmega + cosA * sinOmega;
+                const double nextCosA = cosA * cosOmega - sinA * sinOmega;
+                sinA = nextSinA;
+                cosA = nextCosA;
+
+                const double nextSinB = sinB * cosWinStep + cosB * sinWinStep;
+                const double nextCosB = cosB * cosWinStep - sinB * sinWinStep;
+                sinB = nextSinB;
+                cosB = nextCosB;
+            }
+            out.append((weightSum > 0.0) ? float(sum / weightSum) : 0.0f);
+            m_phase += step;
+        }
+        return;
+    }
+
+    const qsizetype maxIdx = qsizetype(m_buf.size()) - 1;
+    auto at = [this, maxIdx](qsizetype idx) -> float {
+        return m_buf[size_t(std::clamp<qsizetype>(idx, 0, maxIdx))];
+    };
+    while (true) {
+        if (flushMode) {
+            if (m_phase >= double(limitExclusive) - 1e-9)
+                break;
+        } else {
+            const qsizetype i = qsizetype(std::floor(m_phase));
+            if (i + 2 >= limitExclusive)
+                break;
+        }
+        const qsizetype i = qsizetype(std::floor(m_phase));
+        const float t = float(m_phase - double(i));
+        const float p0 = at(i - 1), p1 = at(i), p2 = at(i + 1), p3 = at(i + 2);
+        out.append(p1 + 0.5f * t * (p2 - p0 + t * (2 * p0 - 5 * p1 + 4 * p2 - p3 + t * (3 * (p1 - p2) + p3 - p0))));
+        m_phase += step;
+    }
+}
+
+void StreamResampler::process(const float *in, qsizetype count, QVector<float> &out) {
+    if (!in || count <= 0 || m_srcRate <= 0 || m_dstRate <= 0)
+        return;
+    if (m_srcRate == m_dstRate) {
+        const qsizetype before = out.size();
+        out.resize(before + count);
+        std::memcpy(out.data() + before, in, size_t(count) * sizeof(float));
+        return;
+    }
+    const double step = double(m_srcRate) / double(m_dstRate);
+    const bool downsampling = (m_srcRate > m_dstRate);
+    const qsizetype leftPad = downsampling ? (std::clamp(int(std::ceil(8.0 * step)), 8, 32) - 1) : 1;
+    if (!m_started) {
+        m_buf.assign(size_t(leftPad), in[0]);
+        m_phase = double(leftPad);
+        m_started = true;
+    }
+    const size_t oldSize = m_buf.size();
+    m_buf.resize(oldSize + size_t(count));
+    std::memcpy(m_buf.data() + oldSize, in, size_t(count) * sizeof(float));
+
+    const qsizetype estimatedOut = qsizetype(std::ceil(double(count) * double(m_dstRate) / double(m_srcRate))) + 4;
+    out.reserve(out.size() + estimatedOut);
+    runKernel(qsizetype(m_buf.size()), false, out);
+
+    const qsizetype keepFrom = qMax<qsizetype>(0, qsizetype(std::floor(m_phase)) - leftPad);
+    if (keepFrom > 0 && keepFrom <= qsizetype(m_buf.size())) {
+        m_buf.erase(m_buf.begin(), m_buf.begin() + keepFrom);
+        m_phase -= double(keepFrom);
+    }
+}
+
+void StreamResampler::flush(QVector<float> &out) {
+    if (!m_started || m_buf.empty() || m_srcRate <= 0 || m_dstRate <= 0 || m_srcRate == m_dstRate) {
+        reset(m_srcRate, m_dstRate);
+        return;
+    }
+    const qsizetype realEnd = qsizetype(m_buf.size());
+    const double step = double(m_srcRate) / double(m_dstRate);
+    const qsizetype rightPad = (m_srcRate > m_dstRate) ? std::clamp(int(std::ceil(8.0 * step)), 8, 32) : 2;
+    m_buf.insert(m_buf.end(), size_t(rightPad + 1), m_buf.back());
+    runKernel(realEnd, true, out);
+    reset(m_srcRate, m_dstRate);
+}
+
+QByteArray StreamResampler::processPcm16(const QByteArray &pcm16) {
+    if (pcm16.isEmpty() || m_srcRate <= 0 || m_dstRate <= 0)
+        return {};
+    const qsizetype totalBytes = (m_hasTrailingByte ? 1 : 0) + pcm16.size();
+    const qsizetype evenBytes = totalBytes & ~qsizetype(1);
+    const bool nextHasTrailing = (totalBytes & 1) != 0;
+    const char nextTrailing = nextHasTrailing ? pcm16.back() : 0;
+    QByteArray aligned;
+    if (evenBytes > 0) {
+        if (!m_hasTrailingByte && evenBytes == pcm16.size()) {
+            aligned = pcm16;
+        } else {
+            aligned.resize(evenBytes);
+            qsizetype off = 0;
+            if (m_hasTrailingByte) {
+                aligned[0] = m_trailingByte;
+                off = 1;
+            }
+            std::memcpy(aligned.data() + off, pcm16.constData(), size_t(evenBytes - off));
+        }
+    }
+    m_hasTrailingByte = nextHasTrailing;
+    m_trailingByte = nextTrailing;
+    if (aligned.isEmpty())
+        return {};
+    if (m_srcRate == m_dstRate)
+        return aligned;
+    const QVector<float> in = AudioPcm::pcm16ToFloat(aligned);
+    QVector<float> out;
+    process(in.constData(), in.size(), out);
+    return out.isEmpty() ? QByteArray() : AudioPcm::floatToPcm16(out);
+}
+
+QByteArray StreamResampler::flushPcm16() {
+    m_hasTrailingByte = false;
+    m_trailingByte = 0;
+    if (!m_started || m_srcRate <= 0 || m_dstRate <= 0 || m_srcRate == m_dstRate) {
+        reset(m_srcRate, m_dstRate);
+        return {};
+    }
+    QVector<float> out;
+    flush(out);
+    return out.isEmpty() ? QByteArray() : AudioPcm::floatToPcm16(out);
+}
 
 void SpeechPlayer::copySampleRange(const std::vector<PcmBlock> &blocks, qint64 startSample, qint64 count, qint16 *dst) {
     if (count <= 0)
@@ -208,12 +400,20 @@ public:
 public slots:
     void startPlayback(quint64 clearGen) {
         Q_ASSERT(QThread::currentThread() == thread());
+        bool shouldPlay = false;
+        {
+            std::unique_lock<std::mutex> lock(m_owner->m_mutex);
+            shouldPlay = m_owner->m_playing && !m_owner->m_headless && m_owner->m_clearGeneration == clearGen;
+        }
+        if (!shouldPlay)
+            return;
         if (m_clearGen != clearGen) {
             m_clearGen = clearGen;
             m_consumedIndex = 0;
             m_marks.clear();
             m_writtenBytes = 0;
             m_pendingOut.clear();
+            m_resampler.reset(m_sampleRate, m_sinkFormat.sampleRate());
             m_lastTrack = -1;
             m_lastSample = -1;
             m_drained = false;
@@ -238,13 +438,21 @@ public slots:
         reportStarved(false);
     }
 
-    void resetPlayback(quint64 clearGen, bool playingNow) {
+    void resetPlayback(quint64 clearGen) {
         Q_ASSERT(QThread::currentThread() == thread());
+        bool playingNow = false;
+        {
+            std::unique_lock<std::mutex> lock(m_owner->m_mutex);
+            if (clearGen < m_owner->m_clearGeneration)
+                return;
+            playingNow = m_owner->m_playing && !m_owner->m_headless;
+        }
         m_clearGen = clearGen;
         m_consumedIndex = 0;
         m_marks.clear();
         m_writtenBytes = 0;
         m_pendingOut.clear();
+        m_resampler.reset(m_sampleRate, m_sinkFormat.sampleRate());
         m_lastTrack = -1;
         m_lastSample = -1;
         m_drained = true;
@@ -266,11 +474,21 @@ public slots:
                     m_out = m_sink->start();
                 }
                 m_resetting = false;
-                if (m_sink && m_out && m_out->isOpen())
+                if (m_sink && m_out && m_out->isOpen()) {
+                    m_timer.start();
                     fill();
+                } else {
+                    releaseSink();
+                }
             }
         } else if (!playingNow) {
             m_timer.stop();
+        } else {
+            ensureSink();
+            if (m_sink && m_out && m_out->isOpen()) {
+                m_timer.start();
+                fill();
+            }
         }
     }
 
@@ -328,6 +546,7 @@ private:
         m_bytesPerFrame = qMax(1, format.bytesPerFrame());
         m_passthroughFormat = (format.sampleRate() == m_sampleRate && format.channelCount() == 1 &&
                                format.sampleFormat() == QAudioFormat::Int16);
+        m_resampler.reset(m_sampleRate, format.sampleRate());
         m_sink = new QAudioSink(device, format, this);
         // Half a second queued in the sink on a dedicated HighPriority audio
         // thread: rides out system load spikes without PipeWire/PulseAudio
@@ -366,6 +585,10 @@ private:
             m_out = m_sink->start();
         }
         m_resetting = false;
+        if (!m_out || !m_out->isOpen()) {
+            releaseSink();
+            return;
+        }
         if (audioProfileEnabled()) {
             fprintf(stderr, "PROFILE audio_sink device=\"%s\" req_bytes=%lld actual_bytes=%lld rate=%d\n",
                     qPrintable(device.description()), static_cast<long long>(reqBytes),
@@ -374,29 +597,83 @@ private:
         }
     }
 
+    void rewindToAudible() {
+        Q_ASSERT(QThread::currentThread() == thread());
+        int trackId = m_lastTrack;
+        qint64 sample = qMax<qint64>(0, m_lastSample);
+        if (m_sink && !m_marks.isEmpty()) {
+            const qint64 buffered = sinkBytesToSourceSamples(qMax<qint64>(0, m_sink->bufferSize() - m_sink->bytesFree()));
+            const qint64 audible = qMax<qint64>(0, sinkBytesToSourceSamples(m_writtenBytes) - buffered);
+            bool matched = false;
+            for (int i = int(m_marks.size()) - 1; i >= 0; --i) {
+                if (m_marks[i].output <= audible) {
+                    const SpeechPlayer::Mark &mark = m_marks[i];
+                    trackId = mark.track;
+                    sample = qMax<qint64>(0, mark.source + qint64((audible - mark.output) * mark.rate));
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                trackId = m_marks.first().track;
+                sample = qMax<qint64>(0, m_marks.first().source);
+            }
+        } else if (!m_marks.isEmpty()) {
+            trackId = m_marks.first().track;
+            sample = qMax<qint64>(0, m_marks.first().source);
+        }
+        if (trackId < 0)
+            return;
+        std::unique_lock<std::mutex> lock(m_owner->m_mutex);
+        if (m_owner->m_clearGeneration != m_clearGen)
+            return;
+        const int idx = m_owner->trackIndexLocked(trackId, lock);
+        if (idx < 0)
+            return;
+        const SpeechPlayer::Track &t = m_owner->m_tracks[idx];
+        if (t.blocks.empty() && t.totalSamples == 0)
+            return;
+        m_owner->m_workerIndex = idx;
+        m_owner->m_workerRead = std::clamp<qint64>(sample, 0, t.totalSamples);
+        m_owner->m_ready.clear();
+        m_owner->m_readySamples = 0;
+        m_owner->m_workerFinishedAll = false;
+        ++m_owner->m_generation;
+        m_consumedIndex = idx;
+        m_owner->m_cond.notify_one();
+    }
+
     void recoverFromSinkError() {
         Q_ASSERT(QThread::currentThread() == thread());
         m_recoveryPending = false;
         if (!m_sink)
             return;
-        if (m_owner->isPlaying() && !m_recovered) {
+        const bool shouldRetry = m_owner->isPlaying() && !m_owner->isHeadless() && !m_recovered;
+        if (shouldRetry)
+            rewindToAudible();
+        // Always release the dead QAudioSink so future play() calls recreate a fresh sink.
+        releaseSink();
+        m_marks.clear();
+        m_writtenBytes = 0;
+        m_pendingOut.clear();
+        m_resampler.reset(m_sampleRate, m_sinkFormat.sampleRate());
+        if (shouldRetry) {
             m_recovered = true;
-            releaseSink();
-            m_marks.clear();
-            m_writtenBytes = 0;
-            m_pendingOut.clear();
             ensureSink();
             if (m_sink && m_out && m_out->isOpen()) {
                 fill();
                 return;
             }
+            releaseSink();
         }
+        m_recovered = false;
         pausePlayback();
         emit sinkErrorReported(SpeechPlayer::tr("Audio output stopped working."));
     }
 
     void releaseSink() {
         m_pendingOut.clear();
+        m_resampler.reset(m_sampleRate, m_sinkFormat.sampleRate());
         m_out = nullptr;
         m_recoveryPending = false;
         if (!m_sink)
@@ -414,7 +691,9 @@ private:
         const QAudioDevice current = QMediaDevices::defaultAudioOutput();
         if (current == m_outputDevice && m_sink->error() == QAudio::NoError)
             return;
-        const bool wasPlaying = m_owner->isPlaying();
+        const bool wasPlaying = m_owner->isPlaying() && !m_owner->isHeadless();
+        if (wasPlaying)
+            rewindToAudible();
         releaseSink();
         m_marks.clear();
         m_writtenBytes = 0;
@@ -432,6 +711,8 @@ private:
                 return false;
             m_pendingOut.remove(0, n);
             m_writtenBytes += n;
+            if (m_sink && m_sink->error() == QAudio::NoError)
+                m_recovered = false;
         }
         return m_pendingOut.isEmpty();
     }
@@ -490,7 +771,7 @@ private:
             if (!chunk.bytes.isEmpty()) {
                 m_marks.append({sinkBytesToSourceSamples(m_writtenBytes), chunk.trackId, chunk.sourceStart, chunk.rate});
                 const QByteArray outBytes =
-                    m_passthroughFormat ? chunk.bytes : convertForSink(chunk.bytes, m_sampleRate, m_sinkFormat);
+                    m_passthroughFormat ? chunk.bytes : convertForSink(chunk.bytes, m_sampleRate, m_sinkFormat, m_resampler);
                 const qint64 bytes = outBytes.size();
                 if (!m_out || !m_out->isOpen()) {
                     m_pendingOut.append(outBytes);
@@ -498,8 +779,11 @@ private:
                     break;
                 }
                 const qint64 wrote = bytes > 0 ? m_out->write(outBytes.constData(), bytes) : 0;
-                if (wrote > 0)
+                if (wrote > 0) {
                     m_writtenBytes += wrote;
+                    if (m_sink && m_sink->error() == QAudio::NoError)
+                        m_recovered = false;
+                }
                 if (wrote < bytes) {
                     const qint64 offset = qMax<qint64>(0, wrote);
                     m_pendingOut.append(outBytes.constData() + offset, bytes - offset);
@@ -509,14 +793,8 @@ private:
             }
             if (chunk.trackDone) {
                 std::unique_lock<std::mutex> lock(m_owner->m_mutex);
-                if (m_owner->m_clearGeneration == m_clearGen) {
-                    if (SpeechPlayer::Track *t = m_owner->trackLocked(chunk.trackId, lock)) {
-                        t->blocks.clear();
-                        t->totalSamples = 0;
-                        t->hasTrailingByte = false;
-                    }
+                if (m_owner->m_clearGeneration == m_clearGen)
                     ++m_consumedIndex;
-                }
             }
             if (partialWrite)
                 break;
@@ -525,9 +803,6 @@ private:
             std::unique_lock<std::mutex> lock(m_owner->m_mutex);
             m_owner->m_cond.notify_one();
         }
-        // Marks already behind what's audible are kept only as far as needed.
-        while (m_marks.size() > 64)
-            m_marks.removeFirst();
     }
 
     void report() {
@@ -557,8 +832,52 @@ private:
                 }
                 break;
             }
+        // Only prune marks strictly behind the currently audible mark so small
+        // streaming chunks can never evict the mark being heard right now.
+        while (m_marks.size() > 1 && m_marks[1].output <= audible)
+            m_marks.removeFirst();
+
         const bool empty = (buffered <= 0 || m_sink->state() == QAudio::IdleState) && m_pendingOut.isEmpty();
-        if (empty && allConsumed) {
+        const bool drainedNow = empty && allConsumed;
+        if (drainedNow)
+            m_marks.clear();
+
+        // Prune fully heard tracks from the front of m_tracks once audible has moved past them
+        // (keeping tracks currently in the sink buffer intact for lossless device-switch rewind).
+        {
+            std::unique_lock<std::mutex> lock(m_owner->m_mutex);
+            if (m_owner->m_clearGeneration == m_clearGen) {
+                while (m_consumedIndex > 0 && !m_owner->m_tracks.isEmpty()) {
+                    const int frontId = m_owner->m_tracks.first().id;
+                    bool referenced = false;
+                    if (!drainedNow) {
+                        for (const SpeechPlayer::Mark &mk : std::as_const(m_marks)) {
+                            if (mk.track == frontId) {
+                                referenced = true;
+                                break;
+                            }
+                        }
+                        if (!referenced) {
+                            for (const SpeechPlayer::ReadyChunk &rc : std::as_const(m_owner->m_ready)) {
+                                if (rc.trackId == frontId) {
+                                    referenced = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!referenced && m_marks.isEmpty())
+                            referenced = true;
+                    }
+                    if (referenced)
+                        break;
+                    m_owner->m_tracks.removeFirst();
+                    m_owner->m_workerIndex = qMax(0, m_owner->m_workerIndex - 1);
+                    --m_consumedIndex;
+                }
+            }
+        }
+
+        if (drainedNow) {
             reportStarved(false);
             if (!m_drained) {
                 m_drained = true;
@@ -579,6 +898,7 @@ private:
     QAudioFormat m_sinkFormat;
     int m_bytesPerFrame = 2;
     bool m_passthroughFormat = true;
+    StreamResampler m_resampler;
     QPointer<QAudioSink> m_sink;
     QPointer<QIODevice> m_out;
     QByteArray m_pendingOut;
@@ -621,6 +941,21 @@ void Stretcher::reseed(qint64 at, const qint16 *windowPtr, qint64 windowStart, q
     m_finalPos = 0;
     m_flushing = false;
     m_done = false;
+}
+
+void Stretcher::finishExit(QVector<qint16> &plainOut, bool complete) {
+    if (!hasActiveTail())
+        return;
+    const QVector<float> &w = window();
+    const int blendLen = std::min<int>(hop, int(plainOut.size()));
+    for (int n = 0; n < blendLen; ++n)
+        plainOut[n] = clip16(m_tail[n] + w[n] * float(plainOut[n]));
+    if (blendLen < hop && complete) {
+        plainOut.reserve(plainOut.size() + (hop - blendLen));
+        for (int n = blendLen; n < hop; ++n)
+            plainOut.append(clip16(m_tail[n]));
+    }
+    reset(qint64(m_position));
 }
 
 bool Stretcher::process(const qint16 *source, qint64 available, bool complete, double rate, int room,
@@ -835,11 +1170,27 @@ void SpeechPlayer::ensureAudioThread() {
         Qt::QueuedConnection);
     m_audioThread.setObjectName(QStringLiteral("ClothboundAudio"));
     m_audioThread.start(QThread::HighPriority);
+    bool syncVolume = false;
+    bool syncMuted = false;
+    double curVolume = initialVolume;
+    bool curMuted = initialMuted;
     {
         std::unique_lock<std::mutex> lock(m_mutex);
         Q_ASSERT(!m_pump);
         m_pump = pump;
+        if (!qFuzzyCompare(1.0 + m_volume, 1.0 + initialVolume)) {
+            syncVolume = true;
+            curVolume = m_volume;
+        }
+        if (m_muted != initialMuted) {
+            syncMuted = true;
+            curMuted = m_muted;
+        }
     }
+    if (syncVolume)
+        QMetaObject::invokeMethod(pump, [pump, curVolume] { pump->setVolume(curVolume); }, Qt::QueuedConnection);
+    if (syncMuted)
+        QMetaObject::invokeMethod(pump, [pump, curMuted] { pump->setMuted(curMuted); }, Qt::QueuedConnection);
 }
 
 void SpeechPlayer::stopAudioThread() {
@@ -886,8 +1237,9 @@ void SpeechPlayer::workerLoop() {
     quint64 localGen = 0;
     quint64 localRateGen = 0;
     bool stretcherInited = false;
-    int stretcherTrackIndex = -1;
+    int stretcherTrackId = -1;
     bool needReseed = false;
+    bool exitCrossfade = false;
     const qint64 targetReadySamples = qMax<qint64>(Stretcher::frame * 4, m_sampleRate);
     const int chunkRoom = Stretcher::hop * 8;
     QVector<qint16> windowBuf;
@@ -902,6 +1254,7 @@ void SpeechPlayer::workerLoop() {
         quint64 gen = 0;
         quint64 rateGen = 0;
         bool doReseed = false;
+        bool doExitCrossfade = false;
 
         {
             std::unique_lock<std::mutex> lock(m_mutex);
@@ -917,18 +1270,34 @@ void SpeechPlayer::workerLoop() {
                     localGen = m_generation;
                     localRateGen = m_rateGeneration;
                     stretcherInited = false;
-                    stretcherTrackIndex = -1;
+                    stretcherTrackId = -1;
                     needReseed = false;
+                    exitCrossfade = false;
                 } else if (localRateGen != m_rateGeneration) {
                     localRateGen = m_rateGeneration;
-                    if (stretcherInited && stretcherTrackIndex == m_workerIndex &&
-                        stretcher.position() == m_workerRead) {
-                        // Continuing seamlessly on the same track position: preserve live WSOLA tail.
+                    const bool sameTrackPos = stretcherInited && m_workerIndex < m_tracks.size() &&
+                                              stretcherTrackId == m_tracks[m_workerIndex].id &&
+                                              stretcher.position() == m_workerRead;
+                    if (qFuzzyCompare(m_rate, 1.0)) {
                         needReseed = false;
+                        if (sameTrackPos && stretcher.hasActiveTail()) {
+                            // Crossfade WSOLA's live overlap tail smoothly into 1.0x pass-through.
+                            exitCrossfade = true;
+                        } else {
+                            stretcherInited = false;
+                            stretcherTrackId = -1;
+                            exitCrossfade = false;
+                        }
                     } else {
-                        // Rewound or switching from 1.0x into WSOLA: reseed unity-gain Hann tail cleanly.
-                        needReseed = true;
-                        stretcherInited = false;
+                        exitCrossfade = false;
+                        if (sameTrackPos) {
+                            // Continuing seamlessly on the same track position: preserve live WSOLA tail.
+                            needReseed = false;
+                        } else {
+                            // Rewound or switching from 1.0x into WSOLA: reseed unity-gain Hann tail cleanly.
+                            needReseed = true;
+                            stretcherInited = false;
+                        }
                     }
                 }
                 const bool canWork = m_playing && !m_headless && m_readySamples < targetReadySamples &&
@@ -938,17 +1307,23 @@ void SpeechPlayer::workerLoop() {
                     const qint64 avail = t.totalSamples;
                     const bool plain = qFuzzyCompare(m_rate, 1.0);
                     if (plain) {
-                        stretcherInited = false;
-                        stretcherTrackIndex = -1;
-                        needReseed = false;
+                        if (!exitCrossfade || stretcherTrackId != t.id || !stretcher.hasActiveTail()) {
+                            stretcherInited = false;
+                            stretcherTrackId = -1;
+                            needReseed = false;
+                            exitCrossfade = false;
+                        }
                     } else if (!stretcherInited && !needReseed) {
                         stretcher.reset(m_workerRead);
                         stretcherInited = true;
-                        stretcherTrackIndex = m_workerIndex;
+                        stretcherTrackId = t.id;
                     }
                     bool hasData = false;
                     if (plain) {
-                        hasData = (avail > m_workerRead) || t.complete;
+                        if (exitCrossfade)
+                            hasData = t.complete || (avail - m_workerRead >= Stretcher::hop);
+                        else
+                            hasData = (avail > m_workerRead) || t.complete;
                     } else {
                         const qint64 targetUpper = (needReseed ? m_workerRead : stretcher.position()) + 1;
                         hasData = t.complete || (targetUpper + Stretcher::seek + Stretcher::frame <= avail);
@@ -963,8 +1338,9 @@ void SpeechPlayer::workerLoop() {
                         gen = m_generation;
                         rateGen = m_rateGeneration;
                         doReseed = needReseed && !plain;
+                        doExitCrossfade = plain && exitCrossfade;
                         if (doReseed) {
-                            stretcherTrackIndex = m_workerIndex;
+                            stretcherTrackId = t.id;
                             stretcherInited = true;
                             needReseed = false;
                         }
@@ -991,6 +1367,8 @@ void SpeechPlayer::workerLoop() {
                 copySampleRange(blocksSnap, readPos, n, out.data());
                 newReadPos = readPos + n;
             }
+            if (doExitCrossfade)
+                stretcher.finishExit(out, complete);
             more = !(complete && newReadPos >= available);
         } else {
             const qint64 curPos = doReseed ? readPos : stretcher.position();
@@ -1035,6 +1413,11 @@ void SpeechPlayer::workerLoop() {
             if (gen != m_generation || rateGen != m_rateGeneration)
                 continue;
             Q_ASSERT(m_workerIndex >= 0 && m_workerIndex < m_tracks.size());
+            if (doExitCrossfade) {
+                stretcherInited = false;
+                stretcherTrackId = -1;
+                exitCrossfade = false;
+            }
             if (!bytes.isEmpty() || !more) {
                 m_ready.append({std::move(bytes), trackId, sourceStart, plain ? 1.0 : rate, !more});
                 m_readySamples += out.size();
@@ -1045,8 +1428,9 @@ void SpeechPlayer::workerLoop() {
                 ++m_workerIndex;
                 m_workerRead = (m_workerIndex < m_tracks.size()) ? m_tracks[m_workerIndex].startSample : 0;
                 stretcherInited = false;
-                stretcherTrackIndex = -1;
+                stretcherTrackId = -1;
                 needReseed = false;
+                exitCrossfade = false;
                 if (m_workerIndex >= m_tracks.size())
                     m_workerFinishedAll = true;
             } else {
@@ -1152,7 +1536,6 @@ bool SpeechPlayer::trackComplete(int id) const {
 }
 
 void SpeechPlayer::clear() {
-    bool playingNow = false;
     quint64 clearGen = 0;
     AudioOutputPump *pump = nullptr;
     {
@@ -1166,7 +1549,6 @@ void SpeechPlayer::clear() {
         m_drained = true;
         ++m_generation;
         clearGen = ++m_clearGeneration;
-        playingNow = m_playing;
         pump = m_pump;
         Q_ASSERT(m_tracks.isEmpty() && m_ready.isEmpty() && m_readySamples == 0);
         Q_ASSERT(m_workerIndex == 0 && m_workerRead == 0 && m_workerFinishedAll);
@@ -1175,8 +1557,7 @@ void SpeechPlayer::clear() {
     setStarved(false);
     if (pump) {
         QMetaObject::invokeMethod(
-            pump, [pump, clearGen, playingNow] { pump->resetPlayback(clearGen, playingNow); },
-            Qt::QueuedConnection);
+            pump, [pump, clearGen] { pump->resetPlayback(clearGen); }, Qt::QueuedConnection);
     }
 }
 
@@ -1188,6 +1569,7 @@ bool SpeechPlayer::isPlaying() const {
 void SpeechPlayer::setHeadless(bool headless) {
     bool needAudioThread = false;
     bool startNow = false;
+    AudioOutputPump *pumpToPause = nullptr;
     {
         std::unique_lock<std::mutex> lock(m_mutex);
         const bool wasHeadless = m_headless;
@@ -1195,8 +1577,14 @@ void SpeechPlayer::setHeadless(bool headless) {
         if (wasHeadless && !headless && m_playing) {
             needAudioThread = (m_pump == nullptr);
             startNow = true;
+        } else if (!wasHeadless && headless) {
+            pumpToPause = m_pump;
         }
         m_cond.notify_one();
+    }
+    if (pumpToPause) {
+        QMetaObject::invokeMethod(pumpToPause, &AudioOutputPump::pausePlayback, Qt::QueuedConnection);
+        setStarved(false);
     }
     if (!startNow)
         return;
@@ -1286,11 +1674,13 @@ double SpeechPlayer::volume() const {
 }
 
 void SpeechPlayer::setVolume(double volume) {
+    if (!std::isfinite(volume))
+        return;
     const double clamped = std::clamp(volume, 0.0, 1.0);
     AudioOutputPump *pump = nullptr;
     {
         std::unique_lock<std::mutex> lock(m_mutex);
-        if (qFuzzyCompare(clamped, m_volume))
+        if (qFuzzyCompare(1.0 + clamped, 1.0 + m_volume))
             return;
         m_volume = clamped;
         pump = m_pump;
@@ -1314,6 +1704,8 @@ bool SpeechPlayer::drainedOut() const {
 }
 
 void SpeechPlayer::setRate(double rate) {
+    if (!std::isfinite(rate))
+        return;
     const double clamped = std::clamp(rate, 0.25, 4.0);
     std::unique_lock<std::mutex> lock(m_mutex);
     if (qFuzzyCompare(clamped, m_rate))

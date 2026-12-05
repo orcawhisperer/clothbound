@@ -13,6 +13,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMetaObject>
 #include <QRegularExpression>
 #include <QSet>
 #include <QtEndian>
@@ -21,6 +22,21 @@
 namespace {
 constexpr int maxCastPromptChars = 24000;
 constexpr double estimatedCastCost = 0.005;
+
+template <typename T>
+void deliverAsync(QObject *context, QObject *fallback, std::function<void(const T &)> done, T value) {
+    if (!done)
+        return;
+    QObject *target = context ? context : fallback;
+    QPointer<QObject> guard(target);
+    QMetaObject::invokeMethod(
+        target,
+        [guard, done = std::move(done), value = std::move(value)] {
+            if (guard)
+                done(value);
+        },
+        Qt::QueuedConnection);
+}
 }
 
 Cast::Cast(AiServices *ai, AudioCache *cache, Reader *reader, Library *library, VoiceCatalog *catalog, VoicePacks *packs,
@@ -88,9 +104,10 @@ void Cast::load() {
     m_familyVoices.clear();
     m_genders.clear();
     m_counts.clear();
-    const int book = m_reader->bookId();
-    m_enabled = book > 0 && m_library->bookSetting(book, QStringLiteral("fullCast")) == QLatin1String("on");
-    if (book > 0) {
+    m_pdfBatchCache.reset();
+    const int book = m_reader ? m_reader->bookId() : 0;
+    m_enabled = book > 0 && m_library && m_library->bookSetting(book, QStringLiteral("fullCast")) == QLatin1String("on");
+    if (book > 0 && m_library) {
         const QJsonObject saved =
             QJsonDocument::fromJson(m_library->bookSetting(book, QStringLiteral("cast")).toUtf8()).object();
         if (saved.value(QStringLiteral("v")).toInt() == 2) {
@@ -114,6 +131,11 @@ void Cast::load() {
                 if (g == QLatin1String("female") || g == QLatin1String("male"))
                     m_genders.insert(it.key(), g);
             }
+            for (const QJsonValue &chVal : saved.value(QStringLiteral("countedChapters")).toArray()) {
+                const int ch = chVal.toInt(-1);
+                if (ch >= 0)
+                    m_countedChapters.insert(ch);
+            }
         } else {
             // Backward compatibility with earlier flat {speaker: voice} saves.
             for (auto it = saved.begin(); it != saved.end(); ++it) {
@@ -132,8 +154,8 @@ void Cast::load() {
 }
 
 void Cast::save() const {
-    const int book = m_reader->bookId();
-    if (book <= 0)
+    const int book = m_reader ? m_reader->bookId() : 0;
+    if (book <= 0 || !m_library)
         return;
     QJsonObject families;
     for (auto fit = m_familyVoices.cbegin(); fit != m_familyVoices.cend(); ++fit) {
@@ -148,7 +170,16 @@ void Cast::save() const {
     QJsonObject genders;
     for (auto it = m_genders.cbegin(); it != m_genders.cend(); ++it)
         genders.insert(it.key(), it.value());
-    const QJsonObject saved{{"v", 2}, {"families", families}, {"counts", counts}, {"genders", genders}};
+    QList<int> counted = m_countedChapters.values();
+    std::sort(counted.begin(), counted.end());
+    QJsonArray countedArr;
+    for (int ch : counted)
+        countedArr.append(ch);
+    const QJsonObject saved{{"v", 2},
+                            {"families", families},
+                            {"counts", counts},
+                            {"genders", genders},
+                            {"countedChapters", countedArr}};
     m_library->setBookSetting(book, QStringLiteral("cast"),
                               QString::fromUtf8(QJsonDocument(saved).toJson(QJsonDocument::Compact)));
 }
@@ -170,11 +201,14 @@ bool Cast::available() const { return !family().isEmpty() && pool().size() >= 3;
 QList<Cast::Choice> Cast::pool() const {
     QList<Choice> out;
     if (m_narrator.startsWith(QLatin1String("builtin:kokoro:"))) {
+        if (!m_packs)
+            return out;
         // The installed Kokoro voices of the book's language.
         // The narrator's own accent first (a British narrator, British
         // voices), then others before any voice is heard twice.
         const QString accent = m_packs->voice(m_narrator).value(QStringLiteral("language")).toString();
-        for (const QVariant &value : m_packs->voices(m_reader->language())) {
+        const QString lang = m_reader ? m_reader->language() : QString();
+        for (const QVariant &value : m_packs->voices(lang)) {
             const QVariantMap voice = value.toMap();
             const QString id = voice.value(QStringLiteral("id")).toString();
             if (!id.startsWith(QLatin1String("builtin:kokoro:")) || !voice.value(QStringLiteral("installed")).toBool())
@@ -186,7 +220,7 @@ QList<Cast::Choice> Cast::pool() const {
         std::stable_sort(out.begin(), out.end(), [](const Choice &a, const Choice &b) { return a.home && !b.home; });
         return out;
     }
-    if (m_narrator.isEmpty() || AiServices::isOnThisComputer(m_narrator))
+    if (m_narrator.isEmpty() || AiServices::isOnThisComputer(m_narrator) || !m_catalog)
         return out;  // Piper, Pocket, and Studio voices: nothing to cast from.
     for (const QVariant &value : m_catalog->classicVoices()) {
         const QVariantMap voice = value.toMap();
@@ -335,7 +369,11 @@ void Cast::setVoice(const QString &speaker, const QString &voice) {
 
 QVariantList Cast::members() const {
     QList<QString> speakers = m_counts.keys();
-    std::sort(speakers.begin(), speakers.end(), [this](const QString &a, const QString &b) { return m_counts[a] > m_counts[b]; });
+    std::sort(speakers.begin(), speakers.end(), [this](const QString &a, const QString &b) {
+        const int ca = m_counts.value(a);
+        const int cb = m_counts.value(b);
+        return ca != cb ? ca > cb : a < b;
+    });
     QHash<QString, QString> names;
     for (const Choice &choice : pool())
         names.insert(choice.id, choice.name);
@@ -438,9 +476,9 @@ void Cast::ask(int chapter, const QList<SpeechBlock> &blocks, QObject *context,
     Ai::TextModel *model = m_ai->textFor(QStringLiteral("cast"));
     Ai::Provider *provider = m_ai->textProviderFor(QStringLiteral("cast"));
     // Match double/curly/guillemet/CJK/German quotes, em-dash dialogue, or
-    // British single-quoted dialogue without triggering on English contractions.
-    static const QRegularExpression dialogueRe(
-        QStringLiteral("[\"“”«»「」『』„‟]|(?:^|\\n)\\s*[—–―]\\s+\\S|(?<!\\w)['‘][^'‘’\\n]{2,}['’](?!\\w)"));
+    // British single-quoted dialogue (including contractions like 'I don’t know').
+    static const QRegularExpression dialogueRe(QStringLiteral(
+        "[\"“”«»「」『』„‟]|(?:^|\\n)\\s*[—–―]\\s+\\S|(?<!\\w)['‘](?:[^'‘’\\n]|(?<=\\w)['’](?=\\w)){2,}['’](?!\\w)"));
     bool dialogue = false;
     for (const SpeechBlock &block : blocks)
         if (dialogueRe.match(block.text).hasMatch()) {
@@ -448,14 +486,15 @@ void Cast::ask(int chapter, const QList<SpeechBlock> &blocks, QObject *context,
             break;
         }
     if (!model || !dialogue || (provider && !provider->isLocal() && !m_ai->fitsBudget(estimatedCastCost))) {
-        done({});
+        deliverAsync(context, this, std::move(done), QMap<int, Line>{});
         return;
     }
     const Ai::TextRequest question = request(chapter, blocks);
     const QString keptAs = key(blocks);
     const int count = int(blocks.size());
-    const int bookId = m_reader->bookId();
+    const int bookId = m_reader ? m_reader->bookId() : 0;
     Ai::Reply *reply = model->generate(question);
+    connect(reply, &Ai::Reply::finished, reply, &QObject::deleteLater);
     m_ai->track(reply);
     auto pending = std::make_shared<PendingRequest>();
     pending->scope = context;
@@ -464,7 +503,6 @@ void Cast::ask(int chapter, const QList<SpeechBlock> &blocks, QObject *context,
     pending->done = std::move(done);
     m_pending.append(pending);
     connect(reply, &Ai::Reply::finished, this, [this, reply, keptAs, count, bookId, pending] {
-        reply->deleteLater();
         m_pending.removeOne(pending);
         if (pending->settled)
             return;
@@ -472,7 +510,7 @@ void Cast::ask(int chapter, const QList<SpeechBlock> &blocks, QObject *context,
         auto cb = std::move(pending->done);
         if (!pending->guard || !cb)
             return;
-        if (m_reader->bookId() != bookId || reply->error()) {
+        if (!m_reader || m_reader->bookId() != bookId || reply->error()) {
             cb({});
             return;
         }
@@ -491,26 +529,42 @@ void Cast::ask(int chapter, const QList<SpeechBlock> &blocks, QObject *context,
     });
 }
 
+const Cast::PdfBatch &Cast::cachedPdfBatch(int page) const {
+    const auto [first, last] = Director::pdfBatchRange(m_reader, page);
+    const int bookId = m_reader ? m_reader->bookId() : 0;
+    const QString title = m_reader ? m_reader->title() : QString();
+    if (m_pdfBatchCache && m_pdfBatchCache->bookId == bookId && m_pdfBatchCache->firstPage == first &&
+        m_pdfBatchCache->lastPage == last && m_pdfBatchCache->title == title) {
+        return *m_pdfBatchCache;
+    }
+    PdfBatch batch;
+    batch.bookId = bookId;
+    batch.title = title;
+    batch.firstPage = first;
+    batch.lastPage = last;
+    if (m_reader && m_reader->format() == QLatin1String("pdf")) {
+        for (int p = first; p <= last; ++p) {
+            const QList<SpeechBlock> pageBlocks =
+                Speech::parseBlocks(PdfBook::speakable(m_reader->pdfPageText(p), title));
+            batch.ranges.insert(p, {int(batch.blocks.size()), int(pageBlocks.size())});
+            batch.blocks.append(pageBlocks);
+        }
+    }
+    m_pdfBatchCache = std::move(batch);
+    return *m_pdfBatchCache;
+}
+
 std::optional<QHash<int, QMap<int, Cast::Line>>> Cast::keptPdfBatch(int page) const {
     if (!m_reader || m_reader->format() != QLatin1String("pdf"))
         return std::nullopt;
-    const auto [first, last] = Director::pdfBatchRange(m_reader, page);
-    QList<SpeechBlock> combined;
-    QHash<int, QPair<int, int>> ranges;
-    for (int p = first; p <= last; ++p) {
-        const QJsonArray arr = PdfBook::speakable(m_reader->pdfPageText(p), m_reader->title());
-        const QList<SpeechBlock> pageBlocks =
-            Speech::parseBlocks(QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact)));
-        ranges.insert(p, {int(combined.size()), int(pageBlocks.size())});
-        combined.append(pageBlocks);
-    }
-    const auto lines = kept(first, combined);
+    const PdfBatch &batch = cachedPdfBatch(page);
+    const auto lines = kept(batch.firstPage, batch.blocks);
     if (!lines)
         return std::nullopt;
     QHash<int, QMap<int, Line>> byPage;
-    for (int p = first; p <= last; ++p) {
+    for (int p = batch.firstPage; p <= batch.lastPage; ++p) {
         QMap<int, Line> pageLines;
-        const auto [start, count] = ranges.value(p, {0, 0});
+        const auto [start, count] = batch.ranges.value(p, {0, 0});
         for (auto it = lines->lowerBound(start); it != lines->end() && it.key() < start + count; ++it)
             pageLines.insert(it.key() - start, it.value());
         byPage.insert(p, pageLines);
@@ -521,27 +575,21 @@ std::optional<QHash<int, QMap<int, Cast::Line>>> Cast::keptPdfBatch(int page) co
 void Cast::askPdfBatch(int page, QObject *context,
                        std::function<void(const QHash<int, QMap<int, Line>> &byPage)> done) {
     if (!m_reader || m_reader->format() != QLatin1String("pdf")) {
-        done({});
+        deliverAsync(context, this, std::move(done), QHash<int, QMap<int, Line>>{});
         return;
     }
-    const auto [first, last] = Director::pdfBatchRange(m_reader, page);
-    QList<SpeechBlock> combined;
-    QHash<int, QPair<int, int>> ranges;
-    for (int p = first; p <= last; ++p) {
-        const QJsonArray arr = PdfBook::speakable(m_reader->pdfPageText(p), m_reader->title());
-        const QList<SpeechBlock> pageBlocks =
-            Speech::parseBlocks(QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact)));
-        ranges.insert(p, {int(combined.size()), int(pageBlocks.size())});
-        combined.append(pageBlocks);
-    }
-    if (combined.isEmpty()) {
+    const PdfBatch &batch = cachedPdfBatch(page);
+    if (batch.blocks.isEmpty()) {
         QHash<int, QMap<int, Line>> empty;
-        for (int p = first; p <= last; ++p)
+        for (int p = batch.firstPage; p <= batch.lastPage; ++p)
             empty.insert(p, {});
-        done(empty);
+        deliverAsync(context, this, std::move(done), std::move(empty));
         return;
     }
-    ask(first, combined, context, [ranges, first, last, done = std::move(done)](const QMap<int, Line> &lines) {
+    const auto ranges = batch.ranges;
+    const int first = batch.firstPage;
+    const int last = batch.lastPage;
+    ask(first, batch.blocks, context, [ranges, first, last, done = std::move(done)](const QMap<int, Line> &lines) {
         QHash<int, QMap<int, Line>> byPage;
         for (int p = first; p <= last; ++p) {
             QMap<int, Line> pageLines;

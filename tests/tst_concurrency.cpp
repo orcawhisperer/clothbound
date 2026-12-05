@@ -37,6 +37,7 @@
 #include "formats/epubbook.h"
 #include "formats/pdfbook.h"
 #include "formats/pdfpages.h"
+#include "formats/ziparchive.h"
 #include "library/libraryindex.h"
 #include "online/urlguard.h"
 #include "reader/readerimageprovider.h"
@@ -973,6 +974,91 @@ private slots:
         QCOMPARE(okFetches.load(), 24);
         QCOMPARE(blockedFetches.load(), 24);
         QCOMPARE(asyncFetches.load(), 12);
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. ZipArchive concurrent per-unique-entry + active in-flight budget stress,
+    //    plus LibraryIndex zombie FTS5 entry race regression under TSan.
+    // -------------------------------------------------------------------------
+    void zipBudgetConcurrencyAndIndexZombieRace() {
+        // 7a. Concurrent ZipArchive reads across 6 threads with repeated reads of
+        //     one entry (must never brick) + tight budget preventing TOCTOU bursts.
+        const QByteArray chunkA(48 * 1024, 'Z');
+        const QByteArray chunkB(48 * 1024, 'Y');
+        const QString zipPath = m_dir.filePath(QStringLiteral("concurrent_budget.zip"));
+        QVERIFY(TestBooks::write(zipPath, TestBooks::zip({{"a.txt", chunkA, true}, {"b.txt", chunkB, true}})));
+
+        ZipArchive zip(zipPath);
+        zip.setMaxArchiveInflateBytes(80 * 1024);
+        QVERIFY(zip.open());
+        // Warm a.txt first (48 KiB <= 80 KiB).
+        QCOMPARE(zip.read(QStringLiteral("a.txt")), chunkA);
+        QCOMPARE(zip.inflatedBytes(), quint64(chunkA.size()));
+
+        std::atomic<int> aOk{0};
+        std::atomic<int> bOk{0};
+        std::vector<std::thread> readers;
+        for (int t = 0; t < 6; ++t) {
+            readers.emplace_back([&, t] {
+                for (int i = 0; i < 20; ++i) {
+                    QString err;
+                    const QByteArray gotA = zip.read(QStringLiteral("a.txt"), &err);
+                    if (gotA == chunkA)
+                        aOk.fetch_add(1, std::memory_order_relaxed);
+                    if ((i + t) % 5 == 0) {
+                        const QByteArray gotB = zip.read(QStringLiteral("b.txt"), &err);
+                        if (!gotB.isEmpty())
+                            bOk.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        for (auto &th : readers)
+            th.join();
+        // Repeated reads of a.txt succeed (at least several succeed when not
+        // contending on the 80 KiB in-flight cap), while b.txt NEVER bypasses budget.
+        QVERIFY(aOk.load() > 0);
+        QCOMPARE(bOk.load(), 0);
+        QCOMPARE(zip.inflatedBytes(), quint64(chunkA.size()));
+
+        // 7b. LibraryIndex zombie FTS5 entry race: remove a book immediately after
+        //     starting indexing so removal races against extraction/commit.
+        QList<QPair<QString, QByteArray>> chapters;
+        QByteArray manifest, spine;
+        const QByteArray body =
+            "<p>" + QByteArray("zombieproof lighthouse lantern basalt seawall ").repeated(180) + "</p>";
+        for (int c = 0; c < 12; ++c) {
+            const QByteArray id = "c" + QByteArray::number(c);
+            const QString href = QStringLiteral("ch%1.xhtml").arg(c);
+            manifest += "<item id=\"" + id + "\" href=\"" + href.toUtf8() + "\" media-type=\"application/xhtml+xml\"/>";
+            spine += "<itemref idref=\"" + id + "\"/>";
+            chapters.append({QStringLiteral("OEBPS/") + href, TestBooks::chapter("Ch", body)});
+        }
+        const QByteArray opf =
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+            "<package version=\"2.0\" xmlns=\"http://www.idpf.org/opf\">"
+            "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>Zombie</dc:title></metadata>"
+            "<manifest>" +
+            manifest + "</manifest><spine>" + spine + "</spine></package>";
+        chapters.prepend({QStringLiteral("OEBPS/content.opf"), opf});
+        const QString bigEpub = m_dir.filePath(QStringLiteral("zombie_test.epub"));
+        QVERIFY(TestBooks::write(bigEpub, TestBooks::epub(chapters)));
+
+        const QString idxPath = m_dir.filePath(QStringLiteral("zombie_idx.sqlite"));
+        LibraryIndex idx(idxPath);
+        if (!idx.available())
+            QSKIP("SQLite without FTS5");
+
+        const QList<LibraryIndex::Source> oneBook{{77, bigEpub, QStringLiteral("epub"), 100}};
+        for (int round = 0; round < 6; ++round) {
+            idx.update(oneBook);
+            QThread::msleep(round * 2);
+            // Remove book 77 while indexing may be extracting or about to commit.
+            idx.update({});
+            QTRY_VERIFY_WITH_TIMEOUT(!idx.indexing(), 10000);
+            QCOMPARE(idx.bookCount(), 0);
+            QVERIFY(idx.search(QStringLiteral("zombieproof"), 10).isEmpty());
+        }
     }
 
 private:

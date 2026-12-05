@@ -6,14 +6,46 @@
 #include <QDate>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QMetaObject>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QPointer>
+#include <QUrl>
 #include <QUrlQuery>
 
 namespace {
 constexpr qsizetype kMaxTextBodyBytes = 16 * 1024 * 1024;
 constexpr qsizetype kMaxMediaBodyBytes = 64 * 1024 * 1024;
+
+bool isSafePathSegment(const QString &segment) {
+    if (segment.isEmpty() || segment == QLatin1String(".") || segment == QLatin1String(".."))
+        return false;
+    for (QChar ch : segment) {
+        if (ch == QLatin1Char('/') || ch == QLatin1Char('\\') || ch == QLatin1Char('?') || ch == QLatin1Char('#') ||
+            ch.unicode() < 0x20 || ch.unicode() == 0x7F)
+            return false;
+    }
+    return true;
+}
+
+QString encodePathSegment(const QString &segment) {
+    return QString::fromLatin1(QUrl::toPercentEncoding(segment));
+}
+
+class ImmediateErrorReply : public Ai::Reply {
+public:
+    ImmediateErrorReply(Ai::Error error, QObject *parent) : Ai::Reply(parent) {
+        QPointer<ImmediateErrorReply> self(this);
+        QMetaObject::invokeMethod(
+            this,
+            [self, err = std::move(error)]() {
+                if (self)
+                    self->finish(err);
+            },
+            Qt::QueuedConnection);
+    }
+    void abort() override { finish({Ai::Error::Cancelled, QStringLiteral("Cancelled."), 0}); }
+};
 
 // One Gemini request, turning the response (streamed or whole) into the
 // Ai::Reply signals and results.
@@ -47,25 +79,43 @@ private:
         return m_reply && m_reply->header(QNetworkRequest::ContentTypeHeader).toString().contains(QStringLiteral("event-stream"));
     }
 
+    qsizetype bodyCap() const {
+        return (m_kind == Image || m_kind == VoiceDesign || m_kind == Interaction) ? kMaxMediaBodyBytes
+                                                                                   : kMaxTextBodyBytes;
+    }
+
     void onReadyRead() {
         if (m_aborted || isFinished() || !m_reply)
             return;
-        // Errors arrive as a JSON body, read whole at the end.
-        if (status() >= 400 || !streaming())
+        const int code = status();
+        const bool isStream = code < 400 && streaming();
+        if (isStream) {
+            const QByteArray chunk = m_reply->readAll();
+            m_streamBytes += chunk.size();
+            if (m_streamBytes > kMaxMediaBodyBytes) {
+                m_reply->abort();
+                finish({Ai::Error::Server, QStringLiteral("Gemini response exceeded size limit."), 0});
+                return;
+            }
+            for (const auto &event : m_sse.feed(chunk))
+                handle(event);
+            if (m_sse.overflowed()) {
+                m_reply->abort();
+                finish({Ai::Error::Server, QStringLiteral("Gemini stream frame exceeded size limit."), 0});
+            }
             return;
+        }
+        // Non-streaming bodies and HTTP 4xx/5xx error payloads: enforce cap incrementally
+        // on readyRead so an oversized/hostile response is aborted before buffering unbounded RAM.
+        const qsizetype cap = (code >= 400) ? kMaxTextBodyBytes : bodyCap();
         const QByteArray chunk = m_reply->readAll();
-        m_streamBytes += chunk.size();
-        if (m_streamBytes > kMaxMediaBodyBytes) {
+        if (chunk.size() > cap || m_body.size() > cap - chunk.size()) {
+            m_body.clear();
             m_reply->abort();
             finish({Ai::Error::Server, QStringLiteral("Gemini response exceeded size limit."), 0});
             return;
         }
-        for (const auto &event : m_sse.feed(chunk))
-            handle(event);
-        if (m_sse.overflowed()) {
-            m_reply->abort();
-            finish({Ai::Error::Server, QStringLiteral("Gemini stream frame exceeded size limit."), 0});
-        }
+        m_body.append(chunk);
     }
 
     void handle(const SseParser::Event &event) {
@@ -183,14 +233,16 @@ private:
             finish({Ai::Error::Offline, QStringLiteral("The connection ended before the answer finished."), 0});
             return;
         }
-        const QByteArray body = m_reply->readAll();
-        const qsizetype bodyCap = (m_kind == Image || m_kind == VoiceDesign || m_kind == Interaction)
-                                      ? kMaxMediaBodyBytes
-                                      : kMaxTextBodyBytes;
-        if (body.size() > bodyCap) {
+        const qsizetype cap = (code >= 400) ? kMaxTextBodyBytes : bodyCap();
+        const QByteArray tail = m_reply->readAll();
+        if (tail.size() > cap || m_body.size() > cap - tail.size()) {
+            m_body.clear();
             finish({Ai::Error::Server, QStringLiteral("Gemini response exceeded size limit."), 0});
             return;
         }
+        m_body.append(tail);
+        const QByteArray body = std::move(m_body);
+        m_body.clear();
         if (code >= 400 || m_reply->error() != QNetworkReply::NoError) {
             Ai::Error err = GeminiProvider::parseError(code >= 400 ? code : 0, body, int(m_reply->error()));
             if (code == 429) {
@@ -286,6 +338,8 @@ public:
     void follow(QNetworkReply *reply) {
         m_reply->deleteLater();
         m_reply = reply;
+        m_body.clear();
+        m_streamBytes = 0;
         reply->setParent(this);
         connect(reply, &QNetworkReply::readyRead, this, &GeminiReply::onReadyRead);
         connect(reply, &QNetworkReply::finished, this, &GeminiReply::onFinished);
@@ -295,6 +349,7 @@ private:
     QPointer<QNetworkReply> m_reply;
     Kind m_kind;
     SseParser m_sse;
+    QByteArray m_body;
     Ai::Error m_streamError;
     bool m_aborted = false;
     bool m_streamDone = false;
@@ -311,9 +366,11 @@ QString GeminiProvider::privacyNote() const {
               "products; paid keys aren't used that way.");
 }
 
-QNetworkReply *GeminiProvider::send(const QByteArray &method, const QString &path, const QJsonObject &body) {
+QNetworkReply *GeminiProvider::send(const QByteArray &method, const QString &path, const QJsonObject &body,
+                                      const QString &keyOverride) {
     QNetworkRequest request(QUrl(m_endpoint + '/' + path));
-    request.setRawHeader("x-goog-api-key", m_key.toUtf8());
+    const QString &effectiveKey = keyOverride.isNull() ? m_key : keyOverride;
+    request.setRawHeader("x-goog-api-key", effectiveKey.toUtf8());
     request.setRawHeader("Api-Revision", "2026-05-20");
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
@@ -328,7 +385,12 @@ QNetworkReply *GeminiProvider::send(const QByteArray &method, const QString &pat
 }
 
 Ai::Reply *GeminiProvider::check() {
-    auto *reply = new GeminiReply(send("GET", QStringLiteral("models?pageSize=200")), GeminiReply::Models, {}, {}, this);
+    return checkKey(m_key);
+}
+
+Ai::Reply *GeminiProvider::checkKey(const QString &candidateKey) {
+    const QString key = candidateKey.trimmed();
+    auto *reply = new GeminiReply(send("GET", QStringLiteral("models?pageSize=200"), {}, key), GeminiReply::Models, {}, {}, this);
     connect(reply, &Ai::Reply::finished, this, [this, reply] {
         if (!reply->error()) {
             QStringList names;
@@ -371,11 +433,11 @@ void GeminiProvider::chooseModels(const QStringList &available) {
     // The preferred model when the key has it; otherwise the newest of its kind
     // (preferring stable releases before preview builds).
     auto pick = [&available, &versionLess](const QString &preferred, auto accept, bool allowPreviewFallback = false) {
-        if (available.contains(preferred))
+        if (available.contains(preferred) && isSafePathSegment(preferred))
             return preferred;
         QStringList stable, previews;
         for (const QString &name : available) {
-            if (!accept(name))
+            if (!isSafePathSegment(name) || !accept(name))
                 continue;
             if (name.contains(QLatin1String("preview")) || name.contains(QLatin1String("-exp")))
                 previews.append(name);
@@ -525,7 +587,12 @@ Ai::Reply *GeminiProvider::design(const Ai::VoiceDesign &voice) {
 }
 
 Ai::Reply *GeminiProvider::forget(const QString &voiceId) {
-    return new GeminiReply(send("DELETE", QStringLiteral("voices/") + voiceId), GeminiReply::Forget, {}, {}, this);
+    const QString trimmed = voiceId.trimmed();
+    if (!isSafePathSegment(trimmed)) {
+        return new ImmediateErrorReply({Ai::Error::Invalid, QStringLiteral("Invalid voice identifier."), 0}, this);
+    }
+    return new GeminiReply(send("DELETE", QStringLiteral("voices/") + encodePathSegment(trimmed)),
+                           GeminiReply::Forget, {}, {}, this);
 }
 
 Ai::Usage GeminiProvider::parseUsage(const QJsonObject &usage) {
@@ -608,13 +675,16 @@ QJsonObject GeminiProvider::embedBody(const QStringList &texts, bool query, cons
 }
 
 Ai::Reply *GeminiProvider::embed(const QStringList &texts, bool query) {
+    if (!isSafePathSegment(m_embeddingModel))
+        return new ImmediateErrorReply({Ai::Error::Invalid, QStringLiteral("Invalid embedding model name."), 0}, this);
     qint64 chars = 0;
     for (const QString &text : texts)
         chars += text.size();
     const qint64 estimatedTokens = texts.isEmpty() ? 0 : qMax<qint64>(1, chars / 4);
-    return new GeminiReply(send("POST", QStringLiteral("models/%1:batchEmbedContents").arg(m_embeddingModel),
-                                embedBody(texts, query, m_embeddingModel)),
-                           GeminiReply::Embed, m_embeddingModel, QStringLiteral("embed"), this, estimatedTokens);
+    return new GeminiReply(
+        send("POST", QStringLiteral("models/%1:batchEmbedContents").arg(encodePathSegment(m_embeddingModel)),
+             embedBody(texts, query, m_embeddingModel)),
+        GeminiReply::Embed, m_embeddingModel, QStringLiteral("embed"), this, estimatedTokens);
 }
 
 QJsonObject GeminiProvider::imageBody(const Ai::ImageRequest &request) {
@@ -625,8 +695,11 @@ QJsonObject GeminiProvider::imageBody(const Ai::ImageRequest &request) {
 }
 
 Ai::Reply *GeminiProvider::generateImage(const Ai::ImageRequest &request) {
-    return new GeminiReply(send("POST", QStringLiteral("models/%1:generateContent").arg(m_imageModel), imageBody(request)),
-                           GeminiReply::Image, m_imageModel, request.feature, this);
+    if (!isSafePathSegment(m_imageModel))
+        return new ImmediateErrorReply({Ai::Error::Invalid, QStringLiteral("Invalid image model name."), 0}, this);
+    return new GeminiReply(
+        send("POST", QStringLiteral("models/%1:generateContent").arg(encodePathSegment(m_imageModel)), imageBody(request)),
+        GeminiReply::Image, m_imageModel, request.feature, this);
 }
 
 double GeminiProvider::imageCost() const {

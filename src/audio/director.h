@@ -66,12 +66,14 @@ public:
 
 private:
     struct PdfBatch {
+        int bookId = 0;
+        QString title;
         int firstPage = 0;
         int lastPage = 0;
         QList<SpeechBlock> blocks;
         QHash<int, QPair<int, int>> ranges;
     };
-    PdfBatch buildPdfBatch(int page) const;
+    const PdfBatch &buildPdfBatch(int page) const;
     Ai::TextRequest request(int chapter, const QList<SpeechBlock> &blocks, const QString &performance) const;
     QString key(const Ai::TextRequest &request) const;
 
@@ -79,4 +81,5 @@ private:
     AudioCache *m_cache;
     Reader *m_reader;
     QList<QPointer<Ai::Reply>> m_replies;
+    mutable std::optional<PdfBatch> m_pdfBatchCache;
 };

@@ -1006,6 +1006,58 @@ void ClothboundTests::marksW3cQuoteHealingCrossBookSearchAndObsidianExport() {
     const QString stdContent = QString::fromUtf8(stdFile.readAll());
     QVERIFY(!stdContent.startsWith(QStringLiteral("---\n")));
     QVERIFY(stdContent.startsWith(QStringLiteral("# Lantern\n")));
+
+    // RFC-4180 Readwise CSV & exportToFile() including Flatpak single-file portal fallback.
+    const int plainBm = marks.addBookmark(0, 0, QStringLiteral("Page opening"), QStringLiteral("p. 1"));
+    QVERIFY(plainBm > 0);
+    const int trickyHl = marks.addHighlight(0, 10, 42, QStringLiteral("He said, \"storm's coming\""),
+                                            QStringLiteral("green"), QStringLiteral("p. 12, col 2"));
+    QVERIFY(trickyHl > 0);
+    marks.setNote(trickyHl, QStringLiteral("Line one\nLine \"two\", noted"));
+
+    const QString csv = marks.readwiseCsv(QStringLiteral("Lantern, Vol. \"1\""), QStringLiteral("Marsh, Ada"),
+                                          QStringLiteral("https://example.org/lantern"));
+    QVERIFY(csv.startsWith(QStringLiteral("Highlight,Title,Author,URL,Note,Location\r\n")));
+    // Plain un-noted bookmark is omitted from Readwise highlight CSV.
+    QVERIFY(!csv.contains(QStringLiteral("Page opening")));
+    // Escaped commas, doubled quotes, embedded newline, URL, Note, and Location.
+    const QString expectedRow =
+        QStringLiteral("\"He said, \"\"storm's coming\"\"\",\"Lantern, Vol. \"\"1\"\"\",\"Marsh, Ada\","
+                       "https://example.org/lantern,\"Line one\nLine \"\"two\"\", noted\",\"p. 12, col 2\"\r\n");
+    QVERIFY2(csv.contains(expectedRow), qPrintable(csv));
+
+    const QString csvPath = dir.filePath("exports/readwise.csv");
+    QCOMPARE(marks.exportToFile(csvPath, QStringLiteral("Lantern, Vol. \"1\""), QStringLiteral("Marsh, Ada"),
+                                QStringLiteral("readwise-csv"), QStringLiteral("https://example.org/lantern")),
+             csvPath);
+    QFile csvOut(csvPath);
+    QVERIFY(csvOut.open(QIODevice::ReadOnly));
+    QCOMPARE(QString::fromUtf8(csvOut.readAll()), csv);
+
+    // Simulate a Flatpak single-file XDG Document Portal mount: parent dir is
+    // read-only (blocking QSaveFile's sibling temp file), target file already
+    // exists and is writable; exportToFile() must fall back to direct QFile write.
+    const QString portalDir = dir.filePath("portal-mount");
+    QVERIFY(QDir().mkpath(portalDir));
+    const QString portalFile = portalDir + QStringLiteral("/export.csv");
+    {
+        QFile pre(portalFile);
+        QVERIFY(pre.open(QIODevice::WriteOnly));
+        QVERIFY(pre.write("stale") == 5);
+        pre.close();
+    }
+    QVERIFY(QFile::setPermissions(portalFile, QFileDevice::ReadOwner | QFileDevice::WriteOwner));
+    QVERIFY(QFile::setPermissions(portalDir, QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+    auto restorePortalDir = qScopeGuard([&] {
+        QFile::setPermissions(portalDir, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    });
+    const QString portalWritten = marks.exportToFile(
+        portalFile, QStringLiteral("Lantern, Vol. \"1\""), QStringLiteral("Marsh, Ada"), QStringLiteral("readwise"),
+        QStringLiteral("https://example.org/lantern"));
+    QCOMPARE(portalWritten, portalFile);
+    QFile portalRead(portalFile);
+    QVERIFY(portalRead.open(QIODevice::ReadOnly));
+    QCOMPARE(QString::fromUtf8(portalRead.readAll()), csv);
 }
 
 void ClothboundTests::wave2LibraryCancelScanAudioShelvesFinderAndIndexScoping() {
@@ -1873,6 +1925,18 @@ void ClothboundTests::fixCoreLibraryIndexRebuildCancelAndIndexedPassage() {
     QSqlDatabase::removeDatabase(conn);
 
     // Removing all books via batched update() clears both indexed and chapter_rows.
+    // Non-blocking rebuild() also returns immediately without blocking GUI thread
+    // and completes cleanly.
+    {
+        QElapsedTimer rebuildTimer;
+        rebuildTimer.start();
+        index.rebuild();
+        QVERIFY(index.indexing());
+        QVERIFY2(rebuildTimer.elapsed() < 200,
+                 qPrintable(QStringLiteral("rebuild() took %1 ms synchronously").arg(rebuildTimer.elapsed())));
+        QTRY_VERIFY_WITH_TIMEOUT(!index.indexing(), 10000);
+        QCOMPARE(index.bookCount(), 2);
+    }
     index.update({});
     QCOMPARE(index.bookCount(), 0);
     QVERIFY(index.passage(1, 0, 0, 30).isEmpty());
@@ -2238,10 +2302,76 @@ void ClothboundTests::w5CoreLibSchemaTelemetryAndReadOnlyOpen() {
         ro.setFinished(id1, true);
         QCOMPARE(ro.record(id1).finishedAt, qint64(0));
         ro.addReadingTime(id1, 60, 1000);
+
+        // Marks mutators must all be rejected cleanly on a read-only Library
+        // without pushing phantom undo commands or mutating the database.
+        Marks roMarks(&ro);
+        roMarks.setBook(id1);
+        QCOMPARE(roMarks.addBookmark(0, 5, QStringLiteral("ro bm"), QStringLiteral("Ch 1")), 0);
+        QCOMPARE(roMarks.addHighlight(0, 0, 10, QStringLiteral("ro hl"), QStringLiteral("yellow"), QStringLiteral("Ch 1")), 0);
+        QVERIFY(!roMarks.canUndo());
+        QVERIFY(!roMarks.healMark(1, QStringLiteral("ro hl")));
+        QCOMPARE(roMarks.healChapter(0, QStringLiteral("ro hl")), 0);
     }
 
     QVERIFY(!QFileInfo::exists(untouchedCache));
     QCOMPARE(sha256Of(dbPath), digestBefore);
+
+    // Verify failed SQLite writes in Marks NEVER push phantom QUndoCommands,
+    // and verify Marks binary-search lookups, \r yamlEscape, and accurate
+    // highlight vs bookmark counts in Obsidian markdown().
+    {
+        QFile::setPermissions(dataDir, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        QFile::setPermissions(dbPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        Library rwMarksLib(dataDir, cacheDir);
+        QVERIFY(rwMarksLib.open());
+        Marks marks(&rwMarksLib);
+        marks.setBook(id1);
+        const int bmId = marks.addBookmark(1, 20, QStringLiteral("Bookmark\r\ntext"), QStringLiteral("Ch 2"));
+        const int hlId = marks.addHighlight(1, 50, 80, QStringLiteral("First highlight"), QStringLiteral("yellow"),
+                                            QStringLiteral("Ch 2"));
+        QVERIFY(bmId > 0 && hlId > 0);
+        QCOMPARE(marks.bookmarkBetween(1, 10, 30), bmId);
+        QCOMPARE(marks.bookmarkBetween(1, 30, 50), 0);
+        QCOMPARE(marks.highlightAt(1, 60), hlId);
+        QCOMPARE(marks.highlightAt(1, 80), 0);
+        QCOMPARE(marks.highlightsIn(1).size(), 1);
+        QCOMPARE(marks.highlightsIn(0).size(), 0);
+
+        const QString obs = marks.markdown(QStringLiteral("Title\rWithCR"), QStringLiteral("Author\rLine"),
+                                           QStringLiteral("obsidian"));
+        QVERIFY(!obs.contains(QLatin1Char('\r')));
+        QVERIFY2(obs.contains(QStringLiteral("highlights: 1\n")), qPrintable(obs));
+        QVERIFY2(obs.contains(QStringLiteral("bookmarks: 1\n")), qPrintable(obs));
+
+        // Install a SQLite trigger forcing write failure on annotations and verify
+        // failed mutations never corrupt the QUndoStack.
+        QSqlDatabase db = rwMarksLib.database();
+        {
+            QSqlQuery trig(db);
+            QVERIFY(trig.exec(QStringLiteral(
+                "CREATE TRIGGER fail_ann_ins BEFORE INSERT ON annotations BEGIN SELECT RAISE(ABORT, 'disk full'); END")));
+            QVERIFY(trig.exec(QStringLiteral(
+                "CREATE TRIGGER fail_ann_upd BEFORE UPDATE ON annotations BEGIN SELECT RAISE(ABORT, 'disk full'); END")));
+            QVERIFY(trig.exec(QStringLiteral(
+                "CREATE TRIGGER fail_ann_del BEFORE DELETE ON annotations BEGIN SELECT RAISE(ABORT, 'disk full'); END")));
+        }
+        const QString undoBefore = marks.undoText();
+        QCOMPARE(marks.addHighlight(2, 0, 10, QStringLiteral("fail"), QStringLiteral("blue"), QStringLiteral("Ch 3")), 0);
+        QCOMPARE(marks.addBookmark(2, 0, QStringLiteral("fail"), QStringLiteral("Ch 3")), 0);
+        marks.setNote(hlId, QStringLiteral("should fail"));
+        marks.setColor(hlId, QStringLiteral("green"));
+        marks.remove(hlId);
+        QCOMPARE(marks.undoText(), undoBefore);
+        QCOMPARE(marks.count(), 2);
+        QCOMPARE(marks.find(hlId).color, QStringLiteral("yellow"));
+        {
+            QSqlQuery drop(db);
+            QVERIFY(drop.exec(QStringLiteral("DROP TRIGGER fail_ann_ins")));
+            QVERIFY(drop.exec(QStringLiteral("DROP TRIGGER fail_ann_upd")));
+            QVERIFY(drop.exec(QStringLiteral("DROP TRIGGER fail_ann_del")));
+        }
+    }
 
     // Verify fail-closed on future schema version > kLatestVersion for both open() and openReadOnly().
     QFile::setPermissions(dataDir, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);

@@ -65,6 +65,7 @@ public:
     Q_INVOKABLE void clearProblem();
     Q_INVOKABLE void stop();
     Q_INVOKABLE void remove(int id);
+    Q_INVOKABLE int pruneOrphanPictures();
     // A copy in the Pictures folder; its path.
     Q_INVOKABLE QString saveCopy(int id);
     // Copies to an explicit destination path; returns the saved path or "".
@@ -89,6 +90,7 @@ private slots:
     void handleSaveResponse(uint response, const QVariantMap &results);
 
 private:
+    void stopInternal(bool silent);
     void fail(const QString &problem, bool isConfig = false);
     void draw(const QString &prompt, const QString &caption, int chapter, qint64 offset, const QString &styleId,
               const QString &passage);

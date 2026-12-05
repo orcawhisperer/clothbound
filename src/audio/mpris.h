@@ -3,6 +3,7 @@
 #include <QDBusAbstractAdaptor>
 #include <QDBusObjectPath>
 #include <QObject>
+#include <QPointer>
 #include <QStringList>
 #include <QVariantMap>
 
@@ -23,25 +24,29 @@ public:
 
     QString playbackStatus() const;
     QVariantMap metadata() const;
-    Narration *narration() const { return m_narration; }
+    Narration *narration() const { return m_narration.data(); }
 
 signals:
     // The window is wanted in front.
     void raiseRequested();
 
 private:
+    friend class ClothboundTests;
     void update();
+    QVariantMap collectChanges();
     void announce(const QVariantMap &changed);
 
-    Narration *m_narration;
-    Reader *m_reader;
-    Library *m_library;
+    QPointer<Narration> m_narration;
+    QPointer<Reader> m_reader;
+    QPointer<Library> m_library;
     QString m_service;
     bool m_registered = false;
     QString m_status;
     QVariantMap m_metadata;
     double m_rate = 1.0;
     double m_volume = 1.0;
+    int m_metadataAnnounceCount = 0;
+    int m_volumeAnnounceCount = 0;
 };
 
 class MprisRoot : public QDBusAbstractAdaptor {

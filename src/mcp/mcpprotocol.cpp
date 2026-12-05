@@ -88,8 +88,10 @@ QJsonObject toolSuccessJson(const QJsonObject &payload) {
 }
 
 QJsonObject toolSuccessUntrustedJson(const QJsonObject &payload) {
-    const QString text = QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Indented));
-    return toolSuccess(wrapUntrustedData(text), payload);
+    QJsonObject tagged = payload;
+    tagged.insert(QStringLiteral("untrustedBookData"), true);
+    const QString text = QString::fromUtf8(QJsonDocument(tagged).toJson(QJsonDocument::Indented));
+    return toolSuccess(wrapUntrustedData(text), tagged);
 }
 
 QJsonObject toolError(const QString &message) {
@@ -109,8 +111,18 @@ QJsonObject readOnlyAnnotations() {
     };
 }
 
+bool isValidRequestId(const QJsonValue &id) {
+    if (id.isString())
+        return true;
+    if (!id.isDouble())
+        return false;
+    const double d = id.toDouble();
+    constexpr double kMaxSafeInt = 9007199254740991.0;  // 2^53 - 1
+    return std::isfinite(d) && std::floor(d) == d && std::fabs(d) <= kMaxSafeInt;
+}
+
 bool readOptionalInt(const QJsonObject &obj, const QString &key, int *valueOut, bool *presentOut) {
-    if (!obj.contains(key) || obj.value(key).isNull() || obj.value(key).isUndefined()) {
+    if (!obj.contains(key) || obj.value(key).isUndefined()) {
         if (presentOut)
             *presentOut = false;
         return true;
@@ -128,6 +140,33 @@ bool readOptionalInt(const QJsonObject &obj, const QString &key, int *valueOut, 
     if (valueOut)
         *valueOut = int(d);
     return true;
+}
+
+bool readOptionalString(const QJsonObject &obj, const QString &key, QString *valueOut, bool *presentOut) {
+    if (!obj.contains(key) || obj.value(key).isUndefined()) {
+        if (presentOut)
+            *presentOut = false;
+        return true;
+    }
+    if (presentOut)
+        *presentOut = true;
+    const QJsonValue val = obj.value(key);
+    if (!val.isString())
+        return false;
+    if (valueOut)
+        *valueOut = val.toString();
+    return true;
+}
+
+bool hasUnknownKeys(const QJsonObject &obj, const QSet<QString> &allowed, QString *unknownKeyOut) {
+    for (auto it = obj.constBegin(); it != obj.constEnd(); ++it) {
+        if (!allowed.contains(it.key())) {
+            if (unknownKeyOut)
+                *unknownKeyOut = it.key();
+            return true;
+        }
+    }
+    return false;
 }
 
 QString negotiateProtocolVersion(const QString &requested) {
@@ -369,13 +408,13 @@ QJsonArray buildResourceTemplates() {
             {QStringLiteral("uriTemplate"), QStringLiteral("clothbound://book/{id}/outline")},
             {QStringLiteral("name"), QStringLiteral("Book outline")},
             {QStringLiteral("description"), QStringLiteral("Metadata, table of contents, and page map for a book id.")},
-            {QStringLiteral("mimeType"), QStringLiteral("application/json")},
+            {QStringLiteral("mimeType"), QStringLiteral("text/plain")},
         },
         QJsonObject{
             {QStringLiteral("uriTemplate"), QStringLiteral("clothbound://book/{id}/marks")},
             {QStringLiteral("name"), QStringLiteral("Book marks")},
             {QStringLiteral("description"), QStringLiteral("Highlights, bookmarks, and notes for a book id.")},
-            {QStringLiteral("mimeType"), QStringLiteral("application/json")},
+            {QStringLiteral("mimeType"), QStringLiteral("text/plain")},
         },
     };
 }
@@ -388,13 +427,17 @@ void runStdioLoop(std::FILE *in,
         return;
     const qsizetype frameCap = qMax<qsizetype>(64, maxFrameBytes);
 
-    auto writeReply = [out](const QJsonObject &reply) {
-        if (reply.isEmpty())
-            return;
-        const QByteArray bytes = QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    auto writeDoc = [out](const QJsonDocument &doc) {
+        const QByteArray bytes = doc.toJson(QJsonDocument::Compact);
         std::fwrite(bytes.constData(), 1, size_t(bytes.size()), out);
         std::fputc('\n', out);
         std::fflush(out);
+    };
+
+    auto writeReply = [&writeDoc](const QJsonObject &reply) {
+        if (reply.isEmpty())
+            return;
+        writeDoc(QJsonDocument(reply));
     };
 
     auto flushFrame = [&](const QByteArray &raw, bool oversized, bool hasNul) {
@@ -418,9 +461,36 @@ void runStdioLoop(std::FILE *in,
                                     QStringLiteral("Parse error: %1").arg(err.errorString())));
             return;
         }
+        if (doc.isArray()) {
+            const QJsonArray batch = doc.array();
+            if (batch.isEmpty()) {
+                writeReply(jsonRpcError(QJsonValue::Null, kErrInvalidRequest,
+                                        QStringLiteral("Invalid Request: batch array must not be empty.")));
+                return;
+            }
+            if (batch.size() > kMaxBatchItems) {
+                writeReply(jsonRpcError(QJsonValue::Null, kErrInvalidRequest,
+                                        QStringLiteral("Invalid Request: batch exceeds maximum of %1 items.").arg(kMaxBatchItems)));
+                return;
+            }
+            QJsonArray replies;
+            for (const QJsonValue &entry : batch) {
+                if (!entry.isObject()) {
+                    replies.append(jsonRpcError(QJsonValue::Null, kErrInvalidRequest,
+                                                QStringLiteral("Invalid Request: batch element must be a JSON object.")));
+                    continue;
+                }
+                const QJsonObject reply = handler(entry.toObject());
+                if (!reply.isEmpty())
+                    replies.append(reply);
+            }
+            if (!replies.isEmpty())
+                writeDoc(QJsonDocument(replies));
+            return;
+        }
         if (!doc.isObject()) {
             writeReply(jsonRpcError(QJsonValue::Null, kErrInvalidRequest,
-                                    QStringLiteral("Invalid Request: expected a JSON object.")));
+                                    QStringLiteral("Invalid Request: expected a JSON object or batch array.")));
             return;
         }
         writeReply(handler(doc.object()));

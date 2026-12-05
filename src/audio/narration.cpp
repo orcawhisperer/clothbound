@@ -34,6 +34,19 @@ constexpr qint64 directionsPatienceMs = 6000;
 constexpr double charsPerMinute = 900;
 constexpr int sampleRate = 24000;
 constexpr qint64 timeEmitIntervalMs = 250;
+constexpr int localLookaheadClips = 8;
+constexpr int cloudLookaheadClips = 4;
+constexpr int maxRetainedPastChapters = 2;
+
+QList<qint64> scaleBoundaries(const QList<qint64> &raw, int fromRate, int toRate) {
+    if (fromRate <= 0 || fromRate == toRate || raw.isEmpty())
+        return raw;
+    QList<qint64> scaled;
+    scaled.reserve(raw.size());
+    for (qint64 b : raw)
+        scaled.append(qint64(std::llround(double(b) * double(toRate) / double(fromRate))));
+    return scaled;
+}
 }  // namespace
 
 Narration::Narration(AiServices *ai, AudioCache *cache, Reader *reader, Library *library, QObject *parent)
@@ -127,7 +140,8 @@ Narration::Narration(AiServices *ai, AudioCache *cache, Reader *reader, Library 
     });
 
     QSettings s = settings();
-    m_rate = std::clamp(s.value(QStringLiteral("listen/rate"), 1.0).toDouble(), 0.75, 2.0);
+    const double savedRate = s.value(QStringLiteral("listen/rate"), 1.0).toDouble();
+    m_rate = std::isfinite(savedRate) ? std::clamp(savedRate, 0.75, 2.0) : 1.0;
     m_economy = s.value(QStringLiteral("listen/economy"), false).toBool();
     m_player->setRate(m_rate);
 }
@@ -138,6 +152,8 @@ double Narration::volume() const { return m_player->volume(); }
 
 void Narration::setVolume(double volume) {
     Q_ASSERT(QThread::currentThread() == thread());
+    if (!std::isfinite(volume))
+        return;
     // Explicit external volume change supersedes any pending sleep-fade restore.
     const bool wasFading = m_sleep->onExternalVolumeChange();
     m_player->setVolume(volume);
@@ -180,6 +196,7 @@ void Narration::stopAtChapterBoundary(int nextIndex) {
         m_currentSample = 0;
         m_sentence = -1;
         m_bookPlayerDirty = true;
+        invalidateTimeline();
         m_player->clear();
     }
     pause();
@@ -237,6 +254,8 @@ void Narration::setFollowing(bool following) {
 
 void Narration::setRate(double rate) {
     Q_ASSERT(QThread::currentThread() == thread());
+    if (!std::isfinite(rate))
+        return;
     rate = std::clamp(std::round(rate * 20) / 20, 0.75, 2.0);
     if (qFuzzyCompare(rate, m_rate))
         return;
@@ -526,6 +545,7 @@ void Narration::addBlocks(int chapter, const QString &json) {
     const int before = int(m_clips.size());
     for (const SpeechClip &spoken : made)
         m_clips.append(clipFrom(spoken));
+    invalidateTimeline();
     // First few clips go ahead without waiting on the director or cast.
     if (firstOfSession && (!kept || !castKept))
         for (int i = before; i < qMin<qsizetype>(before + 3, m_clips.size()); ++i)
@@ -541,9 +561,19 @@ void Narration::addBlocks(int chapter, const QString &json) {
                 characters += clip.text.size();
             const double seconds = characters * m_samplesPerChar / sampleRate;
             const double head = seconds * qMax(0.0, 1.0 - speed / m_rate) * 1.1 + 2.0;
-            m_holdSamples = qMax<qint64>(0, qint64(head * sampleRate));
+            qint64 hold = qMax<qint64>(0, qint64(head * sampleRate));
+            // Bound head-start hold to the capped lookahead window so RAM stays bounded
+            // and head-start never stalls waiting on clips beyond the lookahead window.
+            if (made.size() > localLookaheadClips) {
+                qint64 windowSamples = 0;
+                for (int i = 0; i < localLookaheadClips; ++i)
+                    windowSamples += expectedSamples(m_clips[before + i]);
+                if (windowSamples > 0)
+                    hold = qMin(hold, windowSamples);
+            }
+            m_holdSamples = hold;
             Q_ASSERT(m_holdSamples >= 0);
-            trace(QStringLiteral("head start: %1 s of audio at %2x").arg(head, 0, 'f', 1).arg(speed, 0, 'f', 2));
+            trace(QStringLiteral("head start: %1 s of audio at %2x").arg(m_holdSamples / double(sampleRate), 0, 'f', 1).arg(speed, 0, 'f', 2));
             m_player->pause();
             emit stateChanged();
         }
@@ -576,9 +606,25 @@ bool Narration::allRemainingComplete() const {
     return m_requested.size() <= m_loadedChapters.size() && nextChapterAfter(m_lastChapter) < 0;
 }
 
+bool Narration::lookaheadComplete() const {
+    if (m_clips.isEmpty())
+        return false;
+    const int start = qMax(0, m_current);
+    if (start >= m_clips.size())
+        return false;
+    const int ahead = AiServices::isOnThisComputer(m_voice) ? localLookaheadClips : cloudLookaheadClips;
+    const int limit = int(qMin<qsizetype>(m_clips.size(), start + ahead));
+    if (limit <= start)
+        return false;
+    for (int i = start; i < limit; ++i)
+        if (m_clips[i].state == Clip::Waiting || m_clips[i].state == Clip::Working)
+            return false;
+    return true;
+}
+
 int Narration::preparedPercent() const {
     Q_ASSERT(m_holdSamples >= 0);
-    if (m_holdSamples <= 0 || allRemainingComplete())
+    if (m_holdSamples <= 0 || allRemainingComplete() || lookaheadComplete())
         return 100;
     qint64 have = 0;
     for (int i = qMax(0, m_current); i < m_clips.size(); ++i)
@@ -591,7 +637,7 @@ void Narration::checkHeadStart() {
     if (m_holdSamples <= 0)
         return;
     emit positionChanged();
-    if (preparedPercent() < 100 && !allRemainingComplete())
+    if (preparedPercent() < 100 && !allRemainingComplete() && !lookaheadComplete())
         return;
     trace(QStringLiteral("head start made"));
     m_holdSamples = 0;
@@ -651,7 +697,8 @@ void Narration::pump() {
     const int from = qMax(0, m_current);
     qint64 wait = -1;
     const bool local = AiServices::isOnThisComputer(m_voice);
-    const int ahead = local ? (m_holdSamples > 0 ? 64 : 8) : 4;
+    const int ahead = local ? localLookaheadClips : cloudLookaheadClips;
+    const int maxWorking = local ? localLookaheadClips : 2;
     for (int i = from; i < m_clips.size() && i < from + ahead; ++i) {
         Clip &clip = m_clips[i];
         if (clip.state != Clip::Waiting)
@@ -660,6 +707,7 @@ void Narration::pump() {
             clip.pcm = QByteArray(int(qint64(clip.pauseMs) * sampleRate / 1000) * 2, '\0');
             clip.samples = clip.pcm.size() / 2;
             clip.state = Clip::Complete;
+            invalidateTimeline();
             continue;
         }
         if (const qint64 left = directionWaitLeft(clip); left > 0) {
@@ -691,7 +739,7 @@ void Narration::pump() {
             decode(i, file);
             continue;
         }
-        if (m_retryTimer.isActive() || working >= (local ? ahead : 2))
+        if (m_retryTimer.isActive() || working >= maxWorking)
             continue;
         fetch(i);
         ++working;
@@ -822,33 +870,45 @@ void Narration::fetch(int index) {
     }
 
     Ai::Reply *reply = synth->synthesize(request);
+    connect(reply, &Ai::Reply::finished, reply, &QObject::deleteLater);
     m_ai->track(reply);
     clip.reply = reply;
     clip.state = Clip::Working;
     const quint64 session = m_session;
     const int clipId = clip.id;
+    auto resampler = std::make_shared<StreamResampler>();
     trace(QStringLiteral("fetch #%1 (id %2, %3 chars%4)")
               .arg(index)
               .arg(clipId)
               .arg(clip.text.size())
               .arg(clip.style.isEmpty() ? QString() : QStringLiteral(", ") + clip.style));
 
-    connect(reply, &Ai::Reply::audioReceived, this, [this, session, clipId, reply](const QByteArray &pcm) {
+    connect(reply, &Ai::Reply::audioReceived, this, [this, session, clipId, reply, resampler](const QByteArray &rawPcm) {
         if (!m_active || session != m_session)
             return;
         const int i = indexOfClip(clipId);
         if (i < 0 || m_clips[i].reply != reply)
             return;
-        Clip &clip = m_clips[i];
-        if (clip.pcm.isEmpty()) {
-            trace(QStringLiteral("first audio #%1").arg(i));
-            setProblem({});
-            clearFallbackOffer();
+        const int srcRate = reply->sampleRate();
+        QByteArray pcm = rawPcm;
+        if (srcRate > 0 && srcRate != sampleRate) {
+            if (resampler->srcRate() != srcRate || resampler->dstRate() != sampleRate)
+                resampler->reset(srcRate, sampleRate);
+            pcm = resampler->processPcm16(rawPcm);
         }
-        clip.pcm += pcm;
+        Clip &clip = m_clips[i];
+        if (!pcm.isEmpty()) {
+            if (clip.pcm.isEmpty()) {
+                trace(QStringLiteral("first audio #%1").arg(i));
+                setProblem({});
+                clearFallbackOffer();
+            }
+            clip.pcm += pcm;
+            invalidateTimeline();
+        }
         if (const Ai::Reply *from = clip.reply)
-            clip.boundaries = from->boundaries();
-        if (canFeedBookPlayer()) {
+            clip.boundaries = scaleBoundaries(from->boundaries(), srcRate, sampleRate);
+        if (!pcm.isEmpty() && canFeedBookPlayer()) {
             Q_ASSERT(!speakingResponse());
             if (clip.queued)
                 m_player->appendAudio(clip.id, pcm);
@@ -857,8 +917,7 @@ void Narration::fetch(int index) {
             checkHeadStart();
         }
     });
-    connect(reply, &Ai::Reply::finished, this, [this, session, clipId, reply] {
-        reply->deleteLater();
+    connect(reply, &Ai::Reply::finished, this, [this, session, clipId, reply, resampler] {
         if (!m_active || session != m_session)
             return;
         const int i = indexOfClip(clipId);
@@ -870,22 +929,30 @@ void Narration::fetch(int index) {
             handleFetchError(i, reply->error());
             return;
         }
+        const int srcRate = reply->sampleRate();
+        const QByteArray tail = resampler->flushPcm16();
+        if (!tail.isEmpty()) {
+            clip.pcm += tail;
+            if (canFeedBookPlayer() && clip.queued)
+                m_player->appendAudio(clip.id, tail);
+        }
         clip.state = Clip::Complete;
         clip.tries = 0;
         clip.samples = clip.pcm.size() / 2;
-        clip.boundaries = reply->boundaries();
+        clip.boundaries = scaleBoundaries(reply->boundaries(), srcRate, sampleRate);
         setProblem({});
         clearFallbackOffer();
         if (!clip.text.isEmpty() && clip.samples > 0)
             m_samplesPerChar = 0.8 * m_samplesPerChar + 0.2 * double(clip.samples) / clip.text.size();
+        invalidateTimeline();
         trace(QStringLiteral("complete #%1 (%2 s)").arg(i).arg(clip.samples / double(sampleRate), 0, 'f', 1));
         if (canFeedBookPlayer()) {
             Q_ASSERT(!speakingResponse());
             if (clip.queued)
                 m_player->finishTrack(clip.id);
         }
-        if (!clip.pcm.isEmpty() && reply->sampleRate() > 0)
-            m_cache->store(clip.key, clip.pcm, reply->sampleRate(), clip.boundaries);
+        if (!clip.pcm.isEmpty())
+            m_cache->store(clip.key, clip.pcm, sampleRate, clip.boundaries);
         if (m_current >= 0 && m_current < m_clips.size() && clip.chapter == m_clips[m_current].chapter) {
             emit positionChanged();
             emit timeChanged();
@@ -907,7 +974,7 @@ void Narration::decode(int index, const QString &file) {
         if (!m_active || session != m_session)
             return;
         const int i = indexOfClip(clipId);
-        if (i < 0 || m_clips[i].state != Clip::Working || m_clips[i].reply)
+        if (i < 0 || m_clips[i].state != Clip::Working || m_clips[i].reply || m_clips[i].key != key)
             return;
         Clip &clip = m_clips[i];
         if (!ok) {
@@ -916,13 +983,15 @@ void Narration::decode(int index, const QString &file) {
             clip.state = Clip::Waiting;
             clip.queued = false;
             clip.key.clear();
+            invalidateTimeline();
             pump();
             return;
         }
         clip.pcm = pcm;
         clip.samples = clip.pcm.size() / 2;
-        clip.boundaries = m_cache->boundaries(key);
+        clip.boundaries = m_cache->boundaries(key, sampleRate);
         clip.state = Clip::Complete;
+        invalidateTimeline();
         if (canFeedBookPlayer()) {
             Q_ASSERT(!speakingResponse());
             if (clip.queued) {
@@ -947,6 +1016,90 @@ qint64 Narration::expectedSamples(const Clip &clip) const {
     return qMax(qint64(clip.pcm.size() / 2), qint64(clip.text.size() * m_samplesPerChar));
 }
 
+void Narration::ensureTimelineCache() const {
+    if (!m_active || m_current < 0 || m_current >= m_clips.size()) {
+        m_timelineCache.valid = false;
+        return;
+    }
+    const Clip &cur = m_clips[m_current];
+    const qint64 curExpected = expectedSamples(cur);
+    if (m_timelineCache.valid && m_timelineCache.currentIndex == m_current &&
+        m_timelineCache.currentClipId == cur.id && m_timelineCache.clipCount == m_clips.size() &&
+        m_timelineCache.currentClipSamples == curExpected) {
+        return;
+    }
+    const int at = cur.chapter;
+    qint64 before = 0;
+    qint64 total = 0;
+    for (int i = 0; i < m_clips.size(); ++i) {
+        if (m_clips[i].chapter != at)
+            continue;
+        const qint64 len = (i == m_current) ? curExpected : expectedSamples(m_clips[i]);
+        total += len;
+        if (i < m_current)
+            before += len;
+    }
+    m_timelineCache.valid = true;
+    m_timelineCache.currentIndex = m_current;
+    m_timelineCache.currentClipId = cur.id;
+    m_timelineCache.clipCount = m_clips.size();
+    m_timelineCache.samplesBeforeCurrent = before;
+    m_timelineCache.currentClipSamples = curExpected;
+    m_timelineCache.chapterTotalSamples = total;
+}
+
+void Narration::pruneOldChapters() {
+    if (m_current <= 0 || m_current >= m_clips.size())
+        return;
+    const int currentChapter = m_clips[m_current].chapter;
+    QList<int> pastChapters;
+    for (int i = 0; i < m_current; ++i) {
+        const int ch = m_clips[i].chapter;
+        if (ch == currentChapter)
+            continue;
+        if (pastChapters.isEmpty() || pastChapters.last() != ch)
+            pastChapters.append(ch);
+    }
+    if (pastChapters.size() <= maxRetainedPastChapters)
+        return;
+    QSet<int> toPrune;
+    const int pruneChaptersCount = int(pastChapters.size()) - maxRetainedPastChapters;
+    for (int i = 0; i < pruneChaptersCount; ++i)
+        toPrune.insert(pastChapters[i]);
+    int dropCount = 0;
+    while (dropCount < m_current && toPrune.contains(m_clips[dropCount].chapter)) {
+        if (m_clips[dropCount].reply) {
+            QPointer<Ai::Reply> obsolete = m_clips[dropCount].reply;
+            m_clips[dropCount].reply = nullptr;
+            obsolete->abort();
+        }
+        ++dropCount;
+    }
+    if (dropCount <= 0)
+        return;
+    m_clips.remove(0, dropCount);
+    m_current -= dropCount;
+    m_queued = qMax(-1, m_queued - dropCount);
+    for (int ch : std::as_const(toPrune)) {
+        bool stillPresent = false;
+        for (const Clip &c : std::as_const(m_clips)) {
+            if (c.chapter == ch) {
+                stillPresent = true;
+                break;
+            }
+        }
+        if (stillPresent)
+            continue;
+        m_blocks.remove(ch);
+        m_moods.remove(ch);
+        m_directionsAsked.remove(ch);
+        m_castAsked.remove(ch);
+        m_requested.remove(ch);
+        m_loadedChapters.remove(ch);
+    }
+    invalidateTimeline();
+}
+
 QList<Speech::TimelineEntry> Narration::timelineEntries() const {
     QList<Speech::TimelineEntry> out;
     out.reserve(m_clips.size());
@@ -959,7 +1112,7 @@ void Narration::heard(int trackId, qint64 sample) {
     Q_ASSERT(QThread::currentThread() == thread());
     if (m_response->handlePosition(trackId, sample) || !m_active)
         return;
-    const int track = indexOfClip(trackId);
+    int track = indexOfClip(trackId);
     if (track < 0)
         return;
     if (m_buffering)
@@ -975,10 +1128,15 @@ void Narration::heard(int trackId, qint64 sample) {
         m_current = track;
         m_currentSample = 0;
         m_sentence = -1;
+        invalidateTimeline();
         trace(QStringLiteral("hearing #%1 (id %2)").arg(track).arg(trackId));
         for (int i = 0; i < track - 2; ++i)
             if (m_clips[i].state == Clip::Complete)
                 m_clips[i].pcm = QByteArray();
+        if (newChapter) {
+            pruneOldChapters();
+            track = m_current;
+        }
         emit positionChanged();
         emit timeChanged();
         pump();
@@ -1059,6 +1217,7 @@ void Narration::jumpTo(int index, qint64 sampleOffset, bool preservePause, int f
     m_queued = index - 1;
     m_sentence = -1;
     m_wanted = playAfter;
+    invalidateTimeline();
     if (playAfter) {
         m_sleep->onJumpToPlay();
         setBuffering(m_clips[index].state != Clip::Complete);
@@ -1269,6 +1428,7 @@ void Narration::stop() {
     m_current = m_queued = m_lastChapter = m_sentence = -1;
     m_currentSample = m_lastTimeEmitMs = m_holdSamples = 0;
     m_lastReportedSec = m_sentenceStart = m_sentenceEnd = -1;
+    invalidateTimeline();
     m_requested.clear();
     m_loadedChapters.clear();
     m_directionsAsked.clear();
@@ -1313,13 +1473,21 @@ int Narration::minutesLeftInChapter() const {
 qint64 Narration::positionUs() const {
     if (!m_active || m_current < 0 || m_current >= m_clips.size())
         return 0;
-    return Speech::chapterTimingUs(timelineEntries(), m_current, m_currentSample, sampleRate).first;
+    ensureTimelineCache();
+    if (!m_timelineCache.valid)
+        return 0;
+    const qint64 posSamples =
+        m_timelineCache.samplesBeforeCurrent + qMin(m_currentSample, m_timelineCache.currentClipSamples);
+    return posSamples * 1000000LL / sampleRate;
 }
 
 qint64 Narration::durationUs() const {
     if (!m_active || m_current < 0 || m_current >= m_clips.size())
         return 0;
-    return Speech::chapterTimingUs(timelineEntries(), m_current, m_currentSample, sampleRate).second;
+    ensureTimelineCache();
+    if (!m_timelineCache.valid)
+        return 0;
+    return m_timelineCache.chapterTotalSamples * 1000000LL / sampleRate;
 }
 
 void Narration::sleepIn(int minutes) {
@@ -1470,9 +1638,22 @@ void Narration::recut(int chapter) {
         const int queuedId = (m_queued >= 0 && m_queued < m_clips.size()) ? m_clips[m_queued].id : -1;
         const QList<SpeechBlock> blocks = m_blocks.value(chapter);
         const Clip &first = m_clips[from];
-        const qint64 offset = first.pauseMs > 0 ? blocks.value(first.block).start : first.start();
-        const QList<SpeechClip> remade = Speech::clipsFrom(chapter, blocks, offset, breaksFor(chapter),
-                                                           blockVoicesFor(chapter, blocks), m_voice);
+        QList<SpeechClip> remade;
+        if (first.pauseMs > 0) {
+            // Retain scene-break pauses even when the break block has zero text span (start == end).
+            const QList<SpeechClip> all =
+                Speech::clips(chapter, blocks, breaksFor(chapter), 1500, 600, blockVoicesFor(chapter, blocks), m_voice);
+            qsizetype match = 0;
+            while (match < all.size() &&
+                   !(all[match].pauseMs > 0 && all[match].block == first.block) &&
+                   all[match].block < first.block) {
+                ++match;
+            }
+            remade = all.mid(match);
+        } else {
+            remade = Speech::clipsFrom(chapter, blocks, first.start(), breaksFor(chapter),
+                                       blockVoicesFor(chapter, blocks), m_voice);
+        }
         m_clips.remove(from, end - from);
         int at = from;
         for (const SpeechClip &spoken : remade)
@@ -1481,6 +1662,7 @@ void Narration::recut(int chapter) {
             m_current = indexOfClip(currentId);
         if (queuedId >= 0)
             m_queued = indexOfClip(queuedId);
+        invalidateTimeline();
     }
     pump();
 }

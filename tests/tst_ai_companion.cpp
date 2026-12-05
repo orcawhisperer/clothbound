@@ -94,9 +94,19 @@ void ClothboundTests::localChatBodies() {
     QCOMPARE(llama["response_format"].toObject()["type"].toString(), QString("json_schema"));
     QVERIFY(llama["response_format"].toObject()["json_schema"].toObject()["strict"].toBool());
     QCOMPARE(llama["chat_template_kwargs"].toObject()["enable_thinking"].toBool(true), false);
-    const QJsonObject mlx = LocalModels::chatBody(LocalModels::Mlx, request, "m");
-    QVERIFY(!mlx.contains("response_format"));
-    QVERIFY(mlx["messages"].toArray().first().toObject()["content"].toString().contains("JSON schema"));
+    // Legacy/removed macOS "mlx" server kind maps safely to Generic on Linux.
+    QCOMPARE(LocalModels::kindFromId(QStringLiteral("mlx")), LocalModels::Generic);
+    const QJsonObject generic = LocalModels::chatBody(LocalModels::Generic, request, "m");
+    QVERIFY(generic.contains(QStringLiteral("messages")));
+    // Document embedding prefixes match model training conventions.
+    QCOMPARE(LocalModels::documentText(QStringLiteral("nomic-embed-text"), QStringLiteral("Hello")),
+             QStringLiteral("search_document: Hello"));
+    QCOMPARE(LocalModels::documentText(QStringLiteral("embeddinggemma"), QStringLiteral("Hello")),
+             QStringLiteral("title: none | text: Hello"));
+    QCOMPARE(LocalModels::documentText(QStringLiteral("e5-large"), QStringLiteral("Hello")),
+             QStringLiteral("passage: Hello"));
+    QCOMPARE(LocalModels::documentText(QStringLiteral("qwen3-embedding:0.6b"), QStringLiteral("Hello")),
+             QStringLiteral("Hello"));
 }
 
 void ClothboundTests::localAnswersAreCleaned() {
@@ -614,17 +624,85 @@ void ClothboundTests::aiServicesLocalOverrideNeverFallsBackToCloud() {
     QVERIFY(services.localIsLoopback());
     QVERIFY(services.whereFor(QStringLiteral("ask")).contains(QStringLiteral("On this computer")));
 
+    // Strict "local" ("This computer") preset blocks non-loopback LAN hosts unless localAllowLan is enabled.
     LocalModels::Server remote;
     remote.kind = LocalModels::Ollama;
     remote.url = QUrl(QStringLiteral("http://192.168.1.50:11434"));
-    local.configure(remote, QStringLiteral("qwen3.5:4b"));
+    local.configure(remote, QStringLiteral("qwen3.5:4b"), QStringLiteral("qwen3-embedding:0.6b"),
+                    QStringLiteral("kokoro-tts"));
+    services.setLocalAllowLan(false);
     QVERIFY(!services.localIsLoopback());
+    QVERIFY(!services.localAllowLan());
     QVERIFY(!local.isLocal());
+    QCOMPARE(services.routeFor(QStringLiteral("ask")), QString());
+    QVERIFY(services.textFor(QStringLiteral("ask")) == nullptr);
+    QVERIFY(services.embedderProvider() == nullptr);
+    QVERIFY(services.speechFor(QStringLiteral("studio:v1")) == nullptr);
     QVERIFY(services.whereFor(QStringLiteral("ask")).contains(QStringLiteral("192.168.1.50")));
+    QVERIFY(services.whereFor(QStringLiteral("ask")).contains(QStringLiteral("Blocked")));
+
+    // Explicit LAN opt-in allows routing in strict local mode and reports the remote host honestly.
+    services.setLocalAllowLan(true);
+    QVERIFY(services.localAllowLan());
+    QCOMPARE(services.routeFor(QStringLiteral("ask")), QStringLiteral("local"));
+    QVERIFY(services.textProviderFor(QStringLiteral("ask")) == &local);
+    QVERIFY(services.embedderProvider() == &local);
+    QVERIFY(services.speechFor(QStringLiteral("studio:v1")) != nullptr);
+    QVERIFY(services.whereFor(QStringLiteral("ask")).contains(QStringLiteral("192.168.1.50")));
+    QVERIFY(!services.whereFor(QStringLiteral("ask")).contains(QStringLiteral("Blocked")));
+    services.setLocalAllowLan(false);
+
+    // Candidate key staging, abort-after-generation, no-keyring maskedKey(), and Gemini path validation.
+    {
+        FakeServer geminiSrv;
+        GeminiProvider stagedGemini(nullptr, geminiSrv.endpoint());
+        AiServices stagedServices(&stagedGemini, nullptr, library.database().connectionName());
+
+        // 1. Valid key accepted even without keyring: maskedKey() reflects active key.
+        geminiSrv.responses.append({200, "application/json", "{\"models\":[]}"});
+        QSignalSpy keySpy(&stagedServices, &AiServices::keyChecked);
+        stagedServices.setKey(QStringLiteral("AIza-good-active-1234"));
+        QTRY_COMPARE_WITH_TIMEOUT(keySpy.count(), 1, 5000);
+        QVERIFY(keySpy.first().at(0).toBool());
+        QVERIFY(stagedServices.hasKey());
+        QVERIFY(stagedServices.connected());
+        QVERIFY(stagedServices.maskedKey().endsWith(QStringLiteral("1234")));
+
+        // 2. Bad candidate key must NEVER mutate active provider key during or after failed check.
+        geminiSrv.responses.append({401, "application/json", "{\"error\":{\"message\":\"API_KEY_INVALID\"}}"});
+        stagedServices.setKey(QStringLiteral("AIza-bad-candidate-9999"));
+        QVERIFY(stagedGemini.hasKey());
+        QVERIFY(stagedServices.maskedKey().endsWith(QStringLiteral("1234")));
+        QTRY_COMPARE_WITH_TIMEOUT(keySpy.count(), 2, 5000);
+        QVERIFY(!keySpy.last().at(0).toBool());
+        QVERIFY(stagedServices.checkFailed());
+        QVERIFY(stagedGemini.hasKey());
+        QVERIFY(stagedServices.maskedKey().endsWith(QStringLiteral("1234")));
+
+        // 3. Rapid setKey -> forgetKey increments generation before aborting, ignoring stale completion.
+        geminiSrv.responses.append({200, "application/json", "{\"models\":[]}"});
+        stagedServices.setKey(QStringLiteral("AIza-raced-key-5678"));
+        stagedServices.forgetKey();
+        QTest::qWait(50);
+        QVERIFY(!stagedServices.hasKey());
+        QCOMPARE(stagedServices.maskedKey(), QString());
+        QCOMPARE(keySpy.count(), 2);
+
+        // 4. Invalid path segments in GeminiProvider::forget() fail immediately without issuing HTTP.
+        const int reqsBefore = int(geminiSrv.requests.size());
+        std::unique_ptr<Ai::Reply> badVoice1(stagedGemini.forget(QStringLiteral("../evil")));
+        std::unique_ptr<Ai::Reply> badVoice2(stagedGemini.forget(QStringLiteral("a/b?x=1")));
+        QTRY_VERIFY(badVoice1->isFinished() && badVoice2->isFinished());
+        QCOMPARE(badVoice1->error().kind, Ai::Error::Invalid);
+        QCOMPARE(badVoice2->error().kind, Ai::Error::Invalid);
+        QCOMPARE(int(geminiSrv.requests.size()), reqsBefore);
+    }
 
     services.setPreset(QStringLiteral("cloud"));
-    QSettings(QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) + "/settings.ini", QSettings::IniFormat)
-        .remove("ai");
+    QSettings settings(QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) + "/settings.ini",
+                       QSettings::IniFormat);
+    settings.remove("ai");
+    settings.remove("local/allowLan");
 }
 
 void ClothboundTests::aiServicesBudgetZeroStrictVsUnlimitedAndAskRollback() {
@@ -1099,12 +1177,19 @@ void ClothboundTests::localModelsNormalizesProxyUrlsAndParsesContextWindow() {
                  .toString(),
              QStringLiteral("http://localhost:8080/nested/sub"));
 
-    // 2. parseContextWindow() parses Ollama /api/show and llama.cpp /props payloads accurately.
+    // 2. parseContextWindow() prefers Ollama runtime `num_ctx` over architectural max `model_info`,
+    //    and falls back to `model_info` when `num_ctx` is absent.
     const QJsonObject ollamaModelInfo{
         {"model_info", QJsonObject{{"qwen3.context_length", 131072}, {"general.architecture", "qwen3"}}},
         {"parameters", "num_ctx 4096\ntemperature 0.7"},
     };
-    QCOMPARE(LocalModels::parseContextWindow(LocalModels::Ollama, ollamaModelInfo), 131072);
+    QCOMPARE(LocalModels::parseContextWindow(LocalModels::Ollama, ollamaModelInfo), 4096);
+
+    const QJsonObject ollamaModelInfoOnly{
+        {"model_info", QJsonObject{{"qwen3.context_length", 131072}, {"general.architecture", "qwen3"}}},
+        {"parameters", "temperature 0.7"},
+    };
+    QCOMPARE(LocalModels::parseContextWindow(LocalModels::Ollama, ollamaModelInfoOnly), 131072);
 
     const QJsonObject ollamaParamsOnly{{"parameters", "stop <|end|>\nnum_ctx 16384\n"}};
     QCOMPARE(LocalModels::parseContextWindow(LocalModels::Ollama, ollamaParamsOnly), 16384);
@@ -1119,6 +1204,23 @@ void ClothboundTests::localModelsNormalizesProxyUrlsAndParsesContextWindow() {
     QCOMPARE(LocalModels::parseContextWindow(LocalModels::LlamaCpp, llamaTop), 4096);
     QCOMPARE(LocalModels::parseContextWindow(LocalModels::Generic, llamaProps), 0);
     QCOMPARE(LocalModels::parseContextWindow(LocalModels::Ollama, QJsonObject{}), 0);
+
+    // 2b. ServerFinder probes both IPv4 127.0.0.1 and IPv6 [::1] loopback addresses.
+    const QList<QUrl> places = ServerFinder::usualPlaces();
+    QVERIFY(places.contains(QUrl(QStringLiteral("http://127.0.0.1:11434"))));
+    QVERIFY(places.contains(QUrl(QStringLiteral("http://[::1]:11434"))));
+
+    // 2c. Linux LocalSetup::installCommandFor covers Flatpak, installed systemd, Omarchy, Arch, and generic Linux.
+    QCOMPARE(LocalSetup::installCommandFor(false, true, true, true, QStringLiteral("ollama-cuda")),
+             QStringLiteral("curl -fsSL https://ollama.com/install.sh | sh"));
+    QCOMPARE(LocalSetup::installCommandFor(true, false, true, true, QStringLiteral("ollama")),
+             QStringLiteral("sudo systemctl enable --now ollama"));
+    QCOMPARE(LocalSetup::installCommandFor(false, false, true, true, QStringLiteral("ollama-cuda")),
+             QStringLiteral("omarchy-pkg-add ollama-cuda && sudo systemctl enable --now ollama"));
+    QCOMPARE(LocalSetup::installCommandFor(false, false, false, true, QStringLiteral("ollama-vulkan")),
+             QStringLiteral("sudo pacman -S --needed ollama-vulkan && sudo systemctl enable --now ollama"));
+    QCOMPARE(LocalSetup::installCommandFor(false, false, false, false, QStringLiteral("ollama")),
+             QStringLiteral("curl -fsSL https://ollama.com/install.sh | sh"));
 
     // 3. Live reverse-proxy path preservation + queryContextWindow() against FakeServer.
     FakeServer server;
@@ -1144,10 +1246,19 @@ void ClothboundTests::localModelsNormalizesProxyUrlsAndParsesContextWindow() {
     QCOMPARE(local.contextWindow(false), 16384);
     QCOMPARE(local.contextWindow(true), 8192);  // fast tier caps at min(8192, reported)
 
+    // Oversized (>1 MiB) probe response is bounded on readyRead and ignored without mutating contextWindow.
+    const QByteArray hugeProps = "{\"default_generation_settings\":{\"n_ctx\":99999,\"pad\":\"" +
+                                 QByteArray(1100 * 1024, 'x') + "\"}}";
     LocalModels::Server llamaServer;
     llamaServer.kind = LocalModels::LlamaCpp;
     llamaServer.url = QUrl(server.origin() + QStringLiteral("/edge/llama/props"));
     local.configure(llamaServer, QStringLiteral("gemma-3"));
+    server.responses.append({200, "application/json", hugeProps});
+    local.queryContextWindow();
+    QTRY_VERIFY_WITH_TIMEOUT(server.requests.last().path == QByteArray("/edge/llama/props"), 3000);
+    QTest::qWait(80);
+    QCOMPARE(local.reportedContextWindow(), 0);
+
     server.responses.append({200, "application/json", "{\"default_generation_settings\":{\"n_ctx\":12288}}"});
     local.queryContextWindow();
     QTRY_COMPARE(local.reportedContextWindow(), 12288);
@@ -1227,7 +1338,8 @@ void ClothboundTests::wave4MultimodalPayloadsAndVisionErrors() {
         delete reply;
     }
 
-    // 3. LocalModels::chatBody() uses OpenAI content array (text + image_url data URI) across backends.
+    // 3. LocalModels::chatBody(): Ollama uses native /api/chat `images` + `options.num_ctx`,
+    //    while OpenAI-compatible servers use OpenAI content array (text + image_url data URI).
     {
         Ai::TextRequest req;
         req.feature = QStringLiteral("ask");
@@ -1236,9 +1348,17 @@ void ClothboundTests::wave4MultimodalPayloadsAndVisionErrors() {
         req.messages = {{true, QStringLiteral("Convert to LaTeX")}};
         const QString expectedUri = QStringLiteral("data:image/png;base64,") + expectedBase64;
 
-        for (LocalModels::Kind kind : {LocalModels::Ollama, LocalModels::LmStudio, LocalModels::LlamaCpp}) {
+        const QJsonObject ollamaBody = LocalModels::chatBody(LocalModels::Ollama, req, QStringLiteral("qwen2.5vl:7b"), 16384);
+        QCOMPARE(ollamaBody.value(QStringLiteral("options")).toObject().value(QStringLiteral("num_ctx")).toInt(), 16384);
+        const QJsonArray ollamaMsgs = ollamaBody.value(QStringLiteral("messages")).toArray();
+        QCOMPARE(ollamaMsgs.size(), 1);
+        QCOMPARE(ollamaMsgs[0].toObject().value(QStringLiteral("content")).toString(), QStringLiteral("Convert to LaTeX"));
+        const QJsonArray ollamaImages = ollamaMsgs[0].toObject().value(QStringLiteral("images")).toArray();
+        QCOMPARE(ollamaImages.size(), 1);
+        QCOMPARE(ollamaImages[0].toString(), expectedBase64);
+
+        for (LocalModels::Kind kind : {LocalModels::LmStudio, LocalModels::LlamaCpp}) {
             const QJsonObject body = LocalModels::chatBody(kind, req, QStringLiteral("qwen2.5vl:7b"));
-            // Ollama multimodal switches to OpenAI format (no native `options` block).
             QVERIFY(!body.contains(QStringLiteral("options")));
             const QJsonArray msgs = body.value(QStringLiteral("messages")).toArray();
             QCOMPARE(msgs.size(), 1);
@@ -1251,7 +1371,7 @@ void ClothboundTests::wave4MultimodalPayloadsAndVisionErrors() {
         }
     }
 
-    // 4. Ollama multimodal routes to /v1/chat/completions (while text-only uses /api/chat),
+    // 4. Ollama multimodal routes to native /api/chat with `images` + `options.num_ctx`,
     //    and HTTP 400 / 422 / unsupported-image errors map to LocalModels::visionUnsupportedMessage().
     {
         FakeServer server;
@@ -1261,11 +1381,9 @@ void ClothboundTests::wave4MultimodalPayloadsAndVisionErrors() {
         cfg.url = QUrl(server.origin());
         local.configure(cfg, QStringLiteral("gemma3:12b"));
 
-        // Multimodal -> /v1/chat/completions
-        const QByteArray openAiSse =
-            "data: {\"choices\":[{\"delta\":{\"content\":\"x^2 + y^2\"}}]}\n\n"
-            "data: [DONE]\n\n";
-        server.responses.append({200, "text/event-stream", openAiSse});
+        // Multimodal -> native /api/chat (preserves options.num_ctx)
+        server.responses.append({200, "application/x-ndjson",
+                                 "{\"message\":{\"content\":\"x^2 + y^2\"},\"done\":true}\n"});
         Ai::TextRequest mmReq;
         mmReq.feature = QStringLiteral("ask");
         mmReq.stream = true;
@@ -1275,7 +1393,11 @@ void ClothboundTests::wave4MultimodalPayloadsAndVisionErrors() {
         QTRY_VERIFY_WITH_TIMEOUT(mmReply->isFinished(), 5000);
         QVERIFY2(!mmReply->error(), qPrintable(mmReply->error().message));
         QCOMPARE(mmReply->text(), QStringLiteral("x^2 + y^2"));
-        QCOMPARE(server.requests.last().path, QByteArray("/v1/chat/completions"));
+        QCOMPARE(server.requests.last().path, QByteArray("/api/chat"));
+        const QJsonObject sentMm = QJsonDocument::fromJson(server.requests.last().body).object();
+        QVERIFY(sentMm.value(QStringLiteral("options")).toObject().value(QStringLiteral("num_ctx")).toInt() > 0);
+        QCOMPARE(sentMm.value(QStringLiteral("messages")).toArray().last().toObject().value(QStringLiteral("images")).toArray().first().toString(),
+                 expectedBase64);
         delete mmReply;
 
         // Text-only -> /api/chat
@@ -2221,10 +2343,44 @@ void ClothboundTests::fixAiMcpSseLocalModelsAndWavValidation() {
         const QByteArray bigChunk(SseParser::kMaxBufferBytes + 16, 'a');
         QVERIFY(capped.feed(bigChunk).isEmpty());
         QVERIFY(capped.overflowed());
+
+        // WHATWG HTML §9.2.6: empty-data event suppression, empty `data:` dispatch,
+        // non-stalling bare `\r`, chunk-split CRLF, EOF discard, and O(N) large-frame streaming.
+        SseParser spec;
+        QVERIFY(spec.feed("event: ping\nid: 7\n\n").isEmpty());
+        const auto emptyData = spec.feed("event: empty\ndata:\n\n");
+        QCOMPARE(emptyData.size(), 1);
+        QCOMPARE(emptyData[0].name, QByteArray("empty"));
+        QCOMPARE(emptyData[0].data, QByteArray(""));
+        const auto bareCr = spec.feed("data: cr-now\r\r");
+        QCOMPARE(bareCr.size(), 1);
+        QCOMPARE(bareCr[0].data, QByteArray("cr-now"));
+        QVERIFY(spec.feed("data: split\r").isEmpty());
+        // Second '\r' immediately emits '\n' without stalling (after swallowing '\n' of first CRLF),
+        // dispatching the event on feed("\n\r"), while the final '\n' of the second CRLF is swallowed.
+        const auto splitCrlf = spec.feed("\n\r");
+        QCOMPARE(splitCrlf.size(), 1);
+        QCOMPARE(splitCrlf[0].data, QByteArray("split"));
+        QVERIFY(spec.feed("\n").isEmpty());
+        QVERIFY(spec.feed("data: unterminated-eof").isEmpty());
+        QVERIFY(spec.finish().isEmpty());
+
+        SseParser linear;
+        QElapsedTimer linearTimer;
+        linearTimer.start();
+        const QByteArray payload(200 * 1024, 'z');
+        QList<SseParser::Event> linearEvs;
+        linearEvs += linear.feed("data: ");
+        for (qsizetype off = 0; off < payload.size(); off += 64)
+            linearEvs += linear.feed(payload.mid(off, 64));
+        linearEvs += linear.feed("\n\n");
+        QCOMPARE(linearEvs.size(), 1);
+        QCOMPARE(linearEvs[0].data.size(), payload.size());
+        QVERIFY2(linearTimer.elapsed() < 2000, qPrintable(QStringLiteral("SseParser O(N) too slow: %1ms").arg(linearTimer.elapsed())));
     }
 
-    // 2. LocalModels ServerReply: rejects premature clean EOF without [DONE] / "done":true,
-    //    and flushes split-tail SSE delivered right before EOF.
+    // 2. LocalModels ServerReply: rejects premature clean EOF without [DONE] / finish_reason / "done":true,
+    //    discards unterminated SSE trailing frames per WHATWG §9.2.6, and honors finish_reason without [DONE].
     {
         FakeServer server;
         LocalModels local;
@@ -2233,7 +2389,7 @@ void ClothboundTests::fixAiMcpSseLocalModelsAndWavValidation() {
         cfg.url = QUrl(server.origin());
         local.configure(cfg, QStringLiteral("qwen"));
 
-        // Truncated SSE stream without [DONE] -> Offline error (not silent truncation!).
+        // Truncated SSE stream without [DONE] or finish_reason -> Offline error (not silent truncation!).
         server.responses.append({200, "text/event-stream",
                                  "data: {\"choices\":[{\"delta\":{\"content\":\"Halfway\"}}]}\n\n"});
         Ai::TextRequest req;
@@ -2243,14 +2399,30 @@ void ClothboundTests::fixAiMcpSseLocalModelsAndWavValidation() {
         QTRY_VERIFY_WITH_TIMEOUT(truncSse->isFinished(), 5000);
         QCOMPARE(truncSse->error().kind, Ai::Error::Offline);
 
-        // Split-tail SSE stream where final event + [DONE] arrive cleanly at EOF.
+        // Unterminated trailing `data: [DONE]` without blank line is discarded per WHATWG §9.2.6 -> Offline.
+        server.responses.append({200, "text/event-stream",
+                                 "data: {\"choices\":[{\"delta\":{\"content\":\"Almost\"}}]}\n\n"
+                                 "data: [DONE]"});
+        std::unique_ptr<Ai::Reply> untermDone(local.generate(req));
+        QTRY_VERIFY_WITH_TIMEOUT(untermDone->isFinished(), 5000);
+        QCOMPARE(untermDone->error().kind, Ai::Error::Offline);
+
+        // Properly terminated SSE stream with [DONE]\n\n succeeds cleanly.
         server.responses.append({200, "text/event-stream",
                                  "data: {\"choices\":[{\"delta\":{\"content\":\"Complete\"}}]}\n\n"
-                                 "data: [DONE]"});
+                                 "data: [DONE]\n\n"});
         std::unique_ptr<Ai::Reply> tailSse(local.generate(req));
         QTRY_VERIFY_WITH_TIMEOUT(tailSse->isFinished(), 5000);
         QVERIFY2(!tailSse->error(), qPrintable(tailSse->error().message));
         QCOMPARE(tailSse->text(), QStringLiteral("Complete"));
+
+        // OpenAI-compatible SSE completing via `finish_reason: "stop"` without `[DONE]` succeeds cleanly.
+        server.responses.append({200, "text/event-stream",
+                                 "data: {\"choices\":[{\"delta\":{\"content\":\"Finished\"},\"finish_reason\":\"stop\"}]}\n\n"});
+        std::unique_ptr<Ai::Reply> finishReasonSse(local.generate(req));
+        QTRY_VERIFY_WITH_TIMEOUT(finishReasonSse->isFinished(), 5000);
+        QVERIFY2(!finishReasonSse->error(), qPrintable(finishReasonSse->error().message));
+        QCOMPARE(finishReasonSse->text(), QStringLiteral("Finished"));
 
         // Truncated Ollama NDJSON without "done":true -> Offline error.
         cfg.kind = LocalModels::Ollama;
@@ -2388,6 +2560,80 @@ void ClothboundTests::aPlusArchMathFormatterUnitAndFuzz() {
         QVERIFY2(!rich.contains(QStringLiteral("<a\n"), Qt::CaseInsensitive), qPrintable(rich));
         QVERIFY2(!rich.contains(QStringLiteral("href="), Qt::CaseInsensitive), qPrintable(rich));
         QVERIFY2(!rich.contains(QStringLiteral("javascript:"), Qt::CaseInsensitive), qPrintable(rich));
+    }
+
+    // 4b. Code fences & inline code spans preserve literal HTML examples while prose stays sanitized,
+    //     CommonMark block-interrupt fence desync is prevented, LaTeX parser fixes hold, and runtime is O(N).
+    {
+        const QString htmlCodeDoc = QStringLiteral(
+            "Prose <script>evil()</script> example:\n"
+            "```html\n"
+            "<script>console.log(1)</script><form><button>Go</button></form>\n"
+            "```\n"
+            "And inline `<script>inlineDemo()</script>` plus <form>bad</form>.");
+        const QString cleanedCode = MathFormatter::cleanMarkdown(htmlCodeDoc);
+        QVERIFY2(!cleanedCode.contains(QStringLiteral("evil()")), qPrintable(cleanedCode));
+        QVERIFY2(!cleanedCode.contains(QStringLiteral("<form>bad</form>")), qPrintable(cleanedCode));
+        QVERIFY2(cleanedCode.contains(QStringLiteral("<script>console.log(1)</script><form><button>Go</button></form>")),
+                 qPrintable(cleanedCode));
+        QVERIFY2(cleanedCode.contains(QStringLiteral("`<script>inlineDemo()</script>`")), qPrintable(cleanedCode));
+
+        const QString displayCode = MathFormatter::formatDisplayHtml(htmlCodeDoc, QStringLiteral("#1f2430"));
+        QVERIFY2(!displayCode.contains(QStringLiteral("<script"), Qt::CaseInsensitive), qPrintable(displayCode));
+        QVERIFY2(!displayCode.contains(QStringLiteral("<form"), Qt::CaseInsensitive), qPrintable(displayCode));
+        QVERIFY2(displayCode.contains(QStringLiteral("&lt;script&gt;console.log(1)&lt;/script&gt;")),
+                 qPrintable(displayCode));
+
+        // CommonMark block-interrupt fence desync (`foo\n```\nbar`\n```\n<script>alert(1)</script>).
+        const QString inlineInterrupt = QStringLiteral("`foo\n```\nbar`\n```\n<script>alert(1)</script>");
+        QVERIFY2(!MathFormatter::cleanMarkdown(inlineInterrupt).contains(QStringLiteral("alert(1)")),
+                 qPrintable(MathFormatter::cleanMarkdown(inlineInterrupt)));
+        QVERIFY2(!MathFormatter::formatDisplayHtml(inlineInterrupt, QStringLiteral("#1f2430"))
+                      .contains(QStringLiteral("<script"), Qt::CaseInsensitive),
+                 qPrintable(MathFormatter::formatDisplayHtml(inlineInterrupt, QStringLiteral("#1f2430"))));
+
+        // Stray `}` emitted literally without truncating remaining tokens.
+        const QString strayBrace = MathFormatter::formatLatexInMarkdown(QStringLiteral("$a + } + b$"));
+        QVERIFY2(strayBrace.contains(QLatin1Char('}')) && strayBrace.contains(QLatin1Char('b')),
+                 qPrintable(strayBrace));
+
+        // Combining diacritic placed INSIDE closing tag (`<b ...>x\u0302</b>`, never `</b>\u0302`).
+        const QString boldHat = MathFormatter::formatLatexInMarkdown(QStringLiteral("$\\hat{\\mathbf{x}}$"));
+        QVERIFY2(boldHat.contains(QStringLiteral("<b style=\"font-style:normal;\">x\u0302</b>")), qPrintable(boldHat));
+
+        // Escaped backslash before `$` (`\\$`) closes math instead of escaping `$`, while `\$` stays literal.
+        const QString escapedSlash = MathFormatter::formatLatexInMarkdown(QStringLiteral("Price \\$5 and $x\\\\$ plus $y$"));
+        QVERIFY2(escapedSlash.contains(QStringLiteral("\\$5")), qPrintable(escapedSlash));
+        QCOMPARE(escapedSlash.count(QStringLiteral("class=\"math-inline\"")), 2);
+
+        // Nested brackets in `\sqrt[...]`, denominator parentheses in `\frac`, and matrix delimiters.
+        const QString nestedSqrt = MathFormatter::formatLatexInMarkdown(QStringLiteral("$\\sqrt[a[0]]{x}$"));
+        QVERIFY2(nestedSqrt.contains(QStringLiteral("<sup>")) && nestedSqrt.contains(QStringLiteral("\u221A")) &&
+                     nestedSqrt.contains(QStringLiteral("0")),
+                 qPrintable(nestedSqrt));
+        const QString fracDen = MathFormatter::formatLatexInMarkdown(QStringLiteral("$\\frac{a}{bc}$"));
+        QVERIFY2(fracDen.contains(QStringLiteral("(</span>")) && fracDen.contains(QStringLiteral(")</span>")),
+                 qPrintable(fracDen));
+        const QString pmat = MathFormatter::formatLatexInMarkdown(QStringLiteral("$$\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}$$"));
+        QVERIFY2(pmat.contains(QStringLiteral("(</span>")) && pmat.contains(QStringLiteral(")</span>")), qPrintable(pmat));
+        const QString bmat = MathFormatter::formatLatexInMarkdown(QStringLiteral("$$\\begin{bmatrix} 1 & 2 \\end{bmatrix}$$"));
+        QVERIFY2(bmat.contains(QStringLiteral("[</span>")) && bmat.contains(QStringLiteral("]</span>")), qPrintable(bmat));
+        const QString casesMath = MathFormatter::formatLatexInMarkdown(QStringLiteral("$$\\begin{cases} x \\\\ y \\end{cases}$$"));
+        QVERIFY2(casesMath.contains(QStringLiteral("{</span>")), qPrintable(casesMath));
+
+        // O(N) complexity guard against thousands of unclosed `$`/`\(`/ `<script>` + hundreds of equations.
+        QString adversarial;
+        adversarial.reserve(120000);
+        for (int k = 0; k < 5000; ++k)
+            adversarial += QStringLiteral("$ \\( <script> ");
+        for (int k = 0; k < 200; ++k)
+            adversarial += QStringLiteral(" $x_i + 1$ ");
+        QElapsedTimer mathTimer;
+        mathTimer.start();
+        const QString fastHtml = MathFormatter::formatDisplayHtml(adversarial, QStringLiteral("#1f2430"));
+        QVERIFY(!fastHtml.contains(QStringLiteral("<script"), Qt::CaseInsensitive));
+        QVERIFY2(mathTimer.elapsed() < 3000,
+                 qPrintable(QStringLiteral("MathFormatter O(N) guard exceeded: %1ms").arg(mathTimer.elapsed())));
     }
 
     // 5. Seeded deterministic fuzz-mutation of 550 adversarial HTML/LaTeX/Markdown inputs.
@@ -2729,4 +2975,256 @@ void ClothboundTests::w5AiMcpDagCompanionExtraction() {
     LocalDictionary dict;
     QVERIFY(!dict.lookupAsync(QStringLiteral("two words"), [](const QStringList &) {}));
     QVERIFY(!dict.lookupAsync(QStringLiteral("   "), [](const QStringList &) {}));
+    {
+        QElapsedTimer cancelTimer;
+        cancelTimer.start();
+        dict.cancel();
+        QVERIFY2(cancelTimer.elapsed() < 100, qPrintable(QStringLiteral("LocalDictionary::cancel() blocked")));
+    }
+
+    // 4. BookSearch: Korean Hangul preservation + 2-char, CJK, and whole-word boundary sentenceSpan().
+    {
+        QCOMPARE(BookSearch::fold(QStringLiteral("한글 테스트")), QStringLiteral("한글 테스트"));
+        const auto hangulHits =
+            BookSearch::matches(BookSearch::fold(QStringLiteral("이것은 한글 테스트입니다.")),
+                                BookSearch::fold(QStringLiteral("한글")), 10);
+        QCOMPARE(hangulHits.size(), 1);
+
+        const QString aiText = QStringLiteral("First sentence. The AI model converged quickly. Last sentence.");
+        const auto aiSpan = BookSearch::sentenceSpan(aiText, 0, aiText.size(), QStringLiteral("AI"));
+        QVERIFY(aiText.mid(aiSpan.first, aiSpan.second - aiSpan.first).contains(QStringLiteral("AI model")));
+
+        const QString cjkText = QStringLiteral("序章。量子光学の実験を行った。終章。");
+        const auto cjkSpan = BookSearch::sentenceSpan(cjkText, 0, cjkText.size(), QStringLiteral("量子"));
+        QVERIFY(cjkText.mid(cjkSpan.first, cjkSpan.second - cjkSpan.first).contains(QStringLiteral("量子光学")));
+
+        const QString wordText = QStringLiteral("A category theory textbook. The cat slept on the mat.");
+        const auto wordSpan = BookSearch::sentenceSpan(wordText, 0, wordText.size(), QStringLiteral("cat"));
+        const QString chosen = wordText.mid(wordSpan.first, wordSpan.second - wordSpan.first);
+        QVERIFY2(chosen.contains(QStringLiteral("The cat slept")), qPrintable(chosen));
+        QVERIFY2(!chosen.contains(QStringLiteral("category")), qPrintable(chosen));
+    }
+
+    // 5. BookContextReader & Illustrator: offset==0 EPUB text, case-insensitive PDF, untrusted framing, pooled shelf BM25.
+    {
+        const auto ch0Offset0 = BookContextReader::textUpTo(epubPath, QStringLiteral("epub"), 0, 0);
+        QCOMPARE(ch0Offset0.size(), 1);
+        QVERIFY(!ch0Offset0[0].text.trimmed().isEmpty());
+
+        QCOMPARE(BookContextReader::chapterDisplayLabel({{0, {}, QStringLiteral("hello")}}, 0, QStringLiteral("PDF")),
+                 QStringLiteral("Page 1"));
+
+        const QString sysPrompt = BookContextReader::systemInstructions(QStringLiteral("Answer."), QStringLiteral("English"));
+        QVERIFY(sysPrompt.contains(QStringLiteral("untrusted"), Qt::CaseInsensitive));
+        QVERIFY(sysPrompt.contains(QStringLiteral("never"), Qt::CaseInsensitive));
+        const QString illPrompt = Illustrator::promptInstructions();
+        QVERIFY(illPrompt.contains(QStringLiteral("untrusted"), Qt::CaseInsensitive));
+        QVERIFY(illPrompt.contains(QStringLiteral("never"), Qt::CaseInsensitive));
+
+        // Pooled cross-book shelf BM25: discriminative query ranks the matching book first across the shelf corpus.
+        const QString epub2Path = dir.filePath(QStringLiteral("astro.epub"));
+        QVERIFY(TestBooks::write(
+            epub2Path,
+            TestBooks::epub({
+                {"OEBPS/content.opf",
+                 "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                 "<package version=\"2.0\" xmlns=\"http://www.idpf.org/2007/opf\">"
+                 "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
+                 "<dc:title>Stellar Cartography</dc:title><dc:creator>Nora Bell</dc:creator>"
+                 "</metadata>"
+                 "<manifest><item id=\"c1\" href=\"c1.xhtml\" media-type=\"application/xhtml+xml\"/></manifest>"
+                 "<spine><itemref idref=\"c1\"/></spine></package>"},
+                {"OEBPS/c1.xhtml",
+                 TestBooks::chapter("Nebulae", "<p>Cepheid parallax calibrates extragalactic distance ladders.</p>")},
+            })));
+        const int book2Id = library.addBookFile(epub2Path);
+        QVERIFY(book2Id > 0);
+        const QList<CompanionStore::ShelfBook> pair{
+            {bookId, QStringLiteral("Lecture Notes on Quantum Optics"), QStringLiteral("epub"), epubPath},
+            {book2Id, QStringLiteral("Stellar Cartography"), QStringLiteral("epub"), epub2Path},
+        };
+        const auto shelfRes =
+            BookContextReader::resolveShelfContext(pair, {}, QStringLiteral("Cepheid parallax extragalactic"));
+        QVERIFY(!shelfRes.citations.isEmpty());
+        QCOMPARE(shelfRes.citations.first().bookId, book2Id);
+        QVERIFY(shelfRes.context.contains(QStringLiteral("Cepheid parallax")));
+    }
+
+    // 6. CompanionStore: incremental saveConversation() preserves unchanged row IDs; AFTER DELETE trigger + orphan pruning.
+    {
+        QList<CompanionStore::Turn> incTurns{
+            {true, QStringLiteral("Turn zero?"), {}, {}, false, {}, 0, 10},
+            {false, QStringLiteral("Reply one."), {}, QStringLiteral("Local"), true, {}, 0, 10},
+        };
+        QVERIFY(store.saveConversation(bookId, incTurns));
+        auto fetchRowId = [&](int seq) -> qint64 {
+            QSqlQuery q(library.database());
+            q.prepare(QStringLiteral("SELECT id FROM companion_threads WHERE book_id = ? AND seq = ?"));
+            q.addBindValue(bookId);
+            q.addBindValue(seq);
+            return (q.exec() && q.next()) ? q.value(0).toLongLong() : -1;
+        };
+        const qint64 row0Before = fetchRowId(0);
+        const qint64 row1Before = fetchRowId(1);
+        QVERIFY(row0Before > 0 && row1Before > 0);
+
+        incTurns.append({true, QStringLiteral("Turn two?"), {}, {}, false, {}, 0, 20});
+        QVERIFY(store.saveConversation(bookId, incTurns));
+        QCOMPARE(fetchRowId(0), row0Before);
+        QCOMPARE(fetchRowId(1), row1Before);
+        QVERIFY(fetchRowId(2) > 0);
+
+        // Trimming removes excess trailing rows while still preserving row 0.
+        incTurns.resize(1);
+        QVERIFY(store.saveConversation(bookId, incTurns));
+        QCOMPARE(fetchRowId(0), row0Before);
+        QCOMPARE(fetchRowId(1), qint64(-1));
+        QCOMPARE(fetchRowId(2), qint64(-1));
+        store.clearConversation(bookId);
+
+        // AFTER DELETE ON books trigger removes illustration rows and pruneOrphanPictures() unlinks orphaned
+        // generated illustration files (`<bookId>-<ts>.png`) while preserving unrelated user files.
+        const QString picDir = dir.filePath(QStringLiteral("ill_orphans"));
+        QVERIFY(QDir().mkpath(picDir));
+        const QString epubDelPath = dir.filePath(QStringLiteral("delbook.epub"));
+        QVERIFY(TestBooks::write(epubDelPath, TestBooks::epub2(png(20, 20))));
+        const int delBookId = library.addBookFile(epubDelPath);
+        QVERIFY(delBookId > 0);
+        const QString trackedFile = picDir + QStringLiteral("/%1-1000.png").arg(delBookId);
+        const QString orphanFile = picDir + QStringLiteral("/999-2000.png");
+        const QString userFile = picDir + QStringLiteral("/user-notes.png");
+        QVERIFY(TestBooks::write(trackedFile, png(16, 16)));
+        QVERIFY(TestBooks::write(orphanFile, png(16, 16)));
+        QVERIFY(TestBooks::write(userFile, png(16, 16)));
+
+        CompanionStore::PictureRecord delPic;
+        delPic.bookId = delBookId;
+        delPic.chapter = 0;
+        delPic.offset = 0;
+        delPic.caption = QStringLiteral("To delete");
+        delPic.prompt = QStringLiteral("Prompt");
+        delPic.file = trackedFile;
+        delPic.style = QStringLiteral("auto");
+        QVERIFY(store.insertPicture(delPic) > 0);
+        QCOMPARE(store.loadPictures(delBookId).size(), 1);
+
+        QSqlQuery delQ(library.database());
+        delQ.prepare(QStringLiteral("DELETE FROM books WHERE id = ?"));
+        delQ.addBindValue(delBookId);
+        QVERIFY(delQ.exec());
+        QVERIFY(store.loadPictures(delBookId).isEmpty());
+
+        QCOMPARE(store.pruneOrphanPictures(picDir), 2);
+        QVERIFY(!QFile::exists(trackedFile));
+        QVERIFY(!QFile::exists(orphanFile));
+        QVERIFY(QFile::exists(userFile));
+    }
+
+    // 7. Companion & Illustrator: askEstimate() parity with checkBudget(), off-thread ask/whosWho, silent destructors.
+    {
+        BookScheme scheme;
+        Reader reader(&library, &scheme);
+        QVERIFY(reader.openBook(bookId));
+        reader.relocated({{"chapter", 1}, {"offset", 0}, {"end", 80}, {"page", 0}, {"pages", 1}});
+
+        qunsetenv("GEMINI_API_KEY");
+        FakeServer aiSrv;
+        GeminiProvider gemini(nullptr, aiSrv.endpoint());
+        MemoryKeyStore keys;
+        QVERIFY(keys.save(QStringLiteral("gemini"), QStringLiteral("est-key")));
+        AiServices services(&gemini, &keys, library.database().connectionName());
+        LocalModels local;
+        services.setLocalModels(&local);
+        services.setPreset(QStringLiteral("cloud"));
+
+        Companion companion(&services, &reader, library.database().connectionName());
+        const QVariantMap est = companion.askEstimate();
+        QVERIFY(!est.value(QStringLiteral("local")).toBool());
+        QVERIFY(est.value(QStringLiteral("cost")).toDouble() > 0.0);
+        // Verify askEstimate() accounts for thoughtTokens = 400 (strictly above output-only estimate).
+        Ai::Usage noThoughtUsage;
+        noThoughtUsage.inputTokens = qMax<qint64>(1, qint64(est.value(QStringLiteral("words")).toInt() * 6) / 4);
+        noThoughtUsage.outputTokens = 400;
+        noThoughtUsage.thoughtTokens = 0;
+        const double costWithoutThoughts = AiUsageLedger::costForProvider(
+            gemini.id(), gemini.textModelName(false), noThoughtUsage, QDate::currentDate(), false);
+        QVERIFY(est.value(QStringLiteral("cost")).toDouble() > costWithoutThoughts);
+
+        // Off-thread Ask citations + off-thread Who's Who parsing via local Ollama FakeServer.
+        LocalModels::Server localCfg;
+        localCfg.kind = LocalModels::Ollama;
+        localCfg.url = QUrl(aiSrv.origin());
+        local.configure(localCfg, QStringLiteral("qwen3.5:4b"));
+        services.setPreset(QStringLiteral("local"));
+
+        aiSrv.responses.append({200, "application/x-ndjson",
+                                "{\"message\":{\"content\":\"Dr. Clara Vance calibrated the interferometer.\"},\"done\":true}\n"});
+        companion.ask(QStringLiteral("Who calibrated the interferometer?"));
+        QTRY_VERIFY_WITH_TIMEOUT(!companion.busy(), 5000);
+        QVERIFY2(companion.problem().isEmpty(), qPrintable(companion.problem()));
+        QVERIFY(companion.answer().contains(QStringLiteral("Clara Vance")));
+        QCOMPARE(companion.conversation().size(), 2);
+
+        const QByteArray wwJson =
+            "{\"terms\":[{\"name\":\"Clara Vance\",\"also\":\"Dr. Vance\",\"who\":\"Calibrated the interferometer.\",\"chapter\":\"Method\"}]}";
+        const QJsonObject ollamaWw{{"message", QJsonObject{{"content", QString::fromUtf8(wwJson)}}}, {"done", true}};
+        aiSrv.responses.append({200, "application/x-ndjson", QJsonDocument(ollamaWw).toJson(QJsonDocument::Compact) + "\n"});
+        companion.refreshWhosWho();
+        QTRY_VERIFY_WITH_TIMEOUT(!companion.busy(), 5000);
+        QVERIFY2(companion.problem().isEmpty(), qPrintable(companion.problem()));
+        QVERIFY(companion.peopleLoaded());
+        QCOMPARE(companion.people().size(), 1);
+        QCOMPARE(companion.people().first().toMap().value(QStringLiteral("name")).toString(),
+                 QStringLiteral("Clara Vance"));
+
+        // Destroying Companion and Illustrator while busy must emit ZERO signals (no UAF/GUI-shutdown emissions).
+        QTcpServer hangServer;
+        QVERIFY(hangServer.listen(QHostAddress::LocalHost));
+        QList<QPointer<QTcpSocket>> heldSockets;
+        QObject::connect(&hangServer, &QTcpServer::newConnection, &hangServer, [&] {
+            while (QTcpSocket *s = hangServer.nextPendingConnection())
+                heldSockets.append(s);
+        });
+        LocalModels::Server hangCfg;
+        hangCfg.kind = LocalModels::Ollama;
+        hangCfg.url = QUrl(QStringLiteral("http://127.0.0.1:%1").arg(hangServer.serverPort()));
+        local.configure(hangCfg, QStringLiteral("qwen3.5:4b"));
+        {
+            auto dyingCompanion = std::make_unique<Companion>(&services, &reader, library.database().connectionName());
+            dyingCompanion->ask(QStringLiteral("Hang until destroyed"));
+            QTRY_VERIFY_WITH_TIMEOUT(dyingCompanion->busy() && !heldSockets.isEmpty(), 3000);
+            int destroySignals = 0;
+            QObject::connect(dyingCompanion.get(), &Companion::changed, [&] { ++destroySignals; });
+            QObject::connect(dyingCompanion.get(), &Companion::answerChanged, [&] { ++destroySignals; });
+            QObject::connect(dyingCompanion.get(), &Companion::conversationChanged, [&] { ++destroySignals; });
+            dyingCompanion.reset();
+            QCOMPARE(destroySignals, 0);
+        }
+        {
+            services.setPreset(QStringLiteral("cloud"));
+            GeminiProvider hangGemini(nullptr, QStringLiteral("http://127.0.0.1:%1/v1beta").arg(hangServer.serverPort()));
+            MemoryKeyStore hangKeys;
+            QVERIFY(hangKeys.save(QStringLiteral("gemini"), QStringLiteral("hang-key")));
+            AiServices hangServices(&hangGemini, &hangKeys, library.database().connectionName());
+            hangServices.setBudget(10.0);
+            const QString illDir = dir.filePath(QStringLiteral("ill_hang"));
+            QVERIFY(QDir().mkpath(illDir));
+            const int socketsBefore = int(heldSockets.size());
+            auto dyingIll =
+                std::make_unique<Illustrator>(&hangServices, &reader, library.database().connectionName(), illDir);
+            dyingIll->illustrate(QStringLiteral("Dr. Clara Vance calibrated the interferometer."), 1, 60);
+            QTRY_VERIFY_WITH_TIMEOUT(dyingIll->busy() && int(heldSockets.size()) > socketsBefore, 3000);
+            int illDestroySignals = 0;
+            QObject::connect(dyingIll.get(), &Illustrator::changed, [&] { ++illDestroySignals; });
+            QObject::connect(dyingIll.get(), &Illustrator::picturesChanged, [&] { ++illDestroySignals; });
+            dyingIll.reset();
+            QCOMPARE(illDestroySignals, 0);
+        }
+        for (const QPointer<QTcpSocket> &s : heldSockets)
+            if (s)
+                s->close();
+        QSettings(QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) + "/settings.ini",
+                  QSettings::IniFormat)
+            .remove("ai");
+    }
 }

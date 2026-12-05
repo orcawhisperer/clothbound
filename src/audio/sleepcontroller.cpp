@@ -169,10 +169,12 @@ void SleepController::finish() {
     }
     if (m_preFadeVolume < 0.0 && m_player)
         m_preFadeVolume = m_player->volume();
-    if (m_player)
-        m_player->setVolume(0.0);
+    // Mark pausedRestore BEFORE setting volume to 0.0 so MPRIS suppresses the
+    // sleep-expiry volume drop while keeping the pre-fade volume advertised.
     m_fading = false;
     m_pausedRestore = true;
+    if (m_player)
+        m_player->setVolume(0.0);
     if (m_callbacks.onPauseForSleep)
         m_callbacks.onPauseForSleep();
     else if (m_player)

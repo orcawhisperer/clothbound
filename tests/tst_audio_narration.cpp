@@ -47,13 +47,18 @@
 #include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QThread>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QtConcurrent>
+#include <QtEndian>
 #include <QtTest>
 #include <atomic>
 #include <cmath>
 #include <limits>
 #include <random>
+#include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
 
 namespace {
 
@@ -414,7 +419,8 @@ void ClothboundTests::voicePacksInstallFromTheNetwork() {
     VoicePacks packs(root, nullptr, "aarch64",
                      packsManifest(server.endpoint(), sha(engine), sha(thorsten), engine.size(), thorsten.size()));
     QDir().mkpath(root + "/.downloads");
-    write(root + "/.downloads/thorsten.tar.bz2.part", thorsten.left(half));
+    const QString thorstenArchive = root + "/.downloads/" + QString::fromLatin1(sha(thorsten)) + ".tar.bz2";
+    write(thorstenArchive + ".part", thorsten.left(half));
 
     QSignalSpy ready(&packs, &VoicePacks::ready);
     packs.installVoice("builtin:piper:de_DE-thorsten-high");
@@ -426,7 +432,7 @@ void ClothboundTests::voicePacksInstallFromTheNetwork() {
     QVERIFY(QFile::exists(root + "/vits-piper-de_DE-thorsten-high/lib/de_DE-thorsten-high.onnx"));
     QVERIFY(packs.model("builtin:piper:de_DE-thorsten-high"));
     QCOMPARE(server.requests[1].headers.value("range"), QByteArray("bytes=") + QByteArray::number(half) + "-");
-    QVERIFY(!QFile::exists(root + "/.downloads/thorsten.tar.bz2"));
+    QVERIFY(!QFile::exists(thorstenArchive));
     QCOMPARE(packs.installedPacks().size(), 2);
 
     // Removing takes the files away.
@@ -442,6 +448,197 @@ void ClothboundTests::voicePacksInstallFromTheNetwork() {
     QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, 10000);
     QVERIFY(failed[0][0].toString().contains("checksum"));
     QVERIFY(!packs.model("builtin:piper:de_DE-thorsten-high"));
+
+    // --- Wave 4 VoicePacks security & lifecycle regressions ---
+    // 1. Streamed .part size cap (pack.size + 64 KiB): reject both oversized Content-Length
+    //    and chunked streams without Content-Length before finished.
+    {
+        QTcpServer oversizedServer;
+        QVERIFY(oversizedServer.listen(QHostAddress::LocalHost));
+        QObject::connect(&oversizedServer, &QTcpServer::newConnection, &oversizedServer, [&] {
+            while (QTcpSocket *sock = oversizedServer.nextPendingConnection()) {
+                auto buf = std::make_shared<QByteArray>();
+                auto replied = std::make_shared<bool>(false);
+                QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, buf, replied] {
+                    if (*replied)
+                        return;
+                    *buf += sock->readAll();
+                    if (!buf->contains("\r\n\r\n"))
+                        return;
+                    *replied = true;
+                    // Stream > pack.size + 64 KiB without Content-Length so readyRead cap must fire.
+                    sock->write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n");
+                    const QByteArray block(32768, 'Z');
+                    for (int k = 0; k < 6; ++k)
+                        sock->write(block);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                });
+                QObject::connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+            }
+        });
+        const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(oversizedServer.serverPort());
+        const QString capRoot = dir.filePath(QStringLiteral("voices-cap"));
+        fakeInstall(capRoot, QStringLiteral("engine-arm"));
+        VoicePacks capPacks(capRoot, nullptr, QStringLiteral("aarch64"),
+                            packsManifest(baseUrl, sha(engine), sha(thorsten), engine.size(), 1024));
+        QSignalSpy capFailed(&capPacks, &VoicePacks::failed);
+        capPacks.installVoice(QStringLiteral("builtin:piper:de_DE-thorsten-high"));
+        QTRY_VERIFY_WITH_TIMEOUT(capFailed.count() >= 1, 10000);
+        QVERIFY(!capPacks.busy());
+        QVERIFY(!capPacks.model(QStringLiteral("builtin:piper:de_DE-thorsten-high")));
+        const QString partPath =
+            capRoot + QStringLiteral("/.downloads/") + QString::fromLatin1(sha(thorsten)) + QStringLiteral(".tar.bz2.part");
+        if (QFileInfo::exists(partPath))
+            QVERIFY(QFileInfo(partPath).size() <= 1024 + 64 * 1024);
+    }
+
+    // 2. Escaping symlink inside a valid-checksum archive is rejected post-extract before rename.
+    {
+        const QString evilSrc = dir.filePath(QStringLiteral("evil-src/vits-piper-de_DE-thorsten-high"));
+        QVERIFY(QDir().mkpath(evilSrc));
+        write(evilSrc + QStringLiteral("/de_DE-thorsten-high.onnx"), "ok");
+        QCOMPARE(::symlink("../../../etc/passwd",
+                           QFile::encodeName(evilSrc + QStringLiteral("/escape.link")).constData()),
+                 0);
+        const QString evilTarPath = dir.filePath(QStringLiteral("evil-symlink.tar.bz2"));
+        QProcess tar;
+        tar.start(QStringLiteral("tar"),
+                  {QStringLiteral("-cjf"), evilTarPath, QStringLiteral("-C"), dir.filePath(QStringLiteral("evil-src")),
+                   QStringLiteral("vits-piper-de_DE-thorsten-high")});
+        QVERIFY(tar.waitForFinished(10000));
+        QCOMPARE(tar.exitCode(), 0);
+        QFile evilFile(evilTarPath);
+        QVERIFY(evilFile.open(QIODevice::ReadOnly));
+        const QByteArray evilBytes = evilFile.readAll();
+        QVERIFY(!evilBytes.isEmpty());
+
+        FakeServer evilServer;
+        evilServer.responses = {{200, "application/octet-stream", evilBytes}};
+        const QString symRoot = dir.filePath(QStringLiteral("voices-symlink"));
+        fakeInstall(symRoot, QStringLiteral("engine-arm"));
+        VoicePacks symPacks(symRoot, nullptr, QStringLiteral("aarch64"),
+                            packsManifest(evilServer.endpoint(), sha(engine), sha(evilBytes), engine.size(),
+                                          evilBytes.size()));
+        QSignalSpy symFailed(&symPacks, &VoicePacks::failed);
+        symPacks.installVoice(QStringLiteral("builtin:piper:de_DE-thorsten-high"));
+        QTRY_VERIFY_WITH_TIMEOUT(symFailed.count() >= 1, 10000);
+        QVERIFY(!symPacks.busy());
+        QVERIFY(!symPacks.isInstalled(QStringLiteral("piper:de_DE-thorsten-high")));
+        QVERIFY(!QFileInfo::exists(symRoot + QStringLiteral("/vits-piper-de_DE-thorsten-high")));
+    }
+
+    // 3. Manifest validation rejects traversal pack.dir, non-HTTP(S) schemes, and remote non-HTTPS downloads.
+    {
+        const QByteArray badManifest = QJsonDocument(QJsonObject{
+            {QStringLiteral("engine"), QJsonObject{
+                {QStringLiteral("version"), QStringLiteral("1.13.8")},
+                {QStringLiteral("aarch64"), QJsonObject{
+                    {QStringLiteral("url"), QStringLiteral("https://example.test/engine.tar.bz2")},
+                    {QStringLiteral("size"), 10},
+                    {QStringLiteral("sha256"), QStringLiteral("00")},
+                    {QStringLiteral("dir"), QStringLiteral("engine-arm")},
+                }},
+            }},
+            {QStringLiteral("kokoro"), QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("kokoro-v1.0")},
+                {QStringLiteral("title"), QStringLiteral("Kokoro")},
+                {QStringLiteral("variants"), QJsonObject{
+                    {QStringLiteral("aarch64"), QJsonObject{
+                        {QStringLiteral("dir"), QStringLiteral("../escape")},
+                        {QStringLiteral("url"), QStringLiteral("https://example.test/k.tar.bz2")},
+                        {QStringLiteral("size"), 10},
+                        {QStringLiteral("sha256"), QStringLiteral("11")},
+                        {QStringLiteral("model"), QStringLiteral("model.onnx")},
+                    }},
+                }},
+            }},
+            {QStringLiteral("piper"), QJsonObject{
+                {QStringLiteral("license"), QStringLiteral("MIT")},
+                {QStringLiteral("voices"), QJsonArray{
+                    QJsonObject{
+                        {QStringLiteral("id"), QStringLiteral("bad-dir")},
+                        {QStringLiteral("name"), QStringLiteral("Bad Dir")},
+                        {QStringLiteral("language"), QStringLiteral("en-US")},
+                        {QStringLiteral("dir"), QStringLiteral("a/b")},
+                        {QStringLiteral("url"), QStringLiteral("https://example.test/p1.tar.bz2")},
+                        {QStringLiteral("size"), 10},
+                        {QStringLiteral("sha256"), QStringLiteral("22")},
+                        {QStringLiteral("model"), QStringLiteral("m.onnx")},
+                    },
+                    QJsonObject{
+                        {QStringLiteral("id"), QStringLiteral("bad-scheme")},
+                        {QStringLiteral("name"), QStringLiteral("Bad Scheme")},
+                        {QStringLiteral("language"), QStringLiteral("en-US")},
+                        {QStringLiteral("dir"), QStringLiteral("clean-dir")},
+                        {QStringLiteral("url"), QStringLiteral("file:///etc/passwd")},
+                        {QStringLiteral("size"), 10},
+                        {QStringLiteral("sha256"), QStringLiteral("33")},
+                        {QStringLiteral("model"), QStringLiteral("m.onnx")},
+                    },
+                    QJsonObject{
+                        {QStringLiteral("id"), QStringLiteral("remote-http")},
+                        {QStringLiteral("name"), QStringLiteral("Remote Http")},
+                        {QStringLiteral("language"), QStringLiteral("en-US")},
+                        {QStringLiteral("dir"), QStringLiteral("clean-http")},
+                        {QStringLiteral("url"), QStringLiteral("http://evil.example/p3.tar.bz2")},
+                        {QStringLiteral("size"), 10},
+                        {QStringLiteral("sha256"), QStringLiteral("44")},
+                        {QStringLiteral("model"), QStringLiteral("m.onnx")},
+                    },
+                }},
+            }},
+        }).toJson();
+        const QString valRoot = dir.filePath(QStringLiteral("voices-val"));
+        fakeInstall(valRoot, QStringLiteral("engine-arm"));
+        VoicePacks valPacks(valRoot, nullptr, QStringLiteral("aarch64"), badManifest);
+        QVERIFY(!valPacks.pack(QStringLiteral("kokoro-v1.0")).has_value());
+        QVERIFY(!valPacks.pack(QStringLiteral("piper:bad-dir")).has_value());
+        QVERIFY(!valPacks.pack(QStringLiteral("piper:bad-scheme")).has_value());
+        QVERIFY(valPacks.pack(QStringLiteral("piper:remote-http")).has_value());
+        QSignalSpy httpFail(&valPacks, &VoicePacks::failed);
+        valPacks.installPack(QStringLiteral("piper:remote-http"));
+        QCOMPARE(httpFail.count(), 1);
+        QVERIFY(!valPacks.busy());
+    }
+
+    // 4. cancel() resets batch progress counters cleanly to 0.0.
+    {
+        QTcpServer holdServer;
+        QVERIFY(holdServer.listen(QHostAddress::LocalHost));
+        QList<QPointer<QTcpSocket>> held;
+        QObject::connect(&holdServer, &QTcpServer::newConnection, &holdServer, [&] {
+            while (QTcpSocket *sock = holdServer.nextPendingConnection()) {
+                held.append(sock);
+                auto buf = std::make_shared<QByteArray>();
+                auto replied = std::make_shared<bool>(false);
+                QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, buf, replied] {
+                    if (*replied)
+                        return;
+                    *buf += sock->readAll();
+                    if (!buf->contains("\r\n\r\n"))
+                        return;
+                    *replied = true;
+                    sock->write("HTTP/1.1 200 OK\r\nContent-Length: 10000\r\n\r\n");
+                    sock->write(QByteArray(2500, 'A'));
+                    sock->flush();
+                });
+            }
+        });
+        const QString holdUrl = QStringLiteral("http://127.0.0.1:%1").arg(holdServer.serverPort());
+        const QString cRoot = dir.filePath(QStringLiteral("voices-cancel"));
+        fakeInstall(cRoot, QStringLiteral("engine-arm"));
+        VoicePacks cPacks(cRoot, nullptr, QStringLiteral("aarch64"),
+                          packsManifest(holdUrl, sha(engine), sha(thorsten), engine.size(), 10000));
+        cPacks.installVoice(QStringLiteral("builtin:piper:de_DE-thorsten-high"));
+        QTRY_VERIFY_WITH_TIMEOUT(cPacks.progress() > 0.05, 5000);
+        cPacks.cancel();
+        QVERIFY(!cPacks.busy());
+        QCOMPARE(cPacks.progress(), 0.0);
+        for (const QPointer<QTcpSocket> &s : held)
+            if (s)
+                s->abort();
+    }
 }
 
 void ClothboundTests::resamplingKeepsPitchAndLength() {
@@ -522,6 +719,64 @@ void ClothboundTests::builtinVoicesSpeakASentenceAtATime() {
     // Its pace here is kept.
     local.noteSpeed(packs.model("builtin:kokoro:bm_george")->key, 3.0);
     QCOMPARE(local.speedOf("builtin:kokoro:bm_george"), 3.0);
+
+    // Wave 1: LocalSpeech::unloadEngine() executes synchronously before VoicePacks::remove()
+    // renames/deletes ONNX/WAV files, and SherpaOnnx C ABI structs remain standard-layout.
+    static_assert(std::is_standard_layout_v<SherpaOnnx::OfflineTtsConfig>);
+    static_assert(std::is_trivially_copyable_v<SherpaOnnx::OfflineTtsConfig>);
+    static_assert(std::is_standard_layout_v<SherpaOnnx::GenerationConfig>);
+    {
+        const QString rmRoot = dir.filePath(QStringLiteral("voices-sync-unload"));
+        VoicePacks rmPacks(rmRoot, nullptr, QStringLiteral("aarch64"), packsManifest(QStringLiteral("http://x")));
+        fakeInstall(rmRoot, QStringLiteral("engine-arm"));
+        fakeInstall(rmRoot, QStringLiteral("kokoro-fp32"));
+        const QString kokoroDir = rmRoot + QStringLiteral("/kokoro-fp32");
+        QVERIFY(QFileInfo::exists(kokoroDir));
+
+        auto unloaded = std::make_shared<std::atomic_bool>(false);
+        auto dirExistedDuringUnload = std::make_shared<std::atomic_bool>(false);
+        auto destroyed = std::make_shared<std::atomic_bool>(false);
+
+        class UnloadProbeEngine : public TtsEngine {
+        public:
+            UnloadProbeEngine(QString path, std::shared_ptr<std::atomic_bool> u,
+                              std::shared_ptr<std::atomic_bool> existed, std::shared_ptr<std::atomic_bool> d)
+                : m_path(std::move(path)), m_unloaded(std::move(u)), m_existed(std::move(existed)),
+                  m_destroyed(std::move(d)) {}
+            ~UnloadProbeEngine() override { m_destroyed->store(true, std::memory_order_release); }
+            QString prepare(const VoicePacks::Model &) override { return {}; }
+            int sampleRate() const override { return 24000; }
+            QVector<float> speak(const QString &, int, const std::atomic_bool &) override {
+                return QVector<float>(2400, 0.05f);
+            }
+            void unload() override {
+                m_existed->store(QFileInfo::exists(m_path), std::memory_order_release);
+                m_unloaded->store(true, std::memory_order_release);
+            }
+            QString m_path;
+            std::shared_ptr<std::atomic_bool> m_unloaded;
+            std::shared_ptr<std::atomic_bool> m_existed;
+            std::shared_ptr<std::atomic_bool> m_destroyed;
+        };
+
+        LocalSpeech rmLocal(&rmPacks, nullptr, [=](const QString &) {
+            return std::make_unique<UnloadProbeEngine>(kokoroDir, unloaded, dirExistedDuringUnload, destroyed);
+        });
+        Ai::SpeechRequest req;
+        req.voice = QStringLiteral("builtin:kokoro:bm_george");
+        req.sentences = {QStringLiteral("Load model first.")};
+        Ai::Reply *prepReply = rmLocal.synthesize(req);
+        QTRY_VERIFY_WITH_TIMEOUT(prepReply->isFinished(), 5000);
+        QVERIFY(!unloaded->load(std::memory_order_acquire));
+
+        // VoicePacks::remove() emits aboutToRemove -> LocalSpeech::unloadEngine() synchronously
+        // BEFORE renaming/unlinking kokoro-fp32.
+        rmPacks.remove(QStringLiteral("kokoro-v1.0"));
+        QVERIFY(unloaded->load(std::memory_order_acquire));
+        QVERIFY(destroyed->load(std::memory_order_acquire));
+        QVERIFY(dirExistedDuringUnload->load(std::memory_order_acquire));
+        QVERIFY(!QFileInfo::exists(kokoroDir));
+    }
 }
 
 void ClothboundTests::studioVoicesSpeak() {
@@ -877,6 +1132,162 @@ void ClothboundTests::narrationNullProviderRecutAndChapterEndSleepCancel() {
     QVERIFY(narration.m_clips[1].queued && narration.m_player->hasTrack(narration.m_clips[1].id));
     QVERIFY(!narration.buffering());
     narration.stop();
+
+    // 4. Stale AudioCache::decode callback is rejected when clip.key changes mid-decode
+    //    (e.g. cloud->local voice fallback races an in-flight decode).
+    {
+        const QString oldWav = dir.filePath(QStringLiteral("stale-clip.wav"));
+        QByteArray pcm(2400 * 2, '\x2a');
+        write(oldWav, Speech::wav(pcm, 24000));
+        narration.start(0, 0);
+        narration.addBlocks(0, R"([{"start":0,"end":21,"text":"Chapter one sentence.","kind":"text"}])");
+        QTRY_VERIFY_WITH_TIMEOUT(!narration.m_clips.isEmpty() &&
+                                     narration.m_clips[0].state == Narration::Clip::Complete,
+                                 5000);
+        narration.m_clips[0].state = Narration::Clip::Waiting;
+        narration.m_clips[0].pcm.clear();
+        narration.m_clips[0].samples = 0;
+        narration.m_clips[0].key = QStringLiteral("cloud-key-old");
+        narration.decode(0, oldWav);
+        QCOMPARE(narration.m_clips[0].state, Narration::Clip::Working);
+        // Simulate mid-decode fallback switching clip.key before the async WAV decode completes.
+        narration.m_clips[0].key = QStringLiteral("local-key-new");
+        QTest::qWait(150);
+        QCoreApplication::processEvents();
+        QVERIFY(narration.m_clips[0].pcm.isEmpty());
+        QVERIFY(narration.m_clips[0].state != Narration::Clip::Complete);
+        narration.stop();
+    }
+
+    // 5. Dynamic non-24 kHz TTS stream (16 kHz) is resampled to 24 kHz and boundaries rescaled.
+    {
+        struct Stream16kReply : public Ai::Reply {
+            explicit Stream16kReply(QObject *parent = nullptr) : Ai::Reply(parent) { m_sampleRate = 16000; }
+            void abort() override { finish({Ai::Error::Cancelled, QStringLiteral("Cancelled.")}); }
+            void emitChunk(const QByteArray &pcm, qint64 boundary) {
+                m_boundaries.append(boundary);
+                addAudio(pcm);
+            }
+            void done() { finish(); }
+        };
+        struct Stream16kProvider : public Ai::Provider, public Ai::SpeechSynthesizer {
+            explicit Stream16kProvider(QObject *parent = nullptr) : Ai::Provider(parent) {}
+            QPointer<Stream16kReply> lastReply;
+            QString id() const override { return QStringLiteral("stream16k"); }
+            QString name() const override { return QStringLiteral("Stream16k"); }
+            QString privacyNote() const override { return {}; }
+            bool isLocal() const override { return true; }
+            bool needsKey() const override { return false; }
+            void setKey(const QString &) override {}
+            bool hasKey() const override { return true; }
+            Ai::Reply *check() override { return new Stream16kReply(this); }
+            Ai::SpeechSynthesizer *speech() override { return this; }
+            bool supportsStreaming() const override { return true; }
+            Ai::Reply *synthesize(const Ai::SpeechRequest &) override {
+                auto *r = new Stream16kReply(this);
+                lastReply = r;
+                return r;
+            }
+            Ai::Reply *listVoices(const QString &) override { return new Stream16kReply(this); }
+            QString speechModelName(bool) const override { return QStringLiteral("s16"); }
+        };
+
+        Stream16kProvider s16;
+        MemoryKeyStore s16Keys;
+        AiServices s16Services(&s16, &s16Keys, library.database().connectionName());
+        AudioCache s16Cache(dir.filePath(QStringLiteral("audio-s16")), library.database().connectionName());
+        Narration s16Narration(&s16Services, &s16Cache, &reader, &library);
+        s16Narration.m_player->setHeadless(true);
+        s16Narration.setVoice(QStringLiteral("v16"), QStringLiteral("V16"));
+        s16Narration.setPerformance(QStringLiteral("plain"));
+        s16Narration.start(0, 0);
+        s16Narration.addBlocks(0, R"([{"start":0,"end":24,"text":"First part. Second part.","kind":"text"}])");
+        QTRY_VERIFY_WITH_TIMEOUT(s16.lastReply != nullptr, 5000);
+
+        QByteArray chunk1(1600 * 2, '\0');
+        QByteArray chunk2(1600 * 2, '\0');
+        auto *p1 = reinterpret_cast<qint16 *>(chunk1.data());
+        auto *p2 = reinterpret_cast<qint16 *>(chunk2.data());
+        for (int i = 0; i < 1600; ++i) {
+            p1[i] = qint16(5000 * std::sin(2.0 * M_PI * 440.0 * i / 16000.0));
+            p2[i] = qint16(5000 * std::sin(2.0 * M_PI * 440.0 * (1600 + i) / 16000.0));
+        }
+        s16.lastReply->emitChunk(chunk1, 1600);
+        s16.lastReply->emitChunk(chunk2, 3200);
+        s16.lastReply->done();
+        QTRY_VERIFY_WITH_TIMEOUT(!s16Narration.m_clips.isEmpty() &&
+                                     s16Narration.m_clips[0].state == Narration::Clip::Complete,
+                                 5000);
+        // 3200 samples @ 16 kHz -> 4800 samples @ 24 kHz; boundaries [1600, 3200] -> [2400, 4800].
+        QVERIFY2(qAbs(s16Narration.m_clips[0].samples - 4800) <= 12,
+                 qPrintable(QString::number(s16Narration.m_clips[0].samples)));
+        QCOMPARE(s16Narration.m_clips[0].boundaries.size(), 2);
+        QVERIFY(qAbs(s16Narration.m_clips[0].boundaries[0] - 2400) <= 4);
+        QVERIFY(qAbs(s16Narration.m_clips[0].boundaries[1] - 4800) <= 4);
+        s16Narration.stop();
+    }
+
+    // 6. Scene-break pause clip (start == end, pauseMs > 0) is retained across recut().
+    {
+        narration.start(0, 0);
+        narration.addBlocks(0, R"([
+            {"start":0,"end":13,"text":"Opening line.","kind":"text"},
+            {"start":14,"end":19,"text":"* * *","kind":"break"},
+            {"start":20,"end":32,"text":"Second line.","kind":"text"}
+        ])");
+        QTRY_VERIFY_WITH_TIMEOUT(narration.m_clips.size() == 3 &&
+                                     narration.m_clips[0].state == Narration::Clip::Complete,
+                                 5000);
+        QVERIFY(narration.m_clips[1].pauseMs > 0);
+        // Keep only clip 0 as already active/queued so clip 1 (pause) and clip 2 are recut.
+        narration.m_clips[1].queued = false;
+        narration.m_clips[1].state = Narration::Clip::Waiting;
+        narration.m_clips[2].queued = false;
+        narration.m_clips[2].state = Narration::Clip::Waiting;
+        narration.m_queued = 0;
+        narration.recut(0);
+        bool foundPause = false;
+        for (const auto &c : std::as_const(narration.m_clips))
+            if (c.pauseMs > 0)
+                foundPause = true;
+        QVERIFY2(foundPause, "recut() dropped scene-break pause clip");
+        narration.stop();
+    }
+
+    // 7. Old chapters beyond the 2-chapter back-window are pruned as narration advances.
+    {
+        narration.start(0, 0);
+        narration.m_clips.clear();
+        narration.m_loadedChapters.clear();
+        narration.m_requested.clear();
+        for (int ch = 0; ch < 5; ++ch) {
+            Narration::Clip clip;
+            clip.id = narration.m_nextClipId++;
+            clip.chapter = ch;
+            clip.text = QStringLiteral("Chapter %1 text.").arg(ch);
+            clip.sentences = {{0, 20, clip.text}};
+            clip.state = Narration::Clip::Complete;
+            clip.samples = 24000;
+            narration.m_clips.append(clip);
+            narration.m_loadedChapters.insert(ch);
+            narration.m_requested.insert(ch);
+            narration.m_blocks.insert(ch, {block(0, clip.text)});
+        }
+        narration.m_current = 0;
+        narration.m_queued = 4;
+        const int ch4Id = narration.m_clips[4].id;
+        narration.heard(ch4Id, 12000);
+        // Chapters 0 and 1 are older than currentChapter - 2 (4 - 2 = 2) and must be pruned.
+        QCOMPARE(narration.m_clips.size(), 3);
+        QCOMPARE(narration.m_clips.first().chapter, 2);
+        QCOMPARE(narration.m_clips.last().chapter, 4);
+        QCOMPARE(narration.chapter(), 4);
+        QCOMPARE(narration.m_clips[narration.m_current].id, ch4Id);
+        QVERIFY(!narration.m_loadedChapters.contains(0));
+        QVERIFY(!narration.m_loadedChapters.contains(1));
+        QVERIFY(narration.m_loadedChapters.contains(2));
+        narration.stop();
+    }
 }
 
 void ClothboundTests::castIsolatesVoiceFamiliesAcrossNarratorSwitches() {
@@ -1381,6 +1792,101 @@ void ClothboundTests::speechPlayerOffThreadWsolaAndMidPlaybackRateRewind() {
         crossings += (stretched[n] < 0) != (stretched[n + 1] < 0) ? 1 : 0;
     const double hertz = crossings / 2.0 / (double(stretched.size() - 2 * margin) / sr);
     QVERIFY2(std::abs(hertz - 220.0) < 8.0, qPrintable(QString::number(hertz)));
+
+    // --- Wave 2 SpeechPlayer regressions: StreamResampler, WSOLA exit crossfade, NaN guard ---
+    // 1. Stateful StreamResampler 24 kHz -> 44.1 kHz across 4096-sample chunks:
+    //    zero cumulative sample drift and smooth continuity across chunk boundaries (no 170 ms ticks).
+    {
+        constexpr int srcRate = 24000;
+        constexpr int dstRate = 44100;
+        constexpr int nSrc = srcRate * 2;  // 2.0 seconds
+        QByteArray sine24(nSrc * 2, Qt::Uninitialized);
+        auto *s24 = reinterpret_cast<qint16 *>(sine24.data());
+        for (int i = 0; i < nSrc; ++i)
+            s24[i] = qint16(8000 * std::sin(2.0 * M_PI * 440.0 * i / srcRate));
+
+        StreamResampler resampler;
+        resampler.reset(srcRate, dstRate);
+        QByteArray streamed;
+        constexpr int chunkBytes = 4096 * 2;
+        for (int pos = 0; pos < sine24.size(); pos += chunkBytes)
+            streamed += resampler.processPcm16(sine24.mid(pos, chunkBytes));
+        streamed += resampler.flushPcm16();
+
+        const int outSamples = int(streamed.size() / 2);
+        QVERIFY2(std::abs(outSamples - dstRate * 2) <= 4,
+                 qPrintable(QStringLiteral("got=%1 expected=%2").arg(outSamples).arg(dstRate * 2)));
+        // Verify smooth waveform with zero chunk-boundary clicks.
+        // For 440 Hz sine amplitude 8000 at 44.1 kHz, max consecutive delta is ~502.
+        int maxDelta = 0;
+        QVector<qint16> out(outSamples);
+        std::memcpy(out.data(), streamed.constData(), size_t(outSamples) * sizeof(qint16));
+        for (int i = 16; i + 16 < outSamples; ++i)
+            maxDelta = qMax(maxDelta, std::abs(int(out[i]) - int(out[i - 1])));
+        QVERIFY2(maxDelta < 900, qPrintable(QStringLiteral("boundary tick detected: maxDelta=%1").arg(maxDelta)));
+
+        // Also verify stateful downsampling 48 kHz -> 24 kHz across 3000-sample chunks.
+        constexpr int n48 = 48000;
+        QByteArray sine48(n48 * 2, Qt::Uninitialized);
+        auto *s48 = reinterpret_cast<qint16 *>(sine48.data());
+        for (int i = 0; i < n48; ++i)
+            s48[i] = qint16(8000 * std::sin(2.0 * M_PI * 440.0 * i / 48000.0));
+        resampler.reset(48000, 24000);
+        QByteArray down;
+        for (int pos = 0; pos < sine48.size(); pos += 3000 * 2)
+            down += resampler.processPcm16(sine48.mid(pos, 3000 * 2));
+        down += resampler.flushPcm16();
+        QVERIFY(std::abs(int(down.size() / 2) - 24000) <= 6);
+    }
+
+    // 2. WSOLA exit crossfade (non-1.0x -> 1.0x): Stretcher::finishExit blends active overlap tail smoothly.
+    {
+        Stretcher stretcher;
+        QVector<qint16> src(sr);
+        for (int i = 0; i < sr; ++i)
+            src[i] = qint16(10000 * std::sin(2.0 * M_PI * 220.0 * i / sr));
+        QVector<qint16> wsolaOut;
+        QVERIFY(stretcher.process(src.constData(), src.size(), false, 1.5, 4096, wsolaOut));
+        QVERIFY(stretcher.hasActiveTail());
+        QVERIFY(!wsolaOut.isEmpty());
+
+        const qint64 resumeAt = qBound<qint64>(0, stretcher.position(), src.size() - 2048);
+        QVector<qint16> plainOut(src.constData() + resumeAt, src.constData() + resumeAt + 2048);
+        stretcher.finishExit(plainOut, false);
+        QVERIFY(!stretcher.hasActiveTail());
+
+        // Crossfaded exit must join seamlessly with last WSOLA sample without a sharp click.
+        const int seamJump = std::abs(int(plainOut.first()) - int(wsolaOut.last()));
+        QVERIFY2(seamJump < 2500, qPrintable(QStringLiteral("WSOLA exit seam jump=%1").arg(seamJump)));
+    }
+
+    // 3. SpeechPlayer rejects NaN/Inf rate & volume without corrupting state, and setHeadless(true)
+    //    mid-playback transitions cleanly.
+    {
+        SpeechPlayer guarded(sr);
+        guarded.setHeadless(true);
+        guarded.setRate(1.25);
+        guarded.setVolume(0.75);
+        guarded.setRate(std::numeric_limits<double>::quiet_NaN());
+        guarded.setRate(std::numeric_limits<double>::infinity());
+        guarded.setRate(-std::numeric_limits<double>::infinity());
+        guarded.setVolume(std::numeric_limits<double>::quiet_NaN());
+        guarded.setVolume(std::numeric_limits<double>::infinity());
+        {
+            std::unique_lock<std::mutex> lock(guarded.m_mutex);
+            QVERIFY(std::isfinite(guarded.m_rate) && qFuzzyCompare(guarded.m_rate, 1.25));
+            QVERIFY(std::isfinite(guarded.m_volume) && qFuzzyCompare(guarded.m_volume, 0.75));
+        }
+        guarded.addTrack(1);
+        guarded.appendAudio(1, pcm.left(4800));
+        guarded.finishTrack(1);
+        guarded.play();
+        guarded.setHeadless(true);
+        QVERIFY(guarded.isHeadless());
+        guarded.clear();
+        guarded.pause();
+        QVERIFY(!guarded.isPlaying());
+    }
 }
 
 void ClothboundTests::narrationSkipSecondsSleepFadeRestoreAndPendingStart() {
@@ -2041,16 +2547,103 @@ void ClothboundTests::mprisMetadataAndForcedAsserts() {
     player->setVolume(0.6);
     QVERIFY(qFuzzyCompare(player->volume(), 0.6));
 
-    // Per MPRIS2 spec, Rate <= 0 pauses playback.
+    // Wave 1: Reject NaN / +Inf / -Inf on MPRIS, Narration, and SpeechPlayer.
+    const double kNan = std::numeric_limits<double>::quiet_NaN();
+    const double kInf = std::numeric_limits<double>::infinity();
+    player->setRate(kNan);
+    player->setRate(kInf);
+    player->setRate(-kInf);
+    narration.setRate(kNan);
+    narration.setRate(kInf);
+    QVERIFY(std::isfinite(player->rate()) && qFuzzyCompare(player->rate(), 1.25));
+    player->setVolume(kNan);
+    player->setVolume(kInf);
+    player->setVolume(-kInf);
+    narration.setVolume(kNan);
+    QVERIFY(std::isfinite(player->volume()) && qFuzzyCompare(player->volume(), 0.6));
+
+    // Per MPRIS 2.2 spec: negative Rate is a no-op (does NOT pause or change rate); only 0.0 pauses.
+    player->setRate(-1.0);
+    QCOMPARE(mpris.playbackStatus(), QStringLiteral("Playing"));
+    QVERIFY(qFuzzyCompare(player->rate(), 1.25));
     player->setRate(0.0);
     QCOMPARE(mpris.playbackStatus(), QStringLiteral("Paused"));
     player->Play();
     QCOMPARE(mpris.playbackStatus(), QStringLiteral("Playing"));
+
+    // Per MPRIS 2.2 spec: SetPosition > durationUs or < 0 is a no-op.
+    narration.addBlocks(0, R"([{"start":0,"end":12,"text":"Hello MPRIS.","kind":"text"}])");
+    QVERIFY(!narration.m_clips.isEmpty());
+    if (narration.m_clips[0].reply) {
+        QPointer<Ai::Reply> r = narration.m_clips[0].reply;
+        narration.m_clips[0].reply = nullptr;
+        r->abort();
+    }
+    narration.m_clips[0].state = Narration::Clip::Complete;
+    narration.m_clips[0].samples = 24000 * 4;  // 4 seconds
+    narration.invalidateTimeline();
+    const QDBusObjectPath trackId = mpris.metadata().value(QStringLiteral("mpris:trackid")).value<QDBusObjectPath>();
+    QCOMPARE(narration.durationUs(), qint64(4000000));
+    narration.m_currentSample = 24000;  // 1.0 s
+    player->SetPosition(trackId, 999999999LL);
+    QCOMPARE(narration.m_currentSample, qint64(24000));
+    player->SetPosition(trackId, -500000LL);
+    QCOMPARE(narration.m_currentSample, qint64(24000));
+    player->SetPosition(trackId, 2000000LL);
+    QCOMPARE(narration.m_currentSample, qint64(48000));
+
+    // Deduplicate Metadata broadcasts when estimated mpris:length shifts by < 5s during lookahead.
+    mpris.m_metadata = mpris.metadata();
+    mpris.m_status = mpris.playbackStatus();
+    mpris.m_rate = player->rate();
+    mpris.m_volume = player->volume();
+    mpris.m_metadataAnnounceCount = 0;
+    narration.m_clips[0].samples = 24000 * 6;  // +2s shift (< 5s threshold)
+    narration.invalidateTimeline();
+    QVERIFY(!mpris.collectChanges().contains(QStringLiteral("Metadata")));
+    QCOMPARE(mpris.m_metadataAnnounceCount, 0);
+    narration.m_clips[0].samples = 24000 * 14;  // +10s shift (>= 5s threshold)
+    narration.invalidateTimeline();
+    QVERIFY(mpris.collectChanges().contains(QStringLiteral("Metadata")));
+    QCOMPARE(mpris.m_metadataAnnounceCount, 1);
+
+    // Suppress D-Bus volume storms while SleepController is fading volume down.
+    mpris.m_volume = player->volume();
+    mpris.m_volumeAnnounceCount = 0;
+    narration.sleepIn(1);
+    narration.m_sleepAt.startMs(5000);
+    narration.onSleepTick();
+    QVERIFY(narration.sleepVolumeManaged());
+    QVERIFY(!mpris.collectChanges().contains(QStringLiteral("Volume")));
+    QCOMPARE(mpris.m_volumeAnnounceCount, 0);
+    narration.sleepIn(0);
+
     player->Pause();
     QCOMPARE(mpris.playbackStatus(), QStringLiteral("Paused"));
     player->Stop();
     QCOMPARE(mpris.playbackStatus(), QStringLiteral("Stopped"));
     QVERIFY(mpris.metadata().isEmpty());
+
+    // QPointer lifetime guard: destroying Narration before Mpris leaves all methods safe no-ops.
+    {
+        auto transientNarration = std::make_unique<Narration>(&services, &cache, &reader, &library);
+        transientNarration->m_player->setHeadless(true);
+        Mpris danglingMpris(transientNarration.get(), &reader, &library);
+        auto *danglingPlayer = danglingMpris.findChild<MprisPlayer *>();
+        QVERIFY(danglingPlayer != nullptr);
+        transientNarration.reset();
+        QCOMPARE(danglingMpris.playbackStatus(), QStringLiteral("Stopped"));
+        QVERIFY(danglingMpris.metadata().isEmpty());
+        QCOMPARE(danglingPlayer->rate(), 1.0);
+        QCOMPARE(danglingPlayer->volume(), 1.0);
+        danglingPlayer->setRate(1.5);
+        danglingPlayer->setVolume(0.5);
+        danglingPlayer->Play();
+        danglingPlayer->Pause();
+        danglingPlayer->Stop();
+        danglingPlayer->Seek(1000);
+        danglingPlayer->SetPosition(QDBusObjectPath(QStringLiteral("/app/clothbound/book1/chapter0")), 1000);
+    }
 }
 
 void ClothboundTests::fixAudioScopedCastCancelDoesNotDeadlockSecondCaller() {
@@ -2140,6 +2733,115 @@ void ClothboundTests::fixAudioScopedCastCancelDoesNotDeadlockSecondCaller() {
     dlReply->succeed(QStringLiteral("{\"lines\":[{\"block\":0,\"speaker\":\"Mara\",\"gender\":\"female\"}]}"));
     QTRY_VERIFY_WITH_TIMEOUT(download.finished(), 10000);
     QVERIFY2(download.problem().isEmpty(), qPrintable(download.problem()));
+
+    // 3. Wave 3: Synchronous fast-path Cast::ask() (no dialogue) defers via Qt::QueuedConnection
+    //    so Narration::addBlocks() calls requestDirections() BEFORE recut()->pump() runs.
+    {
+        QObject scopeSync;
+        bool ranSync = false;
+        const QList<SpeechBlock> noDialogue{block(0, QStringLiteral("The rain fell quietly on the roof."))};
+        cast.ask(0, noDialogue, &scopeSync, [&](const QMap<int, Cast::Line> &) { ranSync = true; });
+        QVERIFY2(!ranSync, "Cast::ask() fast path must defer via QueuedConnection");
+        QTRY_VERIFY_WITH_TIMEOUT(ranSync, 2000);
+
+        // Verify Narration::addBlocks() with a styled voice + Cast enabled records m_directionsAsked
+        // BEFORE the deferred Cast::ask() callback triggers recut()->pump(), so clip 3 waits for Director.
+        struct StyledSpeechReply : public FixAudioCastReply {
+            explicit StyledSpeechReply(QObject *parent = nullptr) : FixAudioCastReply(parent) {}
+            void deliverAudio(const QByteArray &pcm) {
+                addAudio(pcm);
+                finish();
+            }
+        };
+        struct StyledCastSpeechProvider : public FixAudioCastProvider, public Ai::SpeechSynthesizer {
+            explicit StyledCastSpeechProvider(QObject *parent = nullptr) : FixAudioCastProvider(parent) {}
+            QList<QPointer<StyledSpeechReply>> speechReplies;
+            Ai::SpeechSynthesizer *speech() override { return this; }
+            bool supportsStyle() const override { return true; }
+            Ai::Reply *synthesize(const Ai::SpeechRequest &) override {
+                auto *r = new StyledSpeechReply(this);
+                speechReplies.append(r);
+                return r;
+            }
+            Ai::Reply *listVoices(const QString &) override { return new StyledSpeechReply(this); }
+            QString speechModelName(bool) const override { return QStringLiteral("styled-tts"); }
+        };
+
+        StyledCastSpeechProvider styledProv;
+        MemoryKeyStore styledKeys;
+        AiServices styledServices(&styledProv, &styledKeys, library.database().connectionName());
+        VoiceCatalog styledCatalog(&styledServices, &cache, &reader, library.database().connectionName(),
+                                   dir.filePath(QStringLiteral("styled-voices.json")));
+        styledCatalog.setVoices({makeVoice(QStringLiteral("sulafat"), {}, QStringLiteral("narrator")),
+                                 makeVoice(QStringLiteral("aoede"), {}, QStringLiteral("narrator")),
+                                 makeVoice(QStringLiteral("kore"), {}, QStringLiteral("narrator"))});
+        Cast styledCast(&styledServices, &cache, &reader, &library, &styledCatalog, &packs);
+        styledCast.setNarrator(QStringLiteral("sulafat"));
+        styledCast.setEnabled(true);
+        QVERIFY(styledCast.available());
+
+        Narration styledNarration(&styledServices, &cache, &reader, &library);
+        styledNarration.m_player->setHeadless(true);
+        styledNarration.setVoice(QStringLiteral("sulafat"), QStringLiteral("Sulafat"));
+        styledNarration.setPerformance(QStringLiteral("natural"));
+        styledNarration.setCast(&styledCast);
+        styledNarration.start(0, 0);
+
+        QJsonArray longParas;
+        qint64 offset = 0;
+        for (int p = 0; p < 5; ++p) {
+            const QString text = QStringLiteral("Section %1 narrative without quotation marks. ").arg(p) +
+                                 QString(750, QLatin1Char('a'));
+            longParas.append(QJsonObject{{"start", double(offset)},
+                                         {"end", double(offset + text.size())},
+                                         {"text", text},
+                                         {"kind", "text"}});
+            offset += text.size() + 1;
+        }
+        styledNarration.addBlocks(0, QString::fromUtf8(QJsonDocument(longParas).toJson(QJsonDocument::Compact)));
+        QVERIFY(styledNarration.m_directionsAsked.contains(0));
+        QCOMPARE(styledProv.replies.size(), 1);
+        QCoreApplication::processEvents();
+        QVERIFY(styledNarration.m_clips.size() >= 4);
+        QVERIFY(!styledProv.speechReplies.isEmpty() && styledProv.speechReplies.first());
+        styledProv.speechReplies.first()->deliverAudio(QByteArray(4800, '\x10'));
+        QCoreApplication::processEvents();
+        QCOMPARE(styledNarration.m_clips[3].state, Narration::Clip::Waiting);
+        styledNarration.stop();
+    }
+
+    // 4. Wave 3: Single-quoted British dialogue with contractions triggers Cast LLM attribution.
+    {
+        QObject scopeUk;
+        bool settledUk = false;
+        const qsizetype repliesBefore = provider.replies.size();
+        const QList<SpeechBlock> ukDialogue{block(0, QStringLiteral("'I don't know,' said Alice."))};
+        cast.ask(2, ukDialogue, &scopeUk, [&](const QMap<int, Cast::Line> &) { settledUk = true; });
+        QCOMPARE(provider.replies.size(), repliesBefore + 1);
+        provider.replies.last()->succeed(
+            QStringLiteral("{\"lines\":[{\"block\":0,\"speaker\":\"Alice\",\"gender\":\"female\"}]}"));
+        QVERIFY(settledUk);
+    }
+
+    // 5. Wave 3: m_countedChapters persists across Cast reload so chapter lines are not double-counted.
+    {
+        cast.learn(1, resultB);
+        Cast reloaded(&services, &cache, &reader, &library, &catalog, &packs);
+        reloaded.setNarrator(QStringLiteral("builtin:kokoro:bm_george"));
+        reloaded.setEnabled(true);
+        auto bobLines = [](const QVariantList &members) -> int {
+            for (const QVariant &v : members) {
+                const QVariantMap m = v.toMap();
+                if (m.value(QStringLiteral("speaker")).toString() == QStringLiteral("Bob"))
+                    return m.value(QStringLiteral("lines")).toInt();
+            }
+            return 0;
+        };
+        const int beforeCount = bobLines(reloaded.members());
+        QVERIFY(beforeCount >= 1);
+        reloaded.learn(1, resultB);
+        QCOMPARE(bobLines(reloaded.members()), beforeCount);
+    }
 }
 
 void ClothboundTests::fixAudioNarrationHoldSamplesReleasesOnShortClipsAndSleepTrim() {
@@ -2370,6 +3072,102 @@ void ClothboundTests::fixAudioCacheClearStoreRaceAndWavValidation() {
     QTRY_VERIFY_WITH_TIMEOUT(goodDone, 5000);
     QVERIFY(goodOk);
     QVERIFY2(qAbs(decoded.size() - 2400 * 2) <= 8, qPrintable(QString::number(decoded.size())));
+
+    // --- Wave 2 AudioCache regressions ---
+    // 1. Off-thread WAV cache-hit decode & leading JUNK/LIST RIFF chunks via AudioPcm.
+    {
+        QByteArray junkWav = "RIFF";
+        const QByteArray junkChunk = QByteArray("JUNK\x04\x00\x00\x00" "ABCD", 12);
+        const QByteArray fmtData = Speech::wav(pcm16k, 16000).mid(12);  // fmt + data chunks
+        const QByteArray listChunk = QByteArray("LIST\x04\x00\x00\x00" "INFO", 12);
+        const quint32 riffSize = quint32(4 + junkChunk.size() + listChunk.size() + fmtData.size());
+        char sizeLe[4];
+        qToLittleEndian<quint32>(riffSize, sizeLe);
+        junkWav.append(sizeLe, 4);
+        junkWav.append("WAVE");
+        junkWav.append(junkChunk);
+        junkWav.append(listChunk);
+        junkWav.append(fmtData);
+        const QString junkPath = dir.filePath(QStringLiteral("junk16k.wav"));
+        write(junkPath, junkWav);
+
+        bool junkDone = false;
+        bool junkOk = false;
+        bool ranOnGuiThread = false;
+        QByteArray junkDecoded;
+        cache.decode(junkPath, 24000, this, [&](const QByteArray &pcm, bool ok) {
+            junkDone = true;
+            junkOk = ok;
+            ranOnGuiThread = (QThread::currentThread() == this->thread());
+            junkDecoded = pcm;
+        });
+        // Must execute off the GUI thread (not synchronously inside decode()).
+        QVERIFY2(!junkDone, "WAV cache-hit decode must run off the GUI thread");
+        QTRY_VERIFY_WITH_TIMEOUT(junkDone, 5000);
+        QVERIFY(junkOk);
+        QVERIFY(ranOnGuiThread);
+        QVERIFY2(qAbs(junkDecoded.size() - 2400 * 2) <= 8, qPrintable(QString::number(junkDecoded.size())));
+    }
+
+    // 2. sample_rate stored alongside boundaries and rescaled accurately when queried at targetSampleRate.
+    {
+        cache.store(QStringLiteral("sr-bounds-key"), pcm16k, 16000, {400, 1200, 1600});
+        QTRY_VERIFY_WITH_TIMEOUT(!cache.hasPendingStores(), 10000);
+        QCOMPARE(cache.clipSampleRate(QStringLiteral("sr-bounds-key")), 16000);
+        QCOMPARE(cache.boundaries(QStringLiteral("sr-bounds-key")), (QList<qint64>{400, 1200, 1600}));
+        QCOMPARE(cache.boundaries(QStringLiteral("sr-bounds-key"), 24000), (QList<qint64>{600, 1800, 2400}));
+    }
+
+    // 3. evict(keepKey) never evicts the just-inserted clip even when capBytes < clip size.
+    {
+        AudioCache tiny(dir.filePath(QStringLiteral("audio-tiny")), library.database().connectionName(), nullptr, 64);
+        tiny.m_ffmpeg.clear();  // deterministic WAV fallback
+        tiny.store(QStringLiteral("tiny-1"), pcmA, 24000);
+        QVERIFY(!tiny.lookupPath(QStringLiteral("tiny-1")).isEmpty());
+        tiny.store(QStringLiteral("tiny-2"), pcmB, 24000);
+        QVERIFY2(!tiny.lookupPath(QStringLiteral("tiny-2")).isEmpty(),
+                 "evict() must never delete the just-inserted clip");
+        QVERIFY(tiny.lookupPath(QStringLiteral("tiny-1")).isEmpty());
+    }
+
+    // 4. narration_directions cap eviction bounds row count while retaining the newest entries.
+    {
+        cache.m_maxDirections = 3;
+        for (int i = 1; i <= 5; ++i) {
+            const QString k = QStringLiteral("dir-cap-%1").arg(i);
+            cache.storeDirections(k, QStringLiteral("{\"i\":%1}").arg(i));
+            // Give earlier rows older made_at timestamps so ordering is deterministic.
+            QSqlQuery q(QSqlDatabase::database(library.database().connectionName()));
+            q.prepare(QStringLiteral("UPDATE narration_directions SET made_at = ? WHERE key = ?"));
+            q.addBindValue(1000 + i);
+            q.addBindValue(k);
+            q.exec();
+        }
+        cache.storeDirections(QStringLiteral("dir-cap-6"), QStringLiteral("{\"i\":6}"));
+        QSqlQuery countQ(QSqlDatabase::database(library.database().connectionName()));
+        QVERIFY(countQ.exec(QStringLiteral("SELECT COUNT(*) FROM narration_directions")));
+        QVERIFY(countQ.next());
+        QVERIFY2(countQ.value(0).toInt() <= 3, qPrintable(QString::number(countQ.value(0).toInt())));
+        QCOMPARE(cache.directions(QStringLiteral("dir-cap-6")), QStringLiteral("{\"i\":6}"));
+    }
+
+    // 5. remove(key) cancels queued/in-flight encodes so the removed key does not resurrect.
+    {
+        cache.store(QStringLiteral("cancel-encode-key"), pcmA, 24000);
+        cache.remove(QStringLiteral("cancel-encode-key"));
+        QTRY_VERIFY_WITH_TIMEOUT(!cache.hasPendingStores(), 10000);
+        QVERIFY2(cache.lookupPath(QStringLiteral("cancel-encode-key")).isEmpty(),
+                 "remove(key) failed to cancel queued/in-flight encode");
+    }
+
+    // 6. Verify WAV fallback short-write check exists in audiocache.cpp.
+    {
+        const QString srcRoot = QFileInfo(QFINDTESTDATA("../src")).canonicalFilePath();
+        QFile acFile(srcRoot + QStringLiteral("/audio/audiocache.cpp"));
+        QVERIFY(acFile.open(QIODevice::ReadOnly));
+        const QString acSrc = QString::fromUtf8(acFile.readAll());
+        QVERIFY(acSrc.contains(QStringLiteral("file.write(wav) == wav.size()")));
+    }
 }
 
 void ClothboundTests::fixAudioAudiobookSnapshotsMetadataAcrossBookSwitch() {
@@ -2486,6 +3284,167 @@ void ClothboundTests::fixAudioAudiobookSnapshotsMetadataAcrossBookSwitch() {
         QVERIFY2(out.contains("TAG:title=Alpha Voyage"), out.constData());
         QVERIFY2(out.contains("TAG:artist=Author Alpha"), out.constData());
     }
+
+    // --- Wave 2 & #16 Audiobook + Download regressions ---
+    // 1. Cross-book M4B guard: switching Reader to Book B cleared Download::plannedKeys() and bookId(),
+    //    and Audiobook::save() refuses cross-book export cleanly.
+    QVERIFY(download.plannedKeys().isEmpty());
+    QCOMPARE(download.bookId(), 0);
+    audiobook.save();
+    QVERIFY(!audiobook.busy());
+    QVERIFY(!audiobook.problem().isEmpty());
+
+    // Even if stale plannedKeys existed for Book A while Reader is on Book B, save() must refuse.
+    download.m_bookId = idA;
+    download.m_plannedKeys.insert(0, {QStringLiteral("pause:500")});
+    audiobook.save();
+    QVERIFY(!audiobook.busy());
+    QVERIFY(!audiobook.problem().isEmpty());
+    download.cancel();
+    QVERIFY(download.plannedKeys().isEmpty());
+    QCOMPARE(download.bookId(), 0);
+
+    // 2. XDG Portal optional targetPath + single-file portal fallback (0555 parent dir + writable file)
+    //    + leading JUNK WAV acceptance.
+    {
+        QVERIFY(reader.openBook(idA));
+        AudioCache wavCache(dir.filePath(QStringLiteral("audio-portal")), library.database().connectionName());
+        wavCache.m_ffmpeg.clear();  // store WAV directly
+        // Put a real WAV clip with leading JUNK chunk directly in wavCache.
+        QByteArray pcm(24000 * 2 / 4, '\0');
+        auto *sp = reinterpret_cast<qint16 *>(pcm.data());
+        for (int i = 0; i < 6000; ++i)
+            sp[i] = qint16(4000 * std::sin(2.0 * M_PI * 330.0 * i / 24000.0));
+        const QByteArray rawWav = Speech::wav(pcm, 24000);
+        const QByteArray junkChunk = QByteArray("JUNK\x04\x00\x00\x00" "TEST", 12);
+        QByteArray junkWav = "RIFF";
+        char sz[4];
+        qToLittleEndian<quint32>(quint32(4 + junkChunk.size() + rawWav.size() - 12), sz);
+        junkWav.append(sz, 4);
+        junkWav.append("WAVE");
+        junkWav.append(junkChunk);
+        junkWav.append(rawWav.mid(12));
+        const QString clipKey = QStringLiteral("portal-junk-wav-key");
+        const QString clipFile = dir.filePath(QStringLiteral("audio-portal/portal-junk.wav"));
+        QVERIFY(QDir().mkpath(dir.filePath(QStringLiteral("audio-portal"))));
+        write(clipFile, junkWav);
+        wavCache.indexClip(clipKey, QStringLiteral("portal-junk.wav"), 0.25, {}, 24000);
+
+        Download portalDl(&services, &wavCache, &reader, &narration);
+        portalDl.m_bookId = idA;
+        portalDl.m_plannedKeys.insert(0, {clipKey});
+
+        // Simulate a Flatpak single-file XDG Portal mount: read-only directory (0555) containing
+        // an existing writable target file (0644), so sibling .part creation and rename() fail.
+        const QString portalDir = dir.filePath(QStringLiteral("portal-mount"));
+        QVERIFY(QDir().mkpath(portalDir));
+        const QString portalTarget = portalDir + QStringLiteral("/Exported.m4b");
+        write(portalTarget, QByteArray());
+        QCOMPARE(::chmod(QFile::encodeName(portalDir).constData(), 0555), 0);
+        auto restorePerms = qScopeGuard([&] {
+            ::chmod(QFile::encodeName(portalDir).constData(), 0755);
+        });
+
+        Audiobook portalAb(&wavCache, &portalDl, &reader, &library);
+        portalAb.save(portalTarget);
+        QTRY_VERIFY_WITH_TIMEOUT(!portalAb.busy(), 15000);
+        QVERIFY2(portalAb.problem().isEmpty(), qPrintable(portalAb.problem()));
+        QCOMPARE(portalAb.saved(), portalTarget);
+        QVERIFY(QFileInfo(portalTarget).size() > 1000);
+    }
+
+    // 3. Distro-neutral ffmpeg error guidance (no Omarchy-only command in audiobook.cpp).
+    {
+        const QString srcRoot = QFileInfo(QFINDTESTDATA("../src")).canonicalFilePath();
+        QFile abFile(srcRoot + QStringLiteral("/audio/audiobook.cpp"));
+        QVERIFY(abFile.open(QIODevice::ReadOnly));
+        const QString abSrc = QString::fromUtf8(abFile.readAll());
+        QVERIFY(!abSrc.contains(QStringLiteral("omarchy-pkg-add")));
+        QVERIFY(abSrc.contains(QStringLiteral("Install ffmpeg via your package manager")));
+    }
+
+    // 4. Download regressions: storeFailed requeue, AudioCache::clear()/storesIdle guard,
+    //    and external Ai::Error::Cancelled pauses cleanly instead of stalling.
+    {
+        struct ManualSpeechReply : public Ai::Reply {
+            explicit ManualSpeechReply(QObject *parent = nullptr) : Ai::Reply(parent) { m_sampleRate = 24000; }
+            void abort() override { finish({Ai::Error::Cancelled, QStringLiteral("Cancelled.")}); }
+            void succeedPcm(const QByteArray &pcm) {
+                addAudio(pcm);
+                finish();
+            }
+            void failWith(Ai::Error::Kind kind, const QString &msg) { finish({kind, msg}); }
+        };
+        struct ManualSpeechProvider : public Ai::Provider, public Ai::SpeechSynthesizer {
+            explicit ManualSpeechProvider(QObject *parent = nullptr) : Ai::Provider(parent) {}
+            QList<QPointer<ManualSpeechReply>> replies;
+            QString id() const override { return QStringLiteral("manual-tts"); }
+            QString name() const override { return QStringLiteral("ManualTTS"); }
+            QString privacyNote() const override { return {}; }
+            bool isLocal() const override { return false; }
+            bool needsKey() const override { return false; }
+            void setKey(const QString &) override {}
+            bool hasKey() const override { return true; }
+            Ai::Reply *check() override { return new ManualSpeechReply(this); }
+            Ai::SpeechSynthesizer *speech() override { return this; }
+            Ai::Reply *synthesize(const Ai::SpeechRequest &) override {
+                auto *r = new ManualSpeechReply(this);
+                replies.append(r);
+                return r;
+            }
+            Ai::Reply *listVoices(const QString &) override { return new ManualSpeechReply(this); }
+            QString speechModelName(bool) const override { return QStringLiteral("mtts"); }
+        };
+
+        QVERIFY(reader.openBook(idA));
+        ManualSpeechProvider mProv;
+        MemoryKeyStore mKeys;
+        AiServices mServices(&mProv, &mKeys, library.database().connectionName());
+        AudioCache mCache(dir.filePath(QStringLiteral("audio-dl-reg")), library.database().connectionName());
+        Narration mNarr(&mServices, &mCache, &reader, &library);
+        mNarr.m_player->setHeadless(true);
+        mNarr.setVoice(QStringLiteral("mvoice"), QStringLiteral("MVoice"));
+        mNarr.setPerformance(QStringLiteral("plain"));
+
+        Download dl(&mServices, &mCache, &reader, &mNarr);
+        dl.start(0, 0);
+        dl.addBlocks(0, R"([{"start":0,"end":13,"text":"Opening line.","kind":"text"}])");
+        QCOMPARE(mProv.replies.size(), 1);
+
+        // External Ai::Error::Cancelled must pause cleanly (not silently stall) and requeue the job.
+        mProv.replies.first()->failWith(Ai::Error::Cancelled, QStringLiteral("External abort"));
+        QVERIFY(dl.active());
+        QVERIFY(!dl.running());
+        QVERIFY(!dl.finished());
+        QCOMPARE(dl.m_queue.size(), 1);
+
+        // Resume re-dispatches the requeued job.
+        dl.resume();
+        QVERIFY(dl.running());
+        QCOMPARE(mProv.replies.size(), 2);
+
+        // Emitting storeFailed while a job is in m_storingJobs rolls back minutesReady & requeues it.
+        const QString jobKey = dl.m_inFlight.value(mProv.replies.last()).key;
+        Download::Job fakeStoring = dl.m_inFlight.value(mProv.replies.last());
+        mProv.replies.last()->disconnect(&dl);
+        dl.m_inFlight.clear();
+        dl.m_replies.clear();
+        dl.m_storingJobs.insert(jobKey, fakeStoring);
+        dl.m_minutesReady = fakeStoring.minutes;
+        emit mCache.storeFailed(jobKey);
+        QVERIFY(!dl.m_storingJobs.contains(jobKey));
+        QCOMPARE(dl.m_minutesReady, 0.0);
+        QVERIFY(!dl.finished());
+
+        // AudioCache::clear() / storesIdle() must NEVER falsely mark Download finished.
+        dl.pause();
+        dl.m_queue.clear();
+        dl.m_storingJobs.insert(jobKey, fakeStoring);
+        mCache.clear();
+        QTRY_VERIFY_WITH_TIMEOUT(!mCache.clearing(), 5000);
+        QVERIFY(!dl.finished());
+        dl.cancel();
+    }
 }
 
 void ClothboundTests::fixAudioVoicePacksCachedIsInstalledAndSpeechPlayerChunks() {
@@ -2596,6 +3555,72 @@ void ClothboundTests::aPlusArchSpeechCleanerUnitAndFuzz() {
         const QStringList split = SpeechCleaner::splitOverlongSentence(out, 120);
         for (const QString &chunk : split)
             QVERIFY(chunk.size() <= 120);
+    }
+
+    // 5. Wave 3 SpeechCleaner regressions: math inequalities, C++ generics, code blocks before LaTeX,
+    //    unmatched backticks, stray '}', double superscripts, pipes outside tables, entities, linear time.
+    {
+        const QString ineq = SpeechCleaner::cleanSpeechText(QStringLiteral("$x<y$ and $z>0$"));
+        QCOMPARE(ineq, QStringLiteral("x is less than y and z is greater than 0"));
+
+        const QString cmp = SpeechCleaner::cleanSpeechText(QStringLiteral("$a <= b$ and $c >= d$"));
+        QVERIFY2(cmp.contains(QStringLiteral("a is less than or equal to b")), qPrintable(cmp));
+        QVERIFY2(cmp.contains(QStringLiteral("c is greater than or equal to d")), qPrintable(cmp));
+
+        const QString generics = SpeechCleaner::cleanSpeechText(
+            QStringLiteral("Use std::vector<int> and std::map<std::string, int> with <b>bold</b>."));
+        QVERIFY2(generics.contains(QStringLiteral("std::vector<int>")), qPrintable(generics));
+        QVERIFY2(generics.contains(QStringLiteral("std::map<std::string, int>")), qPrintable(generics));
+        QVERIFY(!generics.contains(QStringLiteral("<b>")));
+        QVERIFY(generics.contains(QStringLiteral("bold")));
+
+        const QString proseIneq = SpeechCleaner::cleanSpeechText(QStringLiteral("If a < b and c > d, continue."));
+        QVERIFY2(proseIneq.contains(QStringLiteral("a < b and c > d")), qPrintable(proseIneq));
+
+        const QString shellFence = SpeechCleaner::cleanSpeechText(
+            QStringLiteral("Run this:\n```bash\necho $HOME/$USER\nprintf \"a\\nb\" | wc -l\n```\nDone."));
+        QVERIFY2(shellFence.contains(QStringLiteral("$HOME/$USER")), qPrintable(shellFence));
+        QVERIFY2(shellFence.contains(QStringLiteral("a\\nb")), qPrintable(shellFence));
+        QVERIFY2(shellFence.contains(QStringLiteral("| wc -l")), qPrintable(shellFence));
+
+        const QString inlineCode = SpeechCleaner::cleanSpeechText(
+            QStringLiteral("Inspect `std::vector<int>` and `$var` then $\\alpha$."));
+        QVERIFY2(inlineCode.contains(QStringLiteral("std::vector<int>")), qPrintable(inlineCode));
+        QVERIFY2(inlineCode.contains(QStringLiteral("$var")), qPrintable(inlineCode));
+        QVERIFY2(inlineCode.contains(QStringLiteral("alpha")), qPrintable(inlineCode));
+
+        const QString unmatchedTick = SpeechCleaner::cleanSpeechText(QStringLiteral("Here is `unmatched and $\\alpha$."));
+        QVERIFY2(unmatchedTick.contains(QStringLiteral("alpha")), qPrintable(unmatchedTick));
+
+        const QString strayBrace = SpeechCleaner::cleanSpeechText(QStringLiteral("$a + b} + c$"));
+        QVERIFY2(strayBrace.contains(QStringLiteral("+ c")), qPrintable(strayBrace));
+
+        const QString doubleSup = SpeechCleaner::cleanSpeechText(QStringLiteral("$x^2^3$"));
+        QVERIFY2(doubleSup.contains(QStringLiteral("squared")) &&
+                     doubleSup.contains(QStringLiteral("to the power of 3")),
+                 qPrintable(doubleSup));
+
+        const QString pipes = SpeechCleaner::cleanSpeechText(QStringLiteral("Compute |x| + |y| here."));
+        QVERIFY2(pipes.contains(QStringLiteral("|x| + |y|")), qPrintable(pipes));
+
+        const QString entities = SpeechCleaner::cleanSpeechText(QStringLiteral("Tom &amp; Jerry &mdash; A&lt;B"));
+        QVERIFY2(entities.contains(QStringLiteral("Tom & Jerry")), qPrintable(entities));
+        QVERIFY2(entities.contains(QStringLiteral("A<B")), qPrintable(entities));
+
+        // Linear-time stress against quadratic backtracking on 5,000 unclosed tokens (with and without trailing ')').
+        QString adversarial;
+        adversarial.reserve(30000);
+        for (int i = 0; i < 5000; ++i)
+            adversarial += QStringLiteral("** [a]( $ ` | ");
+        QElapsedTimer timer;
+        timer.start();
+        const QString linearOut = SpeechCleaner::cleanSpeechText(adversarial);
+        QVERIFY(!linearOut.isEmpty());
+        QVERIFY2(timer.elapsed() < 500, qPrintable(QStringLiteral("took %1 ms").arg(timer.elapsed())));
+        timer.restart();
+        const QString trailingParenOut = SpeechCleaner::cleanSpeechText(adversarial + QLatin1Char(')'));
+        QVERIFY(!trailingParenOut.isEmpty());
+        QVERIFY2(timer.elapsed() < 500, qPrintable(QStringLiteral("trailing ')' took %1 ms").arg(timer.elapsed())));
     }
 }
 
@@ -2940,6 +3965,62 @@ void ClothboundTests::w5AudioResponseSpeechAndFocusArbitration() {
     QVERIFY(standalone.handleDrained());
     QVERIFY(!standalone.active());
     QCOMPARE(focus.currentKind(), AudioFocus::Kind::None);
+
+    // 4. Wave 3: VoiceCatalog handles m_player->sinkError and tracks/aborts forget() replies on teardown.
+    {
+        voices.preview(voiceId, QStringLiteral("Preview before sink error."));
+        QCOMPARE(voices.previewing(), voiceId);
+        emit voices.m_player->sinkError(QStringLiteral("Audio device disconnected."));
+        QVERIFY(voices.previewing().isEmpty());
+        QCOMPARE(voices.problem(), QStringLiteral("Audio device disconnected."));
+
+        FakeServer forgetServer;
+        GeminiProvider forgetGemini(nullptr, forgetServer.endpoint());
+        MemoryKeyStore forgetKeys;
+        forgetKeys.save(QStringLiteral("gemini"), QStringLiteral("test-key"));
+        AiServices forgetServices(&forgetGemini, &forgetKeys, library.database().connectionName());
+        auto tempCatalog = std::make_unique<VoiceCatalog>(&forgetServices, &cache, &reader,
+                                                          library.database().connectionName(),
+                                                          dir.filePath(QStringLiteral("voices-forget.json")));
+        tempCatalog->forget(QStringLiteral("custom-voice-123"));
+        QVERIFY(!tempCatalog->m_forgetReplies.isEmpty());
+        // Destroying VoiceCatalog while forget() is in flight must abort cleanly without crashing.
+        tempCatalog.reset();
+        QCoreApplication::processEvents();
+    }
+
+    // 5. Wave 3: ResponseSpeech rejects stale AudioCache::decode callbacks when chunk.key changes mid-decode,
+    //    and does not call blocking QMediaDevices::defaultAudioOutput() on the GUI thread.
+    {
+        SpeechPlayer rsPlayer(24000);
+        rsPlayer.setHeadless(true);
+        ResponseSpeech rs(&services, &cache, &rsPlayer);
+        const QString rsWav = dir.filePath(QStringLiteral("rs-stale.wav"));
+        write(rsWav, Speech::wav(QByteArray(2400 * 2, '\x1f'), 24000));
+        rs.m_active = true;
+        rs.m_session = 7;
+        ResponseSpeech::Chunk ch;
+        ch.trackId = 101;
+        ch.text = QStringLiteral("Stale decode probe.");
+        ch.voice = voiceId;
+        ch.key = QStringLiteral("rs-old-key");
+        rs.m_chunks = {ch};
+        rs.decode(0, rsWav);
+        QCOMPARE(rs.m_chunks[0].state, ResponseSpeech::Chunk::Working);
+        // Mutate chunk key before async WAV decode finishes (simulating cloud->local fallback).
+        rs.m_chunks[0].key = QStringLiteral("rs-new-key");
+        QTest::qWait(150);
+        QCoreApplication::processEvents();
+        QVERIFY(rs.m_chunks[0].pcm.isEmpty());
+        QVERIFY(rs.m_chunks[0].state != ResponseSpeech::Chunk::Complete);
+        rs.stop();
+
+        const QString srcRoot = QFileInfo(QFINDTESTDATA("../src")).canonicalFilePath();
+        QFile rsFile(srcRoot + QStringLiteral("/audio/responsespeech.cpp"));
+        QVERIFY(rsFile.open(QIODevice::ReadOnly));
+        const QString rsSrc = QString::fromUtf8(rsFile.readAll());
+        QVERIFY(!rsSrc.contains(QStringLiteral("QMediaDevices")));
+    }
 }
 
 void ClothboundTests::w5AudioSpeechPlayerConcurrencyStress() {
@@ -3115,6 +4196,11 @@ void ClothboundTests::speechPlayerLiveResetAndReentrancySafety() {
     QVERIFY(src.contains(QStringLiteral("QPointer<QAudioSink> m_sink")));
     QVERIFY(src.contains(QStringLiteral("const QSignalBlocker blocker(m_sink)")));
     QVERIFY(src.contains(QStringLiteral("AudioOutputPump::recoverFromSinkError")));
+    // Wave 2 guards: recoverFromSinkError always calls releaseSink + rewindToAudible,
+    // healthy writes reset m_recovered = false, and m_marks keeps the currently audible mark.
+    QVERIFY(src.contains(QStringLiteral("rewindToAudible")));
+    QVERIFY(src.contains(QStringLiteral("m_recovered = false")));
+    QVERIFY(src.contains(QStringLiteral("m_marks.size() > 1 && m_marks[1].output <= audible")));
 
     // 2. Exercise rapid live play/clear/setRate cycles (muted) so AudioOutputPump's
     //    real resetPlayback(clearGen, playingNow=true) path runs on ClothboundAudio

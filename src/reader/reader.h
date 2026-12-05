@@ -14,13 +14,16 @@ class BookScheme;
 class EpubBook;
 class PdfBook;
 class Library;
+class SurfaceBridge;
 
 // The book being read, between the window and the reading surface
-// (reader.js, which reaches it as `bridge` over the web channel). It knows
-// the book's structure, turns the surface's positions into progress through
-// the whole book, saves where the reader is, and learns their pace.
+// (reader.js, which reaches ONLY the narrow SurfaceBridge as `bridge` over the
+// web channel). It knows the book's structure, turns the surface's positions
+// into progress through the whole book, saves where the reader is, and learns
+// their pace.
 class Reader : public QObject {
     Q_OBJECT
+    Q_PROPERTY(QObject *surfaceBridge READ surfaceBridge CONSTANT)
     Q_PROPERTY(bool open READ isOpen NOTIFY bookChanged)
     Q_PROPERTY(bool isPdf READ isPdf NOTIFY bookChanged)
     Q_PROPERTY(int bookId READ bookId NOTIFY bookChanged)
@@ -76,6 +79,11 @@ class Reader : public QObject {
 public:
     Reader(Library *library, BookScheme *scheme, QObject *parent = nullptr);
     ~Reader() override;
+
+    QObject *surfaceBridge() const;
+    qint64 session() const { return m_session; }
+    static QString sanitizeFontFamily(const QString &font);
+    static QVariantMap sanitizeBookAppearance(const QVariantMap &appearance);
 
     bool isOpen() const { return m_bookId > 0; }
     bool isPdf() const { return m_pdf != nullptr; }
@@ -187,14 +195,12 @@ public:
     Q_INVOKABLE void pdfSpeakable(int page);
 
     // A chapter's blocks to read aloud, as JSON from the surface.
-    Q_INVOKABLE void speakableReady(int chapter, const QString &blocks) { emit speakable(chapter, blocks); }
     Q_INVOKABLE void speakableReadyFor(qint64 session, int chapter, const QString &blocks);
     // What the reader has selected on the page ({} when nothing is).
     Q_INVOKABLE void selectionChanged(const QVariantMap &selection);
     Q_INVOKABLE void markClicked(int id, const QVariantMap &rect);
     Q_INVOKABLE void imageClicked(const QVariantMap &info);
     // The reader asked to listen from a paragraph.
-    Q_INVOKABLE void listenFrom(int chapter, qint64 offset) { emit listenRequested(chapter, offset); }
     Q_INVOKABLE void listenFromSession(qint64 session, int chapter, qint64 offset);
 
     // Progress through the whole book at a chapter and an offset in it.
@@ -236,6 +242,7 @@ private:
 
     Library *m_library;
     BookScheme *m_scheme;
+    SurfaceBridge *m_surfaceBridge = nullptr;
     std::shared_ptr<EpubBook> m_book;
     std::shared_ptr<PdfBook> m_pdf;
     QRectF m_pdfCrop{0, 0, 1, 1};

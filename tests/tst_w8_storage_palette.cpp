@@ -209,11 +209,11 @@ private slots:
         }
         QSqlDatabase::removeDatabase(seedConn);
 
-        // Open via Library -> must atomically migrate v4 -> v5.
+        // Open via Library -> must atomically migrate v4 -> v6 (v5 FK cascade + v6 indexes).
         Library lib(dataDir, cacheDir);
         QVERIFY2(lib.open(), qPrintable(lib.errorString()));
-        QCOMPARE(LibrarySchema::kLatestVersion, 5);
-        QCOMPARE(lib.schemaVersion(), 5);
+        QCOMPARE(LibrarySchema::kLatestVersion, 6);
+        QCOMPARE(lib.schemaVersion(), 6);
         QCOMPARE(LibrarySavepoint::activeDepth(), 0);
 
         QSqlDatabase db = lib.database();
@@ -230,10 +230,10 @@ private slots:
         {
             QSqlQuery metaQ(db);
             QVERIFY(metaQ.exec(QStringLiteral("SELECT value FROM meta WHERE key = 'schema'")) && metaQ.next());
-            QCOMPARE(metaQ.value(0).toString(), QStringLiteral("5"));
+            QCOMPARE(metaQ.value(0).toString(), QStringLiteral("6"));
         }
 
-        // Verify CASCADE foreign keys exist on all 5 child tables and annotation indexes were recreated.
+        // Verify CASCADE foreign keys exist on all 5 child tables and all v5/v6 indexes exist.
         const QStringList childTables = {
             QStringLiteral("annotations"),
             QStringLiteral("chapter_lengths"),
@@ -245,6 +245,8 @@ private slots:
             QVERIFY2(hasCascadeFkToBooks(db, table), qPrintable(table));
         QVERIFY(hasIndex(db, QStringLiteral("annotations_book")));
         QVERIFY(hasIndex(db, QStringLiteral("annotations_updated")));
+        QVERIFY(hasIndex(db, QStringLiteral("idx_book_settings_key")));
+        QVERIFY(hasIndex(db, QStringLiteral("idx_reading_days_day")));
 
         // Verify all orphans (book_id = 9999) were pruned, while valid data for books 1 & 2 survived intact.
         for (const QString &table : childTables) {
@@ -284,8 +286,8 @@ private slots:
         }
     }
 
-    // 2. Fail-closed user_version > 5 (6 and 99) for both open() and openReadOnly(),
-    //    plus pre-v1 -> v5 full migration chain.
+    // 2. Fail-closed user_version > 6 (7 and 99) for both open() and openReadOnly(),
+    //    plus pre-v1 -> v6 full migration chain.
     void failClosedFutureVersionAndLegacyUpgrade() {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
@@ -296,11 +298,11 @@ private slots:
         {
             Library lib(dataDir, cacheDir);
             QVERIFY(lib.open());
-            QCOMPARE(lib.schemaVersion(), 5);
+            QCOMPARE(lib.schemaVersion(), 6);
         }
 
-        // Bump user_version to 6 (immediately above kLatestVersion = 5): must fail closed.
-        for (const int futureVer : {6, 99}) {
+        // Bump user_version to 7 (immediately above kLatestVersion = 6): must fail closed.
+        for (const int futureVer : {7, 99}) {
             const QString conn = QStringLiteral("w8-future-%1").arg(futureVer);
             {
                 QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
@@ -315,34 +317,34 @@ private slots:
             Library rw(dataDir, cacheDir);
             QVERIFY(!rw.open());
             QVERIFY2(rw.errorString().contains(QString::number(futureVer)), qPrintable(rw.errorString()));
-            QVERIFY2(rw.errorString().contains(QStringLiteral("5")), qPrintable(rw.errorString()));
+            QVERIFY2(rw.errorString().contains(QStringLiteral("6")), qPrintable(rw.errorString()));
 
             Library ro(dataDir, cacheDir);
             QVERIFY(!ro.openReadOnly(dbPath));
             QVERIFY2(ro.errorString().contains(QString::number(futureVer)), qPrintable(ro.errorString()));
-            QVERIFY2(ro.errorString().contains(QStringLiteral("5")), qPrintable(ro.errorString()));
+            QVERIFY2(ro.errorString().contains(QStringLiteral("6")), qPrintable(ro.errorString()));
         }
 
-        // Reset back to 5 and confirm openReadOnly succeeds.
+        // Reset back to 6 and confirm openReadOnly succeeds.
         {
-            const QString conn = QStringLiteral("w8-reset-v5");
+            const QString conn = QStringLiteral("w8-reset-v6");
             {
                 QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
                 db.setDatabaseName(dbPath);
                 QVERIFY(db.open());
                 QSqlQuery q(db);
-                QVERIFY(q.exec(QStringLiteral("PRAGMA user_version = 5")));
+                QVERIFY(q.exec(QStringLiteral("PRAGMA user_version = 6")));
                 db.close();
             }
             QSqlDatabase::removeDatabase(conn);
 
             Library ro(dataDir, cacheDir);
             QVERIFY2(ro.openReadOnly(dbPath), qPrintable(ro.errorString()));
-            QCOMPARE(ro.schemaVersion(), 5);
+            QCOMPARE(ro.schemaVersion(), 6);
         }
 
-        // Pre-v1 (user_version = 0) legacy DB migrates cleanly 0 -> 1 -> 2 -> 3 -> 4 -> 5
-        // preserving legacy rows and enforcing ON DELETE CASCADE on all 5 child tables.
+        // Pre-v1 (user_version = 0) legacy DB migrates cleanly 0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6
+        // preserving legacy rows, enforcing ON DELETE CASCADE, and creating v6 indexes.
         const QString legData = dir.filePath(QStringLiteral("legacy-data"));
         const QString legCache = dir.filePath(QStringLiteral("legacy-cache"));
         QVERIFY(QDir().mkpath(legData));
@@ -391,13 +393,15 @@ private slots:
 
             Library migrated(legData, legCache);
             QVERIFY2(migrated.open(), qPrintable(migrated.errorString()));
-            QCOMPARE(migrated.schemaVersion(), 5);
+            QCOMPARE(migrated.schemaVersion(), 6);
             QCOMPARE(migrated.record(1).title, QStringLiteral("Legacy V0"));
             QSqlDatabase db = migrated.database();
             QVERIFY(hasCascadeFkToBooks(db, QStringLiteral("annotations")));
             QVERIFY(hasCascadeFkToBooks(db, QStringLiteral("chapter_lengths")));
             QVERIFY(hasCascadeFkToBooks(db, QStringLiteral("reading_days")));
             QVERIFY(hasCascadeFkToBooks(db, QStringLiteral("book_settings")));
+            QVERIFY(hasIndex(db, QStringLiteral("idx_book_settings_key")));
+            QVERIFY(hasIndex(db, QStringLiteral("idx_reading_days_day")));
             QVERIFY(hasCascadeFkToBooks(db, QStringLiteral("book_collections")));
             QCOMPARE(countRows(db, QStringLiteral("annotations"), 1), 1);
             QSqlQuery del(db);
@@ -792,6 +796,139 @@ private slots:
         QVERIFY(cpObj->property("cachedBooks").toList().isEmpty());
         QCOMPARE(cpObj->property("activeSearchRequestId").toInt(), 0);
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.isEmpty() ? QString() : warnings.first().toString()));
+    }
+
+    // 6. Schema v6 indexes, per-connection LibrarySavepoint depth, hasColumn()
+    //    identifier validation, zero-length chapter reset, NaN progress/sort
+    //    guards, filter normalization, and batched collection additions.
+    void schemaV6NanGuardsAndBatchedCollections() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString dataDir = dir.filePath(QStringLiteral("data"));
+        const QString cacheDir = dir.filePath(QStringLiteral("cache"));
+
+        Library lib(dataDir, cacheDir);
+        QVERIFY2(lib.open(), qPrintable(lib.errorString()));
+        QCOMPARE(lib.schemaVersion(), 6);
+
+        QSqlDatabase dbA = lib.database();
+        QVERIFY(hasIndex(dbA, QStringLiteral("idx_book_settings_key")));
+        QVERIFY(hasIndex(dbA, QStringLiteral("idx_reading_days_day")));
+
+        // 6a. hasColumn() rejects invalid SQL table identifiers.
+        {
+            bool colOut = true;
+            QString err;
+            QVERIFY(!LibrarySchema::hasColumn(dbA, QStringLiteral("books); DROP TABLE books;--"),
+                                              QStringLiteral("id"), &colOut, &err));
+            QVERIFY(!colOut);
+            QVERIFY(!err.isEmpty());
+        }
+
+        // 6b. LibrarySavepoint tracks nesting depth per connection name independently.
+        {
+            const QString connBName = QStringLiteral("w8-sp-conn-b");
+            const QString dbBPath = dir.filePath(QStringLiteral("second.sqlite"));
+            QVERIFY(LibrarySchema::openConnection(connBName, dbBPath, false));
+            auto closeB = qScopeGuard([&] { LibrarySchema::closeConnection(connBName); });
+            QSqlDatabase dbB = QSqlDatabase::database(connBName);
+            {
+                LibrarySavepoint spA1(dbA, "a1");
+                QVERIFY(spA1.isActive());
+                QCOMPARE(LibrarySavepoint::activeDepth(dbA.connectionName()), 1);
+                QCOMPARE(LibrarySavepoint::activeDepth(connBName), 0);
+                {
+                    LibrarySavepoint spB1(dbB, "b1");
+                    LibrarySavepoint spB2(dbB, "b2");
+                    QVERIFY(spB1.isActive() && spB2.isActive());
+                    QCOMPARE(LibrarySavepoint::activeDepth(dbA.connectionName()), 1);
+                    QCOMPARE(LibrarySavepoint::activeDepth(connBName), 2);
+                    QCOMPARE(LibrarySavepoint::activeDepth(), 3);
+                }
+                QCOMPARE(LibrarySavepoint::activeDepth(dbA.connectionName()), 1);
+                QCOMPARE(LibrarySavepoint::activeDepth(connBName), 0);
+            }
+            QCOMPARE(LibrarySavepoint::activeDepth(), 0);
+        }
+
+        // 6c. NaN/Inf progress in savePosition() clamps safely to 0.0 and
+        //     writeChapterLengths() updates books.length even when total == 0.
+        const QString epub1 = dir.filePath(QStringLiteral("b1.epub"));
+        const QString epub2 = dir.filePath(QStringLiteral("b2.epub"));
+        QVERIFY(TestBooks::write(epub1, makeNamedEpub("Alpha", "Author A", "<p>Body one</p>", "Saga", 1.0)));
+        QVERIFY(TestBooks::write(epub2, makeNamedEpub("Beta", "Author B", "<p>Body two</p>", "Saga", 2.0)));
+        const int id1 = lib.addBookFile(epub1);
+        const int id2 = lib.addBookFile(epub2);
+        QVERIFY(id1 > 0 && id2 > 0);
+
+        lib.savePosition(id1, QStringLiteral("{\"chapter\":0,\"title\":\"Ch 1\",\"snippet\":\"Hi\"}"),
+                         std::numeric_limits<double>::quiet_NaN());
+        QVERIFY(std::isfinite(lib.record(id1).progress));
+        QCOMPARE(lib.record(id1).progress, 0.0);
+        lib.savePosition(id1, QStringLiteral("{\"chapter\":0}"), std::numeric_limits<double>::infinity());
+        QCOMPARE(lib.record(id1).progress, 0.0);
+        const QVariantMap map1 = lib.book(id1);
+        QCOMPARE(map1.value(QStringLiteral("progress")).toDouble(), 0.0);
+
+        lib.setChapterLengths(id1, {0, 0});
+        QCOMPARE(lib.record(id1).length, qint64(0));
+
+        // 6d. WorksModel comparator strict-weak-ordering with NaN progress & seriesIndex,
+        //     plus filter normalization for " ALL " / " All ".
+        {
+            WorksModel model;
+            QList<BookRecord> records;
+            for (int i = 1; i <= 12; ++i) {
+                BookRecord r;
+                r.id = i;
+                r.title = QStringLiteral("Book %1").arg(i);
+                r.sortTitle = r.title.toLower();
+                r.author = QStringLiteral("Author %1").arg(i % 3);
+                r.sortAuthor = r.author.toLower();
+                r.format = (i % 2 == 0) ? QStringLiteral("pdf") : QStringLiteral("epub");
+                r.series = QStringLiteral("Cycle");
+                r.seriesIndex = (i % 3 == 0) ? std::numeric_limits<double>::quiet_NaN() : double(i);
+                r.progress = (i % 4 == 0) ? std::numeric_limits<double>::quiet_NaN()
+                                          : (i % 4 == 1 ? 0.5 : (i % 4 == 2 ? 0.0 : 0.9));
+                r.workKey = QStringLiteral("wk-%1").arg(i);
+                records.append(r);
+            }
+            model.setBooks(records);
+            for (const QString &order : {QStringLiteral("progress"), QStringLiteral("series"),
+                                         QStringLiteral("title"), QStringLiteral("author"),
+                                         QStringLiteral("added"), QStringLiteral("recent")}) {
+                model.setSortOrder(order);
+                QCOMPARE(model.count(), 12);
+                QVERIFY(!model.get(0).isEmpty());
+            }
+            model.setStatusFilter(QStringLiteral(" ALL "));
+            QCOMPARE(model.statusFilter(), QString());
+            QCOMPARE(model.count(), 12);
+            model.setFormatFilter(QStringLiteral(" All "));
+            QCOMPARE(model.formatFilter(), QString());
+            QCOMPARE(model.count(), 12);
+        }
+
+        // 6e. Batched collection additions in addFilesToCollection() emit
+        //     collectionsChanged ONCE instead of N times.
+        {
+            const int colId = lib.createCollection(QStringLiteral("Batch Shelf"));
+            QVERIFY(colId > 0);
+            QStringList paths;
+            for (int i = 0; i < 10; ++i) {
+                const QString p = dir.filePath(QStringLiteral("batch_%1.epub").arg(i));
+                QVERIFY(TestBooks::write(p, makeNamedEpub(QByteArray("Batch ") + QByteArray::number(i), "Ada",
+                                                          "<p>Batch content</p>")));
+                const int bid = lib.addBookFile(p);
+                QVERIFY(bid > 0);
+                paths.append(p);
+            }
+            QSignalSpy colSpy(&lib, &Library::collectionsChanged);
+            lib.addFilesToCollection(paths, colId);
+            QCOMPARE(colSpy.count(), 1);
+            for (const QString &p : paths)
+                QVERIFY(lib.isInCollection(lib.idForPath(p), colId));
+        }
     }
 };
 

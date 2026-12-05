@@ -141,12 +141,15 @@ FocusScope {
 
     Image {
         id: lightboxImage
+        readonly property real dpr: (typeof Screen !== "undefined" && Screen.devicePixelRatio > 0) ? Screen.devicePixelRatio : 1.0
         anchors.centerIn: parent
         anchors.horizontalCenterOffset: lightboxInner.panX
         anchors.verticalCenterOffset: lightboxInner.panY
         width: Math.max(120, lightboxInner.width - 96)
         height: Math.max(120, lightboxInner.height - (lightboxInner.caption !== "" ? 156 : 112))
         source: lightboxInner.visible ? lightboxInner.source : ""
+        sourceSize.width: Math.min(4096, Math.max(1024, Math.ceil(width * dpr * 2 / 256) * 256))
+        sourceSize.height: Math.min(4096, Math.max(1024, Math.ceil(height * dpr * 2 / 256) * 256))
         fillMode: Image.PreserveAspectFit
         asynchronous: true
         cache: false

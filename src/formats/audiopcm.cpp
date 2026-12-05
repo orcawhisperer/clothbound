@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace AudioPcm {
 
@@ -121,9 +122,16 @@ QByteArray pcmFromWav(const QByteArray &wav, int *sampleRate, bool strict) {
 }
 
 QByteArray wavFromPcm16(const QByteArray &pcm, int sampleRate, int channels) {
+    if (pcm.size() < 0)
+        return {};
+    const quint64 dataBytes = quint64(pcm.size());
+    if (dataBytes > quint64(std::numeric_limits<quint32>::max()) - 36ull)
+        return {};
     const quint16 ch = quint16(std::clamp(channels, 1, 2));
     const quint32 rate = quint32(qMax(1, sampleRate));
     const quint16 blockAlign = quint16(ch * 2);
+    if (quint64(rate) * quint64(blockAlign) > quint64(std::numeric_limits<quint32>::max()))
+        return {};
     QByteArray out;
     out.reserve(44 + pcm.size());
     auto put32 = [&out](quint32 v) {
@@ -135,7 +143,7 @@ QByteArray wavFromPcm16(const QByteArray &pcm, int sampleRate, int channels) {
         out.append(reinterpret_cast<const char *>(&le), 2);
     };
     out.append("RIFF");
-    put32(quint32(36 + pcm.size()));
+    put32(quint32(36ull + dataBytes));
     out.append("WAVEfmt ");
     put32(16);
     put16(1);
@@ -145,7 +153,7 @@ QByteArray wavFromPcm16(const QByteArray &pcm, int sampleRate, int channels) {
     put16(blockAlign);
     put16(16);
     out.append("data");
-    put32(quint32(pcm.size()));
+    put32(quint32(dataBytes));
     out.append(pcm);
     return out;
 }
@@ -163,9 +171,12 @@ QVector<float> pcm16ToFloat(const QByteArray &pcm) {
 
 QByteArray floatToPcm16(const QVector<float> &samples) {
     QByteArray out(samples.size() * 2, Qt::Uninitialized);
-    auto *to = reinterpret_cast<qint16 *>(out.data());
-    for (qsizetype n = 0; n < samples.size(); ++n)
-        to[n] = qToLittleEndian(qint16(std::clamp(std::lround(samples[n] * 32767.0f), -32768L, 32767L)));
+    char *dst = out.data();
+    for (qsizetype n = 0; n < samples.size(); ++n) {
+        const float s = std::isfinite(samples[n]) ? samples[n] : 0.0f;
+        const qint16 sample = qToLittleEndian(qint16(std::clamp(std::lround(double(s) * 32767.0), -32768L, 32767L)));
+        std::memcpy(dst + n * 2, &sample, sizeof(sample));
+    }
     return out;
 }
 

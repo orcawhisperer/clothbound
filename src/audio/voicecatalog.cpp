@@ -6,6 +6,7 @@
 #include "reader/reader.h"
 #include "audio/speech.h"
 #include "audio/speechplayer.h"
+#include "formats/audiopcm.h"
 
 #include <QDir>
 #include <QFile>
@@ -84,6 +85,10 @@ VoiceCatalog::VoiceCatalog(AiServices *ai, AudioCache *cache, Reader *reader, co
         m_previewBuffering = false;
         emit previewChanged();
     });
+    connect(m_player, &SpeechPlayer::sinkError, this, [this](const QString &message) {
+        stopPreview();
+        setProblem(message);
+    });
     QSqlQuery(QSqlDatabase::database(m_connection))
         .exec(QStringLiteral("CREATE TABLE IF NOT EXISTS designed_voices (id TEXT PRIMARY KEY, name TEXT NOT NULL,"
                              " description TEXT NOT NULL, gender TEXT NOT NULL, language TEXT NOT NULL,"
@@ -101,6 +106,10 @@ VoiceCatalog::~VoiceCatalog() {
         m_previewReply->abort();
     if (m_castingReply)
         m_castingReply->abort();
+    const auto forgets = std::exchange(m_forgetReplies, {});
+    for (const QPointer<Ai::Reply> &reply : forgets)
+        if (reply)
+            reply->abort();
 }
 
 QString VoiceCatalog::castingPrompt() {
@@ -164,9 +173,9 @@ void VoiceCatalog::refresh(bool force) {
     setProblem({});
     emit changed();
     Ai::Reply *reply = m_ai->speech()->listVoices({});
+    connect(reply, &Ai::Reply::finished, reply, &QObject::deleteLater);
     m_refreshReply = reply;
     connect(reply, &Ai::Reply::finished, this, [this, reply] {
-        reply->deleteLater();
         if (reply != m_refreshReply)
             return;
         m_refreshReply = nullptr;
@@ -366,9 +375,9 @@ void VoiceCatalog::loadStudioVoices() {
     const bool supportsStyle = studio->supportsStyle();
     const QString modelName = m_ai->localSpeechModel();
     Ai::Reply *reply = studio->listVoices(QString());
+    connect(reply, &Ai::Reply::finished, reply, &QObject::deleteLater);
     m_studioReply = reply;
     connect(reply, &Ai::Reply::finished, this, [this, reply, supportsStyle, modelName] {
-        reply->deleteLater();
         if (reply != m_studioReply)
             return;
         m_studioReply = nullptr;
@@ -427,27 +436,42 @@ void VoiceCatalog::synthesizePreview(int track, const QString &voiceId, const QS
     request.voice = voiceId;
     request.stream = true;
     Ai::Reply *reply = speaker->synthesize(request);
+    connect(reply, &Ai::Reply::finished, reply, &QObject::deleteLater);
     m_ai->track(reply);
     m_previewReply = reply;
     auto pcm = std::make_shared<QByteArray>();
-    connect(reply, &Ai::Reply::audioReceived, this, [this, track, pcm](const QByteArray &chunk) {
+    auto resampler = std::make_shared<StreamResampler>();
+    connect(reply, &Ai::Reply::audioReceived, this, [this, reply, track, pcm, resampler](const QByteArray &rawChunk) {
         if (track != m_previewTrack)
+            return;
+        const int srcRate = reply->sampleRate();
+        QByteArray chunk = rawChunk;
+        if (srcRate > 0 && srcRate != sampleRate) {
+            if (resampler->srcRate() != srcRate || resampler->dstRate() != sampleRate)
+                resampler->reset(srcRate, sampleRate);
+            chunk = resampler->processPcm16(rawChunk);
+        }
+        if (chunk.isEmpty())
             return;
         *pcm += chunk;
         m_player->appendAudio(track, chunk);
     });
-    connect(reply, &Ai::Reply::finished, this, [this, reply, track, pcm, key] {
-        reply->deleteLater();
+    connect(reply, &Ai::Reply::finished, this, [this, reply, track, pcm, resampler, key] {
         if (track != m_previewTrack)
             return;
+        const QByteArray tail = resampler->flushPcm16();
+        if (!tail.isEmpty()) {
+            *pcm += tail;
+            m_player->appendAudio(track, tail);
+        }
         m_player->finishTrack(track);
         if (reply->error()) {
             if (reply->error().kind != Ai::Error::Cancelled)
                 setProblem(m_ai->describe(int(reply->error().kind), reply->error().message));
             return;
         }
-        if (!pcm->isEmpty() && reply->sampleRate() > 0)
-            m_cache->store(key, *pcm, reply->sampleRate());
+        if (!pcm->isEmpty())
+            m_cache->store(key, *pcm, sampleRate);
     });
 }
 
@@ -559,10 +583,10 @@ void VoiceCatalog::cast(const QString &passage) {
     };
     setCasting(QStringLiteral("thinking"));
     Ai::Reply *reply = model->generate(request);
+    connect(reply, &Ai::Reply::finished, reply, &QObject::deleteLater);
     m_ai->track(reply);
     m_castingReply = reply;
     connect(reply, &Ai::Reply::finished, this, [this, reply] {
-        reply->deleteLater();
         if (reply != m_castingReply)
             return;
         if (reply->error()) {
@@ -617,10 +641,10 @@ void VoiceCatalog::design(const QVariantMap &proposal) {
                              {"language", design.language}};
     setCasting(QStringLiteral("designing"));
     Ai::Reply *reply = m_ai->voiceDesigner()->design(design);
+    connect(reply, &Ai::Reply::finished, reply, &QObject::deleteLater);
     m_ai->track(reply);
     m_castingReply = reply;
     connect(reply, &Ai::Reply::finished, this, [this, reply, design] {
-        reply->deleteLater();
         if (reply != m_castingReply)
             return;
         const Ai::Voice voice = reply->voices().value(0);
@@ -658,8 +682,13 @@ void VoiceCatalog::forget(const QString &voiceId) {
     if (m_previewing == voiceId)
         stopPreview();
     Ai::Reply *reply = m_ai->voiceDesigner()->forget(voiceId);
+    connect(reply, &Ai::Reply::finished, reply, &QObject::deleteLater);
+    m_forgetReplies.removeAll(nullptr);
+    m_forgetReplies.append(reply);
     connect(reply, &Ai::Reply::finished, this, [this, reply, voiceId] {
-        reply->deleteLater();
+        m_forgetReplies.removeAll(reply);
+        if (reply->error() && reply->error().kind == Ai::Error::Cancelled)
+            return;
         // Gone already is as good as deleted.
         if (reply->error() && reply->error().kind != Ai::Error::NotFound) {
             setProblem(m_ai->describe(int(reply->error().kind), reply->error().message));
@@ -705,14 +734,8 @@ void VoiceCatalog::playSample() {
         return;
     const int track = startPreview(m_designed.value("id").toString());
     QByteArray pcm = m_sample;
-    if (m_sampleRate > 0 && m_sampleRate != sampleRate) {
-        const qsizetype count = m_sample.size() / 2;
-        const auto *src = reinterpret_cast<const qint16 *>(m_sample.constData());
-        QVector<float> floats(count);
-        for (qsizetype i = 0; i < count; ++i)
-            floats[i] = src[i] / 32768.0f;
-        pcm = Speech::pcm16(Speech::resample(floats, m_sampleRate, sampleRate));
-    }
+    if (m_sampleRate > 0 && m_sampleRate != sampleRate)
+        pcm = AudioPcm::resamplePcm16(m_sample, m_sampleRate, sampleRate);
     m_player->appendAudio(track, pcm);
     m_player->finishTrack(track);
 }

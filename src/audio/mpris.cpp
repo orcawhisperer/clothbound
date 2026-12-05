@@ -10,25 +10,57 @@
 #include <QDBusMessage>
 #include <QUrl>
 #include <algorithm>
+#include <cmath>
 
 namespace {
 const QString path = QStringLiteral("/org/mpris/MediaPlayer2");
 const QString playerInterface = QStringLiteral("org.mpris.MediaPlayer2.Player");
+// Suppress minor estimated mpris:length jitter during lookahead clip completions.
+constexpr qint64 metadataLengthJitterThresholdUs = 5000000LL;
+
+bool metadataChangedSignificantly(const QVariantMap &prev, const QVariantMap &curr) {
+    if (prev.isEmpty() != curr.isEmpty())
+        return true;
+    const QString lengthKey = QStringLiteral("mpris:length");
+    if (prev.size() != curr.size())
+        return true;
+    for (auto it = curr.cbegin(); it != curr.cend(); ++it) {
+        if (it.key() == lengthKey)
+            continue;
+        const auto pit = prev.constFind(it.key());
+        if (pit == prev.cend() || pit.value() != it.value())
+            return true;
+    }
+    const bool prevHasLen = prev.contains(lengthKey);
+    const bool currHasLen = curr.contains(lengthKey);
+    if (prevHasLen != currHasLen)
+        return true;
+    if (prevHasLen) {
+        const qint64 oldLen = prev.value(lengthKey).toLongLong();
+        const qint64 newLen = curr.value(lengthKey).toLongLong();
+        if (qAbs(newLen - oldLen) >= metadataLengthJitterThresholdUs)
+            return true;
+    }
+    return false;
+}
 }
 
 Mpris::Mpris(Narration *narration, Reader *reader, Library *library, QObject *parent)
     : QObject(parent), m_narration(narration), m_reader(reader), m_library(library) {
     new MprisRoot(this);
     auto *player = new MprisPlayer(this);
-    connect(narration, &Narration::stateChanged, this, &Mpris::update);
-    connect(narration, &Narration::positionChanged, this, &Mpris::update);
-    connect(narration, &Narration::rateChanged, this, &Mpris::update);
-    connect(narration, &Narration::volumeChanged, this, &Mpris::update);
-    connect(narration, &Narration::seeked, this, [this, player](qint64 positionUs) {
-        if (m_registered)
-            emit player->Seeked(qlonglong(positionUs));
-    });
-    connect(reader, &Reader::bookChanged, this, &Mpris::update);
+    if (narration) {
+        connect(narration, &Narration::stateChanged, this, &Mpris::update);
+        connect(narration, &Narration::positionChanged, this, &Mpris::update);
+        connect(narration, &Narration::rateChanged, this, &Mpris::update);
+        connect(narration, &Narration::volumeChanged, this, &Mpris::update);
+        connect(narration, &Narration::seeked, this, [this, player](qint64 positionUs) {
+            if (m_registered)
+                emit player->Seeked(qlonglong(positionUs));
+        });
+    }
+    if (reader)
+        connect(reader, &Reader::bookChanged, this, &Mpris::update);
 }
 
 Mpris::~Mpris() {
@@ -40,15 +72,15 @@ Mpris::~Mpris() {
 }
 
 QString Mpris::playbackStatus() const {
-    if (!m_narration->active())
+    if (!m_narration || !m_narration->active())
         return QStringLiteral("Stopped");
     return m_narration->playing() ? QStringLiteral("Playing") : QStringLiteral("Paused");
 }
 
 QVariantMap Mpris::metadata() const {
-    if (!m_narration->active())
+    if (!m_narration || !m_narration->active())
         return {};
-    const int book = qMax(0, m_reader->bookId());
+    const int book = m_reader ? qMax(0, m_reader->bookId()) : 0;
     const int chapter = qMax(0, m_narration->chapter());
     QVariantMap map;
     map["mpris:trackid"] = QVariant::fromValue(
@@ -56,21 +88,57 @@ QVariantMap Mpris::metadata() const {
     const qint64 length = m_narration->durationUs();
     if (length > 0)
         map["mpris:length"] = QVariant::fromValue(qlonglong(length));
-    const QString title = m_reader->titleOfChapter(chapter);
-    map["xesam:title"] = title.isEmpty() ? m_reader->title() : title;
-    map["xesam:album"] = m_reader->title();
-    if (!m_reader->author().isEmpty())
+    const QString bookTitle = m_reader ? m_reader->title() : QString();
+    const QString title = m_reader ? m_reader->titleOfChapter(chapter) : QString();
+    map["xesam:title"] = title.isEmpty() ? bookTitle : title;
+    map["xesam:album"] = bookTitle;
+    if (m_reader && !m_reader->author().isEmpty())
         map["xesam:artist"] = QStringList{m_reader->author()};
     // The cover, without the cache-busting query the window uses.
-    const QString cover = m_library->coverUrl(m_reader->bookId()).section('?', 0, 0);
-    if (!cover.isEmpty())
-        map["mpris:artUrl"] = cover;
+    if (m_library && m_reader) {
+        const QString cover = m_library->coverUrl(m_reader->bookId()).section('?', 0, 0);
+        if (!cover.isEmpty())
+            map["mpris:artUrl"] = cover;
+    }
     return map;
+}
+
+QVariantMap Mpris::collectChanges() {
+    QVariantMap changed;
+    if (!m_narration)
+        return changed;
+    const QString status = playbackStatus();
+    if (status != m_status) {
+        m_status = status;
+        changed["PlaybackStatus"] = status;
+    }
+    const QVariantMap now = metadata();
+    if (metadataChangedSignificantly(m_metadata, now)) {
+        m_metadata = now;
+        changed["Metadata"] = now;
+        ++m_metadataAnnounceCount;
+    }
+    const double currentRate = m_narration->rate();
+    if (std::isfinite(currentRate) && !qFuzzyCompare(1.0 + currentRate, 1.0 + m_rate)) {
+        m_rate = currentRate;
+        changed["Rate"] = m_rate;
+    }
+    // Suppress 10 Hz D-Bus volume storms during quadratic sleep-timer fade-out/pause.
+    const double currentVol = m_narration->volume();
+    if (!m_narration->sleepVolumeManaged() && std::isfinite(currentVol) &&
+        !qFuzzyCompare(1.0 + currentVol, 1.0 + m_volume)) {
+        m_volume = currentVol;
+        changed["Volume"] = m_volume;
+        ++m_volumeAnnounceCount;
+    }
+    return changed;
 }
 
 // Clothbound is a player while it reads aloud, and gone from the desktop's list
 // of players otherwise.
 void Mpris::update() {
+    if (!m_narration)
+        return;
     QDBusConnection bus = QDBusConnection::sessionBus();
     if (!bus.isConnected())
         return;
@@ -105,25 +173,7 @@ void Mpris::update() {
     }
     if (!m_registered)
         return;
-    QVariantMap changed;
-    const QString status = playbackStatus();
-    if (status != m_status) {
-        m_status = status;
-        changed["PlaybackStatus"] = status;
-    }
-    const QVariantMap now = metadata();
-    if (now != m_metadata) {
-        m_metadata = now;
-        changed["Metadata"] = now;
-    }
-    if (!qFuzzyCompare(m_narration->rate(), m_rate)) {
-        m_rate = m_narration->rate();
-        changed["Rate"] = m_rate;
-    }
-    if (!qFuzzyCompare(m_narration->volume(), m_volume)) {
-        m_volume = m_narration->volume();
-        changed["Volume"] = m_volume;
-    }
+    const QVariantMap changed = collectChanges();
     if (!changed.isEmpty())
         announce(changed);
 }
@@ -146,32 +196,68 @@ void MprisRoot::Raise() { emit m_mpris->raiseRequested(); }
 
 MprisPlayer::MprisPlayer(Mpris *mpris) : QDBusAbstractAdaptor(mpris), m_mpris(mpris) {}
 
-double MprisPlayer::rate() const { return m_mpris->narration()->rate(); }
+double MprisPlayer::rate() const { return m_mpris && m_mpris->narration() ? m_mpris->narration()->rate() : 1.0; }
 void MprisPlayer::setRate(double rate) {
-    // Per MPRIS2 spec, setting Rate to 0 pauses playback.
-    if (rate <= 0.0)
-        m_mpris->narration()->pause();
+    Narration *n = m_mpris ? m_mpris->narration() : nullptr;
+    if (!n || !std::isfinite(rate) || rate < 0.0)
+        return;
+    // Per MPRIS 2.2 spec, Rate == 0.0 pauses playback; negative Rate is a no-op.
+    if (rate == 0.0)
+        n->pause();
     else
-        m_mpris->narration()->setRate(rate);
+        n->setRate(rate);
 }
-double MprisPlayer::volume() const { return m_mpris->narration()->volume(); }
-void MprisPlayer::setVolume(double volume) { m_mpris->narration()->setVolume(volume); }
-qlonglong MprisPlayer::position() const { return qlonglong(m_mpris->narration()->positionUs()); }
-void MprisPlayer::Next() { m_mpris->narration()->nextParagraph(); }
-void MprisPlayer::Previous() { m_mpris->narration()->previousParagraph(); }
-void MprisPlayer::Pause() { m_mpris->narration()->pause(); }
-void MprisPlayer::PlayPause() { m_mpris->narration()->toggle(); }
-void MprisPlayer::Stop() { m_mpris->narration()->stop(); }
-void MprisPlayer::Play() { m_mpris->narration()->resume(); }
+double MprisPlayer::volume() const { return m_mpris && m_mpris->narration() ? m_mpris->narration()->volume() : 1.0; }
+void MprisPlayer::setVolume(double volume) {
+    Narration *n = m_mpris ? m_mpris->narration() : nullptr;
+    if (!n || !std::isfinite(volume))
+        return;
+    n->setVolume(volume);
+}
+qlonglong MprisPlayer::position() const {
+    return m_mpris && m_mpris->narration() ? qlonglong(m_mpris->narration()->positionUs()) : 0;
+}
+void MprisPlayer::Next() {
+    if (Narration *n = m_mpris ? m_mpris->narration() : nullptr)
+        n->nextParagraph();
+}
+void MprisPlayer::Previous() {
+    if (Narration *n = m_mpris ? m_mpris->narration() : nullptr)
+        n->previousParagraph();
+}
+void MprisPlayer::Pause() {
+    if (Narration *n = m_mpris ? m_mpris->narration() : nullptr)
+        n->pause();
+}
+void MprisPlayer::PlayPause() {
+    if (Narration *n = m_mpris ? m_mpris->narration() : nullptr)
+        n->toggle();
+}
+void MprisPlayer::Stop() {
+    if (Narration *n = m_mpris ? m_mpris->narration() : nullptr)
+        n->stop();
+}
+void MprisPlayer::Play() {
+    if (Narration *n = m_mpris ? m_mpris->narration() : nullptr)
+        n->resume();
+}
 void MprisPlayer::Seek(qlonglong offsetUs) {
+    Narration *n = m_mpris ? m_mpris->narration() : nullptr;
+    if (!n)
+        return;
     // Clamp extreme D-Bus Seek deltas so downstream microsecond->sample scaling cannot overflow int64.
     constexpr qint64 maxSeekUs = 100LL * 365 * 24 * 3600 * 1000000LL;
-    m_mpris->narration()->seekByUs(std::clamp<qint64>(qint64(offsetUs), -maxSeekUs, maxSeekUs));
+    n->seekByUs(std::clamp<qint64>(qint64(offsetUs), -maxSeekUs, maxSeekUs));
 }
 void MprisPlayer::SetPosition(const QDBusObjectPath &trackId, qlonglong positionUs) {
+    Narration *n = m_mpris ? m_mpris->narration() : nullptr;
+    if (!n)
+        return;
     const QDBusObjectPath current = m_mpris->metadata().value(QStringLiteral("mpris:trackid")).value<QDBusObjectPath>();
-    if (current.path().isEmpty() || trackId.path() != current.path() || positionUs < 0)
+    const qint64 durationUs = n->durationUs();
+    if (current.path().isEmpty() || trackId.path() != current.path() || positionUs < 0 ||
+        qint64(positionUs) > durationUs)
         return;
     constexpr qint64 maxPosUs = 100LL * 365 * 24 * 3600 * 1000000LL;
-    m_mpris->narration()->seekToUs(std::min<qint64>(qint64(positionUs), maxPosUs));
+    n->seekToUs(std::min<qint64>(qint64(positionUs), maxPosUs));
 }

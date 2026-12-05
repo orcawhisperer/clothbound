@@ -1,3 +1,4 @@
+#include "library/libraryfinder.h"
 #include "library/scanner.h"
 #include "testbooks.h"
 
@@ -49,6 +50,7 @@ private slots:
     void symlinkCyclesFinishQuicklyAndValidSymlinksWork();
     void looseFilesScannedBeforeWatchedFolders();
     void depthCapBoundsDeepTrees();
+    void inodeDedupAcrossRootsAndKepubFinder();
 };
 
 void TestScannerFlatpak::prunesHiddenAndDependencyDirectories() {
@@ -275,6 +277,49 @@ void TestScannerFlatpak::depthCapBoundsDeepTrees() {
     QCOMPARE(listedSpy.count(), 1);
     const QStringList paths = listedSpy.at(0).at(0).toStringList();
     QCOMPARE(paths, QStringList{canonical(withinCap)});
+}
+
+void TestScannerFlatpak::inodeDedupAcrossRootsAndKepubFinder() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    const QString root = dir.filePath(QStringLiteral("books"));
+    const QString sub = root + QStringLiteral("/nested");
+    const QString aliasRoot = dir.filePath(QStringLiteral("books_alias"));
+    QVERIFY(QDir().mkpath(sub));
+    QVERIFY(makeSymlink(root, aliasRoot));
+
+    const QByteArray sampleEpub = TestBooks::epub2(tinyPng());
+    const QByteArray samplePdf = TestBooks::pdf("Inode", "Author");
+    const QString bookA = root + QStringLiteral("/alpha.epub");
+    const QString bookB = sub + QStringLiteral("/beta.kepub");
+    const QString bookC = sub + QStringLiteral("/gamma.pdf");
+    QVERIFY(TestBooks::write(bookA, sampleEpub));
+    QVERIFY(TestBooks::write(bookB, sampleEpub));
+    QVERIFY(TestBooks::write(bookC, samplePdf));
+
+    // Overlapping roots (parent + child + symlink alias) deduplicate by (st_dev, st_ino)
+    // across all roots in a single scan.
+    Scanner scanner(dir.filePath(QStringLiteral("covers")));
+    QSignalSpy listedSpy(&scanner, &Scanner::listed);
+    QSignalSpy bookReadSpy(&scanner, &Scanner::bookRead);
+    QSignalSpy finishedSpy(&scanner, &Scanner::finished);
+
+    scanner.scan({root, sub, aliasRoot}, {}, {});
+    QTRY_COMPARE_WITH_TIMEOUT(finishedSpy.count(), 1, 10000);
+    QCOMPARE(listedSpy.count(), 1);
+    const QStringList listedPaths = listedSpy.at(0).at(0).toStringList();
+    const QSet<QString> actual(listedPaths.cbegin(), listedPaths.cend());
+    const QSet<QString> expected{canonical(bookA), canonical(bookB), canonical(bookC)};
+    QCOMPARE(listedPaths.size(), 3);
+    QCOMPARE(actual, expected);
+    QCOMPARE(bookReadSpy.count(), 3);
+
+    // LibraryFinder::countByFormat() includes .kepub alongside .epub and .pdf.
+    const LibraryFinder::FormatCounts counts = LibraryFinder::countByFormat(root);
+    QCOMPARE(counts.epub, 2);
+    QCOMPARE(counts.pdf, 1);
+    QCOMPARE(counts.total(), 3);
 }
 
 QTEST_MAIN(TestScannerFlatpak)

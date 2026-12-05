@@ -3,6 +3,7 @@
 #include "ai/aiservices.h"
 #include "ai/localmodels.h"
 #include "audio/localspeech.h"
+#include "formats/tsanhandoff.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -14,8 +15,26 @@
 #include <QSysInfo>
 #include <QThread>
 #include <QThreadPool>
+#include <atomic>
+#include <memory>
 
 namespace {
+
+class SystemCheckPoolState : public QObject {
+public:
+    explicit SystemCheckPoolState(QObject *parent) : QObject(parent) { pool.setMaxThreadCount(1); }
+
+    QThreadPool pool;
+    std::shared_ptr<std::atomic<bool>> cancelled = std::make_shared<std::atomic<bool>>(false);
+};
+
+SystemCheckPoolState *poolStateFor(SystemCheck *owner) {
+    for (QObject *child : owner->children()) {
+        if (auto *state = dynamic_cast<SystemCheckPoolState *>(child))
+            return state;
+    }
+    return nullptr;
+}
 
 QString readFile(const QString &path) {
     QFile file(path);
@@ -39,9 +58,8 @@ QString prettyOsName() {
     return QSysInfo::prettyProductName();
 }
 
-double meminfoGb(const QString &meminfo, const QString &field) {
-    const QRegularExpression line(QStringLiteral("^%1:\\s+(\\d+) kB").arg(field), QRegularExpression::MultilineOption);
-    const auto match = line.match(meminfo);
+double meminfoGb(const QString &meminfo, const QRegularExpression &lineRx) {
+    const auto match = lineRx.match(meminfo);
     return match.hasMatch() ? match.captured(1).toDouble() / 1024.0 / 1024.0 : 0;
 }
 
@@ -82,6 +100,7 @@ std::function<LocalHardwareInfo()> SystemCheck::makeAsyncProbe() const { return 
 
 SystemCheck::SystemCheck(AiServices *ai, LocalSpeech *speech, QObject *parent)
     : QObject(parent), m_ai(ai), m_speech(speech) {
+    new SystemCheckPoolState(this);
     if (m_ai) {
         auto refreshSummary = [this] {
             if (!m_inspected)
@@ -94,7 +113,18 @@ SystemCheck::SystemCheck(AiServices *ai, LocalSpeech *speech, QObject *parent)
     }
 }
 
-SystemCheck::~SystemCheck() { cancel(); }
+SystemCheck::~SystemCheck() {
+    ++m_generation;
+    if (m_reply)
+        m_reply->abort();
+    m_running = false;
+    m_inspecting = false;
+    if (auto *state = poolStateFor(this)) {
+        state->cancelled->store(true, std::memory_order_release);
+        state->pool.clear();
+        state->pool.waitForDone();
+    }
+}
 
 void SystemCheck::rebuildSummary() {
     QVariantList rows;
@@ -148,20 +178,27 @@ void SystemCheck::rebuildSummary() {
 void SystemCheck::refresh(bool force) {
     if ((!force && m_inspected) || m_inspecting)
         return;
+    auto *state = poolStateFor(this);
+    if (!state)
+        return;
     m_inspecting = true;
-    QPointer<SystemCheck> self(this);
-    QThreadPool::globalInstance()->start([self] {
+    const auto cancelled = state->cancelled;
+    Clothbound::startPoolTask(&state->pool, [this, cancelled] {
+        if (cancelled->load(std::memory_order_acquire))
+            return;
         const Machine found = inspect();
+        if (cancelled->load(std::memory_order_acquire))
+            return;
         QMetaObject::invokeMethod(
-            qApp,
-            [self, found] {
-                if (!self)
+            this,
+            [this, found, cancelled] {
+                if (cancelled->load(std::memory_order_acquire))
                     return;
-                self->m_machine = found;
-                self->m_inspected = true;
-                self->m_inspecting = false;
-                self->rebuildSummary();
-                emit self->changed();
+                m_machine = found;
+                m_inspected = true;
+                m_inspecting = false;
+                rebuildSummary();
+                emit changed();
             },
             Qt::QueuedConnection);
     });
@@ -181,18 +218,29 @@ SystemCheck::Machine SystemCheck::inspect(const QString &root) {
     Machine machine;
     const QString base = QDir(root).absolutePath();
     const QString meminfo = readFile(base + QStringLiteral("/proc/meminfo"));
-    machine.memoryGb = meminfoGb(meminfo, QStringLiteral("MemTotal"));
-    machine.availableGb = meminfoGb(meminfo, QStringLiteral("MemAvailable"));
+    static const QRegularExpression memTotalRx(QStringLiteral("^MemTotal:\\s+(\\d+) kB"),
+                                               QRegularExpression::MultilineOption);
+    static const QRegularExpression memAvailableRx(QStringLiteral("^MemAvailable:\\s+(\\d+) kB"),
+                                                   QRegularExpression::MultilineOption);
+    machine.memoryGb = meminfoGb(meminfo, memTotalRx);
+    machine.availableGb = meminfoGb(meminfo, memAvailableRx);
     const QString cpuinfo = readFile(base + QStringLiteral("/proc/cpuinfo"));
-    machine.cores = int(cpuinfo.count(QRegularExpression(QStringLiteral("^processor\\s*:"), QRegularExpression::MultilineOption)));
+    static const QRegularExpression processorRx(QStringLiteral("^processor\\s*:"), QRegularExpression::MultilineOption);
+    machine.cores = int(cpuinfo.count(processorRx));
     if (machine.cores == 0)
         machine.cores = QThread::idealThreadCount();
-    const auto field = [&cpuinfo](const QString &name) {
-        const auto match = QRegularExpression(QStringLiteral("^%1\\s*:\\s*(.+)$").arg(name), QRegularExpression::MultilineOption).match(cpuinfo);
+    static const QRegularExpression modelNameRx(QStringLiteral("^model name\\s*:\\s*(.+)$"),
+                                                QRegularExpression::MultilineOption);
+    static const QRegularExpression flagsRx(QStringLiteral("^flags\\s*:\\s*(.+)$"),
+                                            QRegularExpression::MultilineOption);
+    static const QRegularExpression featuresRx(QStringLiteral("^Features\\s*:\\s*(.+)$"),
+                                               QRegularExpression::MultilineOption);
+    const auto field = [&cpuinfo](const QRegularExpression &rx) {
+        const auto match = rx.match(cpuinfo);
         return match.hasMatch() ? match.captured(1).trimmed() : QString();
     };
-    machine.processor = field(QStringLiteral("model name"));
-    const QString flags = field(QStringLiteral("flags")) + QLatin1Char(' ') + field(QStringLiteral("Features"));
+    machine.processor = field(modelNameRx);
+    const QString flags = field(flagsRx) + QLatin1Char(' ') + field(featuresRx);
     machine.architecture = flags.contains(QLatin1String("asimd")) ? QStringLiteral("aarch64")
                          : flags.contains(QLatin1String("sse2")) ? QStringLiteral("x86_64")
                                                                  : QSysInfo::currentCpuArchitecture();
@@ -336,22 +384,29 @@ QVariantMap SystemCheck::machine() const {
 void SystemCheck::run() {
     if (m_running)
         return;
+    auto *state = poolStateFor(this);
+    if (!state)
+        return;
     const int generation = ++m_generation;
     m_running = true;
     m_voiceSpeed = m_promptRate = m_answerRate = 0;
     emit changed();
-    QPointer<SystemCheck> self(this);
-    QThreadPool::globalInstance()->start([self, generation] {
+    const auto cancelled = state->cancelled;
+    Clothbound::startPoolTask(&state->pool, [this, generation, cancelled] {
+        if (cancelled->load(std::memory_order_acquire))
+            return;
         const Machine found = inspect();
+        if (cancelled->load(std::memory_order_acquire))
+            return;
         QMetaObject::invokeMethod(
-            qApp,
-            [self, found, generation] {
-                if (!self || generation != self->m_generation)
+            this,
+            [this, found, generation, cancelled] {
+                if (cancelled->load(std::memory_order_acquire) || generation != m_generation)
                     return;
-                self->m_machine = found;
-                self->m_inspected = true;
-                emit self->changed();
-                self->startBenchmark(generation);
+                m_machine = found;
+                m_inspected = true;
+                emit changed();
+                startBenchmark(generation);
             },
             Qt::QueuedConnection);
     });

@@ -1,15 +1,27 @@
 #include "library/libraryfinder.h"
 
+#include "formats/tsanhandoff.h"
+
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
-#include <QFutureWatcher>
-#include <QPointer>
+#include <QMetaObject>
+#include <QPair>
+#include <QSet>
 #include <QStandardPaths>
 #include <QThread>
-#include <QtConcurrentRun>
 #include <algorithm>
+#ifdef Q_OS_UNIX
+#include <sys/stat.h>
+#endif
 
-LibraryFinder::LibraryFinder(QObject *parent) : QObject(parent) {}
+LibraryFinder::LibraryFinder(QObject *parent) : QObject(parent) { m_pool.setMaxThreadCount(1); }
+
+LibraryFinder::~LibraryFinder() {
+    m_cancelled.store(true, std::memory_order_release);
+    m_pool.clear();
+    m_pool.waitForDone();
+}
 
 QStringList LibraryFinder::candidates(const QString &home, const QString &documents, const QString &downloads) {
     QStringList list{home + "/Books", home + "/books", home + "/Documents/Books", home + "/Calibre Library",
@@ -40,14 +52,32 @@ LibraryFinder::FormatCounts LibraryFinder::countByFormat(const QString &folder, 
     if (!root.exists())
         return counts;
 
-    // Iterative depth-bounded traversal so deep trees (node_modules, .git,
-    // deeply nested archives) are never descended past `depth`.
+    // Iterative depth-bounded traversal with (st_dev, st_ino) cycle guards so
+    // deep trees (node_modules, .git) and bind mounts are safely bounded.
     struct Frame {
         QString dirPath;
         int level;
     };
+    QSet<QPair<quint64, quint64>> visitedInodes;
+    auto markVisited = [&visitedInodes](const QString &path) {
+#ifdef Q_OS_UNIX
+        struct stat st {};
+        if (::stat(QFile::encodeName(path).constData(), &st) == 0) {
+            const QPair<quint64, quint64> devIno{quint64(st.st_dev), quint64(st.st_ino)};
+            if (visitedInodes.contains(devIno))
+                return false;
+            visitedInodes.insert(devIno);
+        }
+#else
+        Q_UNUSED(path);
+#endif
+        return true;
+    };
+
+    const QString rootPath = QDir::cleanPath(root.absolutePath());
+    markVisited(rootPath);
     QList<Frame> stack;
-    stack.append({QDir::cleanPath(root.absolutePath()), 0});
+    stack.append({rootPath, 0});
     while (!stack.isEmpty() && counts.total() < cap) {
         const Frame frame = stack.takeLast();
         const QDir dir(frame.dirPath);
@@ -61,12 +91,16 @@ LibraryFinder::FormatCounts LibraryFinder::countByFormat(const QString &folder, 
                     continue;
                 if (entry.fileName() == QLatin1String("node_modules"))
                     continue;
-                stack.append({entry.absoluteFilePath(), frame.level + 1});
+                const QString childPath = entry.absoluteFilePath();
+                if (!markVisited(childPath))
+                    continue;
+                stack.append({childPath, frame.level + 1});
             } else if (entry.isFile()) {
                 const QString name = entry.fileName();
                 if (name.endsWith(QLatin1String(".pdf"), Qt::CaseInsensitive))
                     ++counts.pdf;
-                else if (name.endsWith(QLatin1String(".epub"), Qt::CaseInsensitive))
+                else if (name.endsWith(QLatin1String(".epub"), Qt::CaseInsensitive) ||
+                         name.endsWith(QLatin1String(".kepub"), Qt::CaseInsensitive))
                     ++counts.epub;
             }
         }
@@ -122,14 +156,21 @@ void LibraryFinder::find(const QStringList &watched) {
     const QString home = QDir::homePath();
     const QStringList places = candidates(home, QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation),
                                           QStandardPaths::writableLocation(QStandardPaths::DownloadLocation));
-    auto *watcher = new QFutureWatcher<QVariantList>(this);
-    connect(watcher, &QFutureWatcher<QVariantList>::finished, this, [this, watcher, generation] {
-        watcher->deleteLater();
-        if (generation != m_generation)
+    Clothbound::startPoolTask(&m_pool, [this, places, watched, home, generation] {
+        if (m_cancelled.load(std::memory_order_acquire))
             return;
-        m_found = watcher->result();
-        m_searching = false;
-        emit changed();
+        QVariantList results = search(places, watched, home);
+        if (m_cancelled.load(std::memory_order_acquire))
+            return;
+        QMetaObject::invokeMethod(
+            this,
+            [this, generation, results = std::move(results)]() mutable {
+                if (generation != m_generation || m_cancelled.load(std::memory_order_acquire))
+                    return;
+                m_found = std::move(results);
+                m_searching = false;
+                emit changed();
+            },
+            Qt::QueuedConnection);
     });
-    watcher->setFuture(QtConcurrent::run([places, watched, home] { return search(places, watched, home); }));
 }

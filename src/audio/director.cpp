@@ -9,12 +9,28 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMetaObject>
 #include <algorithm>
 
 namespace {
 constexpr int maxDirectorPromptChars = 28000;
 constexpr double estimatedDirectorCost = 0.005;
 constexpr int maxPdfBatchPages = 8;
+
+template <typename T>
+void deliverAsync(QObject *context, QObject *fallback, std::function<void(const T &)> done, T value) {
+    if (!done)
+        return;
+    QObject *target = context ? context : fallback;
+    QPointer<QObject> guard(target);
+    QMetaObject::invokeMethod(
+        target,
+        [guard, done = std::move(done), value = std::move(value)] {
+            if (guard)
+                done(value);
+        },
+        Qt::QueuedConnection);
+}
 }
 
 Director::Director(AiServices *ai, AudioCache *cache, Reader *reader, QObject *parent)
@@ -23,6 +39,7 @@ Director::Director(AiServices *ai, AudioCache *cache, Reader *reader, QObject *p
 Director::~Director() { cancel(); }
 
 void Director::cancel() {
+    m_pdfBatchCache.reset();
     const auto replies = std::exchange(m_replies, {});
     for (const QPointer<Ai::Reply> &reply : replies)
         if (reply)
@@ -118,25 +135,25 @@ std::optional<QMap<int, QString>> Director::kept(int chapter, const QList<Speech
 void Director::ask(int chapter, const QList<SpeechBlock> &blocks, const QString &performance, QObject *context,
                    std::function<void(const QMap<int, QString> &)> done) {
     if (!canDirect(blocks)) {
-        done({});
+        deliverAsync(context, this, std::move(done), QMap<int, QString>{});
         return;
     }
     Ai::Provider *provider = m_ai->textProviderFor(QStringLiteral("director"));
     Ai::TextModel *model = m_ai->textFor(QStringLiteral("director"));
     if (!model || (provider && !provider->isLocal() && !m_ai->fitsBudget(estimatedDirectorCost))) {
-        done({});
+        deliverAsync(context, this, std::move(done), QMap<int, QString>{});
         return;
     }
     const Ai::TextRequest question = request(chapter, blocks, performance);
     const QString keptAs = key(question);
     const int count = int(blocks.size());
     Ai::Reply *reply = model->generate(question);
+    connect(reply, &Ai::Reply::finished, reply, &QObject::deleteLater);
     m_ai->track(reply);
     m_replies.removeAll(nullptr);
     m_replies.append(reply);
     QPointer<QObject> guard(context ? context : this);
     connect(reply, &Ai::Reply::finished, this, [this, reply, keptAs, count, guard, done] {
-        reply->deleteLater();
         m_replies.removeAll(reply);
         if (!guard)
             return;
@@ -208,25 +225,33 @@ QHash<int, QMap<int, QString>> Director::splitMoodsByPage(const QMap<int, QStrin
     return byPage;
 }
 
-Director::PdfBatch Director::buildPdfBatch(int page) const {
-    PdfBatch batch;
+const Director::PdfBatch &Director::buildPdfBatch(int page) const {
     const auto [first, last] = pdfBatchRange(m_reader, page);
+    const int bookId = m_reader ? m_reader->bookId() : 0;
+    const QString title = m_reader ? m_reader->title() : QString();
+    if (m_pdfBatchCache && m_pdfBatchCache->bookId == bookId && m_pdfBatchCache->firstPage == first &&
+        m_pdfBatchCache->lastPage == last && m_pdfBatchCache->title == title) {
+        return *m_pdfBatchCache;
+    }
+    PdfBatch batch;
+    batch.bookId = bookId;
+    batch.title = title;
     batch.firstPage = first;
     batch.lastPage = last;
-    if (!m_reader || m_reader->format() != QLatin1String("pdf"))
-        return batch;
-    for (int p = first; p <= last; ++p) {
-        const QJsonArray arr = PdfBook::speakable(m_reader->pdfPageText(p), m_reader->title());
-        const QList<SpeechBlock> pageBlocks =
-            Speech::parseBlocks(QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact)));
-        batch.ranges.insert(p, {int(batch.blocks.size()), int(pageBlocks.size())});
-        batch.blocks.append(pageBlocks);
+    if (m_reader && m_reader->format() == QLatin1String("pdf")) {
+        for (int p = first; p <= last; ++p) {
+            const QList<SpeechBlock> pageBlocks =
+                Speech::parseBlocks(PdfBook::speakable(m_reader->pdfPageText(p), title));
+            batch.ranges.insert(p, {int(batch.blocks.size()), int(pageBlocks.size())});
+            batch.blocks.append(pageBlocks);
+        }
     }
-    return batch;
+    m_pdfBatchCache = std::move(batch);
+    return *m_pdfBatchCache;
 }
 
 std::optional<QHash<int, QMap<int, QString>>> Director::keptPdfBatch(int page, const QString &performance) const {
-    const PdfBatch batch = buildPdfBatch(page);
+    const PdfBatch &batch = buildPdfBatch(page);
     const auto combined = kept(batch.firstPage, batch.blocks, performance);
     if (!combined)
         return std::nullopt;
@@ -235,12 +260,12 @@ std::optional<QHash<int, QMap<int, QString>>> Director::keptPdfBatch(int page, c
 
 void Director::askPdfBatch(int page, const QString &performance, QObject *context,
                            std::function<void(const QHash<int, QMap<int, QString>> &byPage)> done) {
-    const PdfBatch batch = buildPdfBatch(page);
+    const PdfBatch &batch = buildPdfBatch(page);
     if (batch.blocks.isEmpty()) {
         QHash<int, QMap<int, QString>> empty;
         for (int p = batch.firstPage; p <= batch.lastPage; ++p)
             empty.insert(p, {});
-        done(empty);
+        deliverAsync(context, this, std::move(done), std::move(empty));
         return;
     }
     ask(batch.firstPage, batch.blocks, performance, context,

@@ -103,6 +103,7 @@ signals:
     void problemOccurred(const QString &message);
 
 private:
+    friend class ClothboundTests;
     QString resolveVoice() const;
     int indexOfChunk(int trackId) const;
     void pump();

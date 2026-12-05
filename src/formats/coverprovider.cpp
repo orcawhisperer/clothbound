@@ -1,18 +1,23 @@
 #include "formats/coverprovider.h"
 
+#include "formats/bookinfo.h"
 #include "formats/tsanhandoff.h"
 
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QImageIOHandler>
 #include <QImageReader>
+#include <QImageWriter>
 #include <QMetaObject>
 #include <QPainter>
 #include <QPainterPath>
 #include <QRunnable>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QThreadPool>
 #include <QUrl>
@@ -21,12 +26,73 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <mutex>
+#ifdef Q_OS_UNIX
+#include <fcntl.h>
+#include <sys/stat.h>
+#endif
 
 QMutex CoverProvider::s_mutex;
 // Cap at 24 MiB of pre-rounded cover thumbnails (~80-150 covers depending on DPR).
 QCache<QString, QImage> CoverProvider::s_cache(24 * 1024 * 1024);
 
 namespace {
+
+constexpr int kMaxCoverDimension = 16384;
+constexpr qint64 kMaxCoverPixels = 40ll * 1024 * 1024;
+constexpr int kMaxOutputDimension = 2048;
+constexpr int kRegeneratedCoverHeight = 900;
+constexpr qint64 kLruTouchIntervalSecs = 60;
+
+QString expectedCoverFilenameForBook(const QString &bookPath) {
+    return QString::fromLatin1(QCryptographicHash::hash(bookPath.toUtf8(), QCryptographicHash::Sha1).toHex().left(20)) +
+           QStringLiteral(".jpg");
+}
+
+bool touchCoverMtimeIfStale(const QString &filePath, qint64 existingMtimeSecs, qint64 *updatedMtimeSecs) {
+    const qint64 nowSecs = QDateTime::currentSecsSinceEpoch();
+    if (nowSecs - existingMtimeSecs <= kLruTouchIntervalSecs)
+        return false;
+    bool touched = false;
+#ifdef Q_OS_UNIX
+    touched = (::utimensat(AT_FDCWD, QFile::encodeName(filePath).constData(), nullptr, AT_SYMLINK_NOFOLLOW) == 0);
+#else
+    QFile f(filePath);
+    if (f.open(QIODevice::ReadWrite | QIODevice::ExistingOnly)) {
+        touched = f.setFileTime(QDateTime::currentDateTimeUtc(), QFileDevice::FileModificationTime);
+        f.close();
+    }
+#endif
+    if (touched && updatedMtimeSecs)
+        *updatedMtimeSecs = QFileInfo(filePath).lastModified().toSecsSinceEpoch();
+    return touched;
+}
+
+bool regenerateCoverIfAllowed(const QString &coverFilePath, const QString &bookPath, const std::atomic_bool &cancelled) {
+    if (coverFilePath.isEmpty() || bookPath.isEmpty() || cancelled.load(std::memory_order_relaxed))
+        return false;
+    const QFileInfo bookFi(bookPath);
+    if (!bookFi.exists() || !bookFi.isFile() || !BookFiles::isBook(bookPath))
+        return false;
+    const QFileInfo coverFi(coverFilePath);
+    const QString fileName = coverFi.fileName();
+    const QString canonBook = bookFi.canonicalFilePath();
+    const bool nameMatches = (fileName == expectedCoverFilenameForBook(bookPath)) ||
+                             (!canonBook.isEmpty() && fileName == expectedCoverFilenameForBook(canonBook));
+    if (!nameMatches)
+        return false;
+    const BookInfo info = BookFiles::read(bookPath, kRegeneratedCoverHeight);
+    if (cancelled.load(std::memory_order_relaxed) || info.cover.isNull())
+        return false;
+    if (!QDir().mkpath(coverFi.absolutePath()))
+        return false;
+    QSaveFile out(coverFilePath);
+    if (!out.open(QIODevice::WriteOnly))
+        return false;
+    QImageWriter writer(&out, "jpeg");
+    writer.setQuality(88);
+    return writer.write(info.cover) && out.commit();
+}
 
 QPainterPath asymmetricCoverPath(qreal w, qreal h, qreal spineR, qreal edgeR) {
     const qreal sr = std::clamp<qreal>(spineR, 0.0, std::min(w, h) * 0.5);
@@ -71,8 +137,10 @@ private:
 
 class CoverResponse : public QQuickImageResponse, public QRunnable {
 public:
-    CoverResponse(QString filePath, QSize requestedSize, qreal radiusPx, qreal spineRadiusPx, qreal boxWidthPx)
+    CoverResponse(QString filePath, QString bookPath, QSize requestedSize, qreal radiusPx, qreal spineRadiusPx,
+                  qreal boxWidthPx)
         : m_filePath(std::move(filePath)),
+          m_bookPath(std::move(bookPath)),
           m_requestedSize(requestedSize),
           m_radiusPx(radiusPx),
           m_spineRadiusPx(spineRadiusPx),
@@ -94,27 +162,47 @@ public:
         }
         CoverProvider::maybeScheduleCacheGc();
 
-        const QFileInfo fi(m_filePath);
+        QFileInfo fi(m_filePath);
+        if (!fi.exists() && !m_bookPath.isEmpty()) {
+            if (regenerateCoverIfAllowed(m_filePath, m_bookPath, m_cancelled))
+                fi.refresh();
+        }
         if (m_cancelled.load(std::memory_order_relaxed) || !fi.exists() || !fi.isFile()) {
             emit finished();
             return;
         }
-        const QString cacheKey = QStringLiteral("%1|%2|%3x%4|r=%5|sr=%6|bw=%7")
-                                     .arg(m_filePath)
-                                     .arg(fi.lastModified().toSecsSinceEpoch())
-                                     .arg(m_requestedSize.width())
-                                     .arg(m_requestedSize.height())
-                                     .arg(qRound(m_radiusPx))
-                                     .arg(qRound(m_spineRadiusPx))
-                                     .arg(qRound(m_boxWidthPx));
-        if (const QImage hit = CoverProvider::cached(cacheKey); !hit.isNull()) {
+
+        auto makeKey = [&](qint64 mtimeSecs) {
+            return QStringLiteral("%1|%2|%3x%4|r=%5|sr=%6|bw=%7")
+                .arg(m_filePath)
+                .arg(mtimeSecs)
+                .arg(m_requestedSize.width())
+                .arg(m_requestedSize.height())
+                .arg(qRound(m_radiusPx))
+                .arg(qRound(m_spineRadiusPx))
+                .arg(qRound(m_boxWidthPx));
+        };
+
+        qint64 mtimeSecs = fi.lastModified().toSecsSinceEpoch();
+        const QString initialKey = makeKey(mtimeSecs);
+        if (const QImage hit = CoverProvider::cached(initialKey); !hit.isNull()) {
+            qint64 newMtimeSecs = mtimeSecs;
+            if (touchCoverMtimeIfStale(m_filePath, mtimeSecs, &newMtimeSecs) && newMtimeSecs != mtimeSecs)
+                CoverProvider::storeCached(makeKey(newMtimeSecs), hit);
             m_image = hit;
             emit finished();
             return;
         }
+        if (touchCoverMtimeIfStale(m_filePath, mtimeSecs, &mtimeSecs)) {
+            if (const QImage hit = CoverProvider::cached(makeKey(mtimeSecs)); !hit.isNull()) {
+                m_image = hit;
+                emit finished();
+                return;
+            }
+        }
         QImage out = CoverProvider::renderCoverImage(m_filePath, m_requestedSize, m_radiusPx, m_spineRadiusPx, m_boxWidthPx);
         if (!m_cancelled.load(std::memory_order_relaxed) && !out.isNull()) {
-            CoverProvider::storeCached(cacheKey, out);
+            CoverProvider::storeCached(makeKey(mtimeSecs), out);
             m_image = std::move(out);
         }
         emit finished();
@@ -122,6 +210,7 @@ public:
 
 private:
     QString m_filePath;
+    QString m_bookPath;
     QSize m_requestedSize;
     qreal m_radiusPx;
     qreal m_spineRadiusPx;
@@ -153,21 +242,49 @@ QImage CoverProvider::renderCoverImage(const QString &filePath, const QSize &req
                                        qreal spineRadiusPx, qreal boxWidthPx) {
     if (filePath.isEmpty())
         return {};
+    static std::once_flag limitOnce;
+    std::call_once(limitOnce, [] { QImageReader::setAllocationLimit(64); });
+
     QImageReader reader(filePath);
     reader.setAutoTransform(true);
+
+    const bool hasRequested = requestedSize.width() > 0 || requestedSize.height() > 0;
+    const int maxW = hasRequested ? (requestedSize.width() > 0 ? qMin(requestedSize.width(), kMaxOutputDimension) : 640)
+                                  : kMaxOutputDimension;
+    const int maxH = hasRequested ? (requestedSize.height() > 0 ? qMin(requestedSize.height(), kMaxOutputDimension) : 640)
+                                  : kMaxOutputDimension;
+
     const QSize nativeSize = reader.size();
-    if (nativeSize.isValid() && (requestedSize.width() > 0 || requestedSize.height() > 0)) {
-        const int maxW = requestedSize.width() > 0 ? requestedSize.width() : 640;
-        const int maxH = requestedSize.height() > 0 ? requestedSize.height() : 640;
-        if (nativeSize.width() > maxW || nativeSize.height() > maxH) {
-            const QSize scaled = nativeSize.scaled(maxW, maxH, Qt::KeepAspectRatio);
-            if (scaled.isValid() && !scaled.isEmpty())
+    if (nativeSize.isValid()) {
+        if (nativeSize.width() <= 0 || nativeSize.height() <= 0)
+            return {};
+        const bool transposed = (int(reader.transformation()) & int(QImageIOHandler::TransformationRotate90)) != 0;
+        const QSize preTransformBounds = transposed ? QSize(maxH, maxW) : QSize(maxW, maxH);
+        const qint64 pixels = qint64(nativeSize.width()) * qint64(nativeSize.height());
+        const bool oversized = nativeSize.width() > kMaxCoverDimension || nativeSize.height() > kMaxCoverDimension ||
+                               pixels > kMaxCoverPixels;
+        const bool needsScale = oversized || nativeSize.width() > preTransformBounds.width() ||
+                                nativeSize.height() > preTransformBounds.height();
+        if (needsScale) {
+            if (reader.supportsOption(QImageIOHandler::ScaledSize)) {
+                QSize scaled = nativeSize.scaled(preTransformBounds, Qt::KeepAspectRatio);
+                scaled.setWidth(qMax(1, scaled.width()));
+                scaled.setHeight(qMax(1, scaled.height()));
                 reader.setScaledSize(scaled);
+            } else if (oversized) {
+                return {};
+            }
         }
     }
-    const QImage decoded = reader.read();
+    QImage decoded = reader.read();
     if (decoded.isNull())
         return {};
+    if (decoded.width() <= 0 || decoded.height() <= 0 || decoded.width() > kMaxCoverDimension ||
+        decoded.height() > kMaxCoverDimension || qint64(decoded.width()) * qint64(decoded.height()) > kMaxCoverPixels) {
+        return {};
+    }
+    if (decoded.width() > maxW || decoded.height() > maxH)
+        decoded = decoded.scaled(maxW, maxH, Qt::KeepAspectRatio, Qt::SmoothTransformation);
 
     const int w = decoded.width();
     const int h = decoded.height();
@@ -293,21 +410,27 @@ QQuickImageResponse *CoverProvider::requestImageResponse(const QString &id, cons
     const QString encodedPath = id.section(QLatin1Char('?'), 0, 0);
     const QString rawSource = QUrl::fromPercentEncoding(encodedPath.toUtf8());
     QString filePath = rawSource;
+    QString bookPath;
     if (rawSource.startsWith(QLatin1String("file://"), Qt::CaseInsensitive)) {
         const QUrl u(rawSource);
-        if (u.isLocalFile())
+        if (u.isLocalFile()) {
             filePath = u.toLocalFile();
+            bookPath = QUrlQuery(u).queryItemValue(QStringLiteral("book"), QUrl::FullyDecoded);
+        }
     }
     if (filePath.isEmpty())
         return new CachedCoverResponse(QImage());
 
     const QUrlQuery query(id.section(QLatin1Char('?'), 1));
+    if (bookPath.isEmpty())
+        bookPath = query.queryItemValue(QStringLiteral("book"), QUrl::FullyDecoded);
     const qreal radiusPx = query.queryItemValue(QStringLiteral("r")).toDouble();
     const qreal spineRadiusPx = query.queryItemValue(QStringLiteral("sr")).toDouble();
     const qreal boxWidthPx = query.queryItemValue(QStringLiteral("bw")).toDouble();
 
     // Defer QFileInfo::exists()/stat() and disk decode off the GUI thread.
-    auto *response = new CoverResponse(std::move(filePath), requestedSize, radiusPx, spineRadiusPx, boxWidthPx);
+    auto *response =
+        new CoverResponse(std::move(filePath), std::move(bookPath), requestedSize, radiusPx, spineRadiusPx, boxWidthPx);
     Clothbound::startPoolRunnable(QThreadPool::globalInstance(), response);
     return response;
 }

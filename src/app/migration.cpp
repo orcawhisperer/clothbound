@@ -9,6 +9,7 @@
 #include <QSet>
 #include <QSettings>
 #include <QSqlDatabase>
+#include <QSqlError>
 #include <QSqlQuery>
 #include <QStandardPaths>
 #include <QUuid>
@@ -125,24 +126,47 @@ bool copyFileSync(const QString &srcPath, const QString &dstPath) {
     return true;
 }
 
+enum class SqliteCopyStatus {
+    NotSqlite,
+    Copied,
+    Failed,
+};
+
 // Checkpoints WAL and creates a consistent, self-contained SQLite copy at
-// `dstPath` via VACUUM INTO (or checkpoint + sync copy fallback).
-// Returns true if the file was handled as a valid SQLite database (meaning
-// transient -wal/-shm sidecars should be skipped).
-bool copySqliteCleanly(const QString &srcPath, const QString &dstPath) {
+// `dstPath` via VACUUM INTO (or checkpoint + sync copy fallback only when
+// PRAGMA wal_checkpoint(TRUNCATE) confirms busy == 0 and all frames flushed).
+SqliteCopyStatus copySqliteCleanlyStatus(const QString &srcPath, const QString &dstPath, bool allowVacuum) {
     QFile::remove(dstPath);
     const QString connName = QStringLiteral("migration-sql-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    bool readableSqlite = false;
+    bool busyOrLocked = false;
     bool vacuumOk = false;
     bool checkpointOk = false;
     {
         QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connName);
         db.setDatabaseName(srcPath);
         if (db.open()) {
-            QSqlQuery q(db);
-            q.exec(QStringLiteral("PRAGMA busy_timeout = 4000"));
-            // Verify this is actually a readable SQLite database before writing.
-            if (q.exec(QStringLiteral("SELECT 1 FROM sqlite_master LIMIT 1"))) {
-                checkpointOk = q.exec(QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)"));
+            {
+                QSqlQuery q(db);
+                q.exec(QStringLiteral("PRAGMA busy_timeout = 4000"));
+                // Verify this is actually a readable SQLite database before writing.
+                if (q.exec(QStringLiteral("SELECT 1 FROM sqlite_master LIMIT 1"))) {
+                    readableSqlite = true;
+                    q.finish();
+                    if (q.exec(QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)")) && q.next()) {
+                        const int busy = q.value(0).toInt();
+                        const int logFrames = q.value(1).toInt();
+                        const int checkpointed = q.value(2).toInt();
+                        checkpointOk = (busy == 0 && (logFrames <= 0 || checkpointed >= logFrames));
+                    }
+                    q.finish();
+                } else {
+                    const QString nativeCode = q.lastError().nativeErrorCode();
+                    if (nativeCode == QLatin1String("5") || nativeCode == QLatin1String("6"))
+                        busyOrLocked = true;
+                }
+            }
+            if (readableSqlite && allowVacuum) {
                 QSqlQuery vac(db);
                 vac.prepare(QStringLiteral("VACUUM INTO ?"));
                 vac.addBindValue(dstPath);
@@ -153,15 +177,18 @@ bool copySqliteCleanly(const QString &srcPath, const QString &dstPath) {
     }
     QSqlDatabase::removeDatabase(connName);
 
+    if (!readableSqlite)
+        return busyOrLocked ? SqliteCopyStatus::Failed : SqliteCopyStatus::NotSqlite;
+
     if (vacuumOk) {
         QFile::setPermissions(dstPath, QFile::permissions(srcPath));
         fsyncPath(dstPath);
-        return true;
+        return SqliteCopyStatus::Copied;
     }
     QFile::remove(dstPath);
     if (checkpointOk)
-        return copyFileSync(srcPath, dstPath);
-    return false;
+        return copyFileSync(srcPath, dstPath) ? SqliteCopyStatus::Copied : SqliteCopyStatus::Failed;
+    return SqliteCopyStatus::Failed;
 }
 
 bool copyDirectoryTree(const QString &srcDir, const QString &dstDir, const QString &rootSrcClean,
@@ -185,8 +212,11 @@ bool copyDirectoryTree(const QString &srcDir, const QString &dstDir, const QStri
         if (::lstat(QFile::encodeName(srcChild).constData(), &st) != 0 || !S_ISREG(st.st_mode))
             continue;
         const QString dstChild = dstDir + QLatin1Char('/') + name;
-        if (copySqliteCleanly(srcChild, dstChild))
+        const SqliteCopyStatus status = copySqliteCleanlyStatus(srcChild, dstChild, true);
+        if (status == SqliteCopyStatus::Copied)
             handledSqliteBases.insert(name);
+        else if (status == SqliteCopyStatus::Failed)
+            return false;
     }
 
     for (const QFileInfo &entry : entries) {
@@ -423,11 +453,36 @@ QString migrationLockPath(const Paths &paths) {
          QLatin1Char('|') + QDir::cleanPath(paths.newCacheDir))
             .toUtf8();
     const QByteArray digest = QCryptographicHash::hash(key, QCryptographicHash::Sha1).toHex().left(16);
-    return QDir::tempPath() + QStringLiteral("/clothbound-migration-") + QString::fromLatin1(digest) +
-           QStringLiteral(".lock");
+    const QString lockName =
+        QStringLiteral("clothbound-migration-") + QString::fromLatin1(digest) + QStringLiteral(".lock");
+
+    const QString runtimeDir = qEnvironmentVariable("XDG_RUNTIME_DIR");
+    if (!runtimeDir.isEmpty()) {
+        struct stat st {};
+        if (::lstat(QFile::encodeName(runtimeDir).constData(), &st) == 0 && S_ISDIR(st.st_mode) &&
+            st.st_uid == ::geteuid()) {
+            return runtimeDir + QLatin1Char('/') + lockName;
+        }
+    }
+
+    QString lockDir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+    if (lockDir.isEmpty())
+        lockDir = QDir::homePath() + QStringLiteral("/.config/clothbound");
+    // Avoid creating a lock file directly inside `paths.newConfigDir`, which
+    // would make dirHasEntries(paths.newConfigDir) true and block first-run
+    // config migration when XDG_RUNTIME_DIR is unavailable.
+    if (!paths.newConfigDir.isEmpty() && QDir::cleanPath(lockDir) == QDir::cleanPath(paths.newConfigDir))
+        lockDir = QFileInfo(lockDir).absolutePath() + QStringLiteral("/.clothbound-locks");
+    QDir().mkpath(lockDir);
+    ::chmod(QFile::encodeName(lockDir).constData(), 0700);
+    return lockDir + QLatin1Char('/') + lockName;
 }
 
 }  // namespace
+
+bool copySqliteCleanly(const QString &srcPath, const QString &dstPath, bool allowVacuum) {
+    return copySqliteCleanlyStatus(srcPath, dstPath, allowVacuum) == SqliteCopyStatus::Copied;
+}
 
 bool copyDirectorySafely(const QString &srcDir, const QString &dstDir, const QString &finalDstDir) {
     if (srcDir.isEmpty() || dstDir.isEmpty())
@@ -507,6 +562,15 @@ bool isLegacyCacheDir(const QString &cacheDir) {
 
 Result run(const Paths &paths) {
     Result result;
+
+    // Fast path: short-circuit before creating or acquiring any lock file when
+    // no legacy "dogear" directories exist and no legacy voice sentinel remains.
+    const bool hasLegacyConfig = !paths.legacyConfigDir.isEmpty() && QFileInfo(paths.legacyConfigDir).isDir();
+    const bool hasLegacyData = !paths.legacyDataDir.isEmpty() && QFileInfo(paths.legacyDataDir).isDir();
+    const bool hasLegacyCache = !paths.legacyCacheDir.isEmpty() && QFileInfo(paths.legacyCacheDir).isDir();
+    const bool needsVoiceSentinel = !paths.newDataDir.isEmpty() && hasLegacyVoiceSentinel(paths.newDataDir);
+    if (!hasLegacyConfig && !hasLegacyData && !hasLegacyCache && !needsVoiceSentinel)
+        return result;
 
     // Serialize concurrent GUI/CLI/MCP startups so only one process migrates.
     QLockFile lock(migrationLockPath(paths));

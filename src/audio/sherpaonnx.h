@@ -6,7 +6,9 @@
 // downloaded on first use and loaded at run time; these declarations must
 // match its version exactly, which is checked before it's used.
 
+#include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace SherpaOnnx {
 
@@ -128,6 +130,54 @@ struct GenerationConfig {
 
 struct OfflineTts;
 
+// C ABI layout guards matching sherpa-onnx/c-api/c-api.h at v1.13.8.
+static_assert(std::is_standard_layout_v<VitsModelConfig> && std::is_trivially_copyable_v<VitsModelConfig>);
+static_assert(std::is_standard_layout_v<MatchaModelConfig> && std::is_trivially_copyable_v<MatchaModelConfig>);
+static_assert(std::is_standard_layout_v<KokoroModelConfig> && std::is_trivially_copyable_v<KokoroModelConfig>);
+static_assert(std::is_standard_layout_v<KittenModelConfig> && std::is_trivially_copyable_v<KittenModelConfig>);
+static_assert(std::is_standard_layout_v<ZipvoiceModelConfig> && std::is_trivially_copyable_v<ZipvoiceModelConfig>);
+static_assert(std::is_standard_layout_v<PocketModelConfig> && std::is_trivially_copyable_v<PocketModelConfig>);
+static_assert(std::is_standard_layout_v<SupertonicModelConfig> && std::is_trivially_copyable_v<SupertonicModelConfig>);
+static_assert(std::is_standard_layout_v<OfflineTtsModelConfig> && std::is_trivially_copyable_v<OfflineTtsModelConfig>);
+static_assert(std::is_standard_layout_v<OfflineTtsConfig> && std::is_trivially_copyable_v<OfflineTtsConfig>);
+static_assert(std::is_standard_layout_v<GeneratedAudio> && std::is_trivially_copyable_v<GeneratedAudio>);
+static_assert(std::is_standard_layout_v<GenerationConfig> && std::is_trivially_copyable_v<GenerationConfig>);
+
+#if defined(__LP64__) || defined(_LP64)
+static_assert(sizeof(VitsModelConfig) == 56);
+static_assert(offsetof(VitsModelConfig, noise_scale) == 32);
+static_assert(offsetof(VitsModelConfig, dict_dir) == 48);
+static_assert(sizeof(MatchaModelConfig) == 56);
+static_assert(sizeof(KokoroModelConfig) == 64);
+static_assert(offsetof(KokoroModelConfig, dict_dir) == 40);
+static_assert(sizeof(KittenModelConfig) == 40);
+static_assert(sizeof(ZipvoiceModelConfig) == 64);
+static_assert(sizeof(PocketModelConfig) == 64);
+static_assert(offsetof(PocketModelConfig, voice_embedding_cache_capacity) == 56);
+static_assert(sizeof(SupertonicModelConfig) == 56);
+static_assert(sizeof(OfflineTtsModelConfig) == 416);
+static_assert(offsetof(OfflineTtsModelConfig, num_threads) == 56);
+static_assert(offsetof(OfflineTtsModelConfig, provider) == 64);
+static_assert(offsetof(OfflineTtsModelConfig, matcha) == 72);
+static_assert(offsetof(OfflineTtsModelConfig, kokoro) == 128);
+static_assert(offsetof(OfflineTtsModelConfig, pocket) == 296);
+static_assert(offsetof(OfflineTtsModelConfig, supertonic) == 360);
+static_assert(sizeof(OfflineTtsConfig) == 448);
+static_assert(offsetof(OfflineTtsConfig, rule_fsts) == 416);
+static_assert(offsetof(OfflineTtsConfig, max_num_sentences) == 424);
+static_assert(offsetof(OfflineTtsConfig, rule_fars) == 432);
+static_assert(offsetof(OfflineTtsConfig, silence_scale) == 440);
+static_assert(sizeof(GeneratedAudio) == 16);
+static_assert(offsetof(GeneratedAudio, n) == 8);
+static_assert(offsetof(GeneratedAudio, sample_rate) == 12);
+static_assert(sizeof(GenerationConfig) == 56);
+static_assert(offsetof(GenerationConfig, reference_audio) == 16);
+static_assert(offsetof(GenerationConfig, reference_text) == 32);
+static_assert(offsetof(GenerationConfig, num_steps) == 40);
+static_assert(offsetof(GenerationConfig, extra) == 48);
+#endif
+
+extern "C" {
 // Called as audio is made; returning 0 stops the generation.
 using ProgressCallback = int32_t (*)(const float *samples, int32_t n, float progress, void *arg);
 
@@ -140,5 +190,6 @@ using DestroyGeneratedAudio = void (*)(const GeneratedAudio *audio);
 using SampleRate = int32_t (*)(const OfflineTts *tts);
 using NumSpeakers = int32_t (*)(const OfflineTts *tts);
 using VersionString = const char *(*)();
+}  // extern "C"
 
 }  // namespace SherpaOnnx

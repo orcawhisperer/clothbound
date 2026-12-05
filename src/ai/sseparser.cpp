@@ -21,19 +21,28 @@ void SseParser::appendNormalized(const QByteArray &bytes) {
         m_overflowed = true;
         m_buffer.clear();
         m_pos = 0;
-        m_pendingCr = false;
+        m_scanPos = 0;
+        m_skipNextLf = false;
         return;
     }
-    m_buffer.reserve(m_buffer.size() + bytes.size());
+    if (m_pos > 0 && m_buffer.size() + bytes.size() > kMaxBufferBytes) {
+        m_buffer.remove(0, m_pos);
+        m_scanPos = qMax<qsizetype>(0, m_scanPos - m_pos);
+        m_pos = 0;
+    }
+    // Never call reserve(size + bytes.size()) per chunk: preserve QByteArray's
+    // geometric growth so 1-byte streaming stays amortized O(N).
+    // Emit '\n' immediately on bare '\r' and swallow a single following '\n'
+    // (if any) so CRLF, LF, and bare CR all work identically without stalling.
     for (char c : bytes) {
-        if (m_pendingCr) {
-            m_pendingCr = false;
-            m_buffer.append('\n');
+        if (m_skipNextLf) {
+            m_skipNextLf = false;
             if (c == '\n')
                 continue;
         }
         if (c == '\r') {
-            m_pendingCr = true;
+            m_buffer.append('\n');
+            m_skipNextLf = true;
         } else {
             m_buffer.append(c);
         }
@@ -62,7 +71,7 @@ QList<SseParser::Event> SseParser::feed(const QByteArray &chunk) {
     } else {
         appendNormalized(chunk);
     }
-    return takeEvents(false);
+    return takeEvents();
 }
 
 QList<SseParser::Event> SseParser::finish() {
@@ -70,44 +79,35 @@ QList<SseParser::Event> SseParser::finish() {
         return {};
     if (!m_bomChecked) {
         m_bomChecked = true;
-        if (!m_bomPending.isEmpty()) {
-            const QByteArray lead = std::move(m_bomPending);
-            m_bomPending.clear();
-            appendNormalized(lead);
-        }
+        m_bomPending.clear();
     }
-    if (m_pendingCr) {
-        m_pendingCr = false;
-        if (m_buffer.size() - m_pos < kMaxBufferBytes)
-            m_buffer.append('\n');
-        else
-            m_overflowed = true;
-    }
-    if (m_overflowed)
-        return {};
-    return takeEvents(true);
+    // Per WHATWG HTML §9.2.6, any incomplete trailing event not terminated by a
+    // blank line before EOF must be discarded.
+    m_buffer.clear();
+    m_pos = 0;
+    m_scanPos = 0;
+    m_skipNextLf = false;
+    return {};
 }
 
-QList<SseParser::Event> SseParser::takeEvents(bool all) {
+QList<SseParser::Event> SseParser::takeEvents() {
     QList<Event> events;
     while (m_pos < m_buffer.size()) {
-        qsizetype end = m_buffer.indexOf("\n\n", m_pos);
-        qsizetype nextPos = 0;
+        const qsizetype searchFrom = qMax(m_pos, m_scanPos);
+        const qsizetype end = m_buffer.indexOf("\n\n", searchFrom);
         if (end < 0) {
-            if (!all)
-                break;
-            end = m_buffer.size();
-            nextPos = end;
-        } else {
-            nextPos = end + 2;
+            // Keep 1 byte of overlap so a '\n' at the end of this chunk pairs
+            // with a leading '\n' in the next chunk without rescanning the prefix.
+            m_scanPos = qMax(m_pos, m_buffer.size() - 1);
+            break;
         }
         const QByteArrayView block(m_buffer.constData() + m_pos, end - m_pos);
-        m_pos = nextPos;
+        m_pos = end + 2;
+        m_scanPos = m_pos;
         if (block.trimmed().isEmpty())
             continue;
 
         Event event;
-        bool named = false;
         bool hasData = false;
         qsizetype lineStart = 0;
         while (lineStart <= block.size()) {
@@ -124,7 +124,6 @@ QList<SseParser::Event> SseParser::takeEvents(bool all) {
                 value = value.sliced(1);
             if (field == "event") {
                 event.name = value.toByteArray();
-                named = true;
             } else if (field == "data") {
                 // Several data lines are one value, joined by newlines.
                 if (hasData) {
@@ -136,14 +135,17 @@ QList<SseParser::Event> SseParser::takeEvents(bool all) {
                 }
             }
         }
-        if (named || hasData)
+        // Per WHATWG HTML §9.2.6, events with no data field are suppressed.
+        if (hasData)
             events.append(std::move(event));
     }
     if (m_pos >= m_buffer.size()) {
         m_buffer.clear();
         m_pos = 0;
+        m_scanPos = 0;
     } else if (m_pos >= 65536 || (m_pos >= 4096 && m_pos * 2 >= m_buffer.size())) {
         m_buffer.remove(0, m_pos);
+        m_scanPos = qMax<qsizetype>(0, m_scanPos - m_pos);
         m_pos = 0;
     }
     return events;

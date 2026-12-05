@@ -7,8 +7,6 @@
 #include "audio/speechcleaner.h"
 #include "audio/speechplayer.h"
 
-#include <QAudioDevice>
-#include <QMediaDevices>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QThread>
@@ -206,10 +204,6 @@ void ResponseSpeech::speak(const QString &markdownOrText, const QString &itemId)
         return;
     }
     const bool headless = m_player->isHeadless();
-    if (!headless && QMediaDevices::defaultAudioOutput().isNull()) {
-        fail(SpeechPlayer::tr("No audio output device is available."));
-        return;
-    }
 
     // Never play two voices simultaneously: hand off focus cleanly from book or preview.
     if (m_callbacks.onBeforeStart)
@@ -454,17 +448,28 @@ void ResponseSpeech::fetch(int index) {
     }
 
     Ai::Reply *reply = synth->synthesize(request);
+    connect(reply, &Ai::Reply::finished, reply, &QObject::deleteLater);
     m_ai->track(reply);
     chunk.reply = reply;
     chunk.state = Chunk::Working;
     const quint64 session = m_session;
     const int trackId = chunk.trackId;
+    auto resampler = std::make_shared<StreamResampler>();
 
-    connect(reply, &Ai::Reply::audioReceived, this, [this, session, trackId, reply](const QByteArray &pcm) {
+    connect(reply, &Ai::Reply::audioReceived, this, [this, session, trackId, reply, resampler](const QByteArray &rawPcm) {
         if (!m_active || session != m_session || !m_player)
             return;
         const int i = indexOfChunk(trackId);
         if (i < 0 || m_chunks[i].reply != reply)
+            return;
+        const int srcRate = reply->sampleRate();
+        QByteArray pcm = rawPcm;
+        if (srcRate > 0 && srcRate != sampleRate) {
+            if (resampler->srcRate() != srcRate || resampler->dstRate() != sampleRate)
+                resampler->reset(srcRate, sampleRate);
+            pcm = resampler->processPcm16(rawPcm);
+        }
+        if (pcm.isEmpty())
             return;
         Chunk &c = m_chunks[i];
         c.pcm += pcm;
@@ -472,12 +477,11 @@ void ResponseSpeech::fetch(int index) {
             m_player->appendAudio(c.trackId, pcm);
         else
             queue();
-        if (!pcm.isEmpty() && m_buffering)
+        if (m_buffering)
             setBuffering(false);
     });
 
-    connect(reply, &Ai::Reply::finished, this, [this, session, trackId, reply] {
-        reply->deleteLater();
+    connect(reply, &Ai::Reply::finished, this, [this, session, trackId, reply, resampler] {
         if (!m_active || session != m_session || !m_player)
             return;
         const int i = indexOfChunk(trackId);
@@ -528,6 +532,12 @@ void ResponseSpeech::fetch(int index) {
             queue();
             return;
         }
+        const QByteArray tail = resampler->flushPcm16();
+        if (!tail.isEmpty()) {
+            c.pcm += tail;
+            if (c.queued)
+                m_player->appendAudio(c.trackId, tail);
+        }
         c.state = Chunk::Complete;
         if (c.queued)
             m_player->finishTrack(c.trackId);
@@ -535,8 +545,8 @@ void ResponseSpeech::fetch(int index) {
             queue();
         if (!c.pcm.isEmpty() && m_buffering)
             setBuffering(false);
-        if (m_cache && !c.pcm.isEmpty() && !c.key.isEmpty() && reply->sampleRate() > 0)
-            m_cache->store(c.key, c.pcm, reply->sampleRate());
+        if (m_cache && !c.pcm.isEmpty() && !c.key.isEmpty())
+            m_cache->store(c.key, c.pcm, sampleRate);
         // Guard against an empty response yielding zero audio samples across all chunks.
         bool allDone = true;
         bool anyAudio = false;
@@ -567,7 +577,7 @@ void ResponseSpeech::decode(int index, const QString &file) {
         if (!m_active || session != m_session || !m_player)
             return;
         const int i = indexOfChunk(trackId);
-        if (i < 0 || m_chunks[i].state != Chunk::Working || m_chunks[i].reply)
+        if (i < 0 || m_chunks[i].state != Chunk::Working || m_chunks[i].reply || m_chunks[i].key != key)
             return;
         Chunk &c = m_chunks[i];
         if (!ok) {

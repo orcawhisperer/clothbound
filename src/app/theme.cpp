@@ -17,20 +17,45 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#ifdef Q_OS_UNIX
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace {
+bool isOwnedDir(const QString &path) {
+#ifdef Q_OS_UNIX
+    struct stat st {};
+    return ::lstat(QFile::encodeName(path).constData(), &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == ::geteuid();
+#else
+    const QFileInfo fi(path);
+    return fi.exists() && fi.isDir() && !fi.isSymLink();
+#endif
+}
+
+bool isOwnedSocket(const QString &path) {
+#ifdef Q_OS_UNIX
+    struct stat st {};
+    return ::lstat(QFile::encodeName(path).constData(), &st) == 0 && S_ISSOCK(st.st_mode) && st.st_uid == ::geteuid();
+#else
+    const QFileInfo fi(path);
+    return fi.exists() && !fi.isSymLink();
+#endif
+}
+
 QString defaultHyprSocketDir() {
     const QString signature = qEnvironmentVariable("HYPRLAND_INSTANCE_SIGNATURE");
-    if (signature.isEmpty())
+    if (signature.isEmpty() || signature.contains(QLatin1Char('/')) || signature.contains(QLatin1Char('\\')) ||
+        signature.contains(QStringLiteral("..")))
         return {};
     const QString runtime = qEnvironmentVariable("XDG_RUNTIME_DIR");
     if (!runtime.isEmpty()) {
         const QString path = runtime + QStringLiteral("/hypr/") + signature;
-        if (QFileInfo::exists(path))
+        if (isOwnedDir(path))
             return path;
     }
     const QString legacy = QStringLiteral("/tmp/hypr/") + signature;
-    return QFileInfo::exists(legacy) ? legacy : QString();
+    return isOwnedDir(legacy) ? legacy : QString();
 }
 }  // namespace
 
@@ -153,7 +178,7 @@ void Theme::connectHyprEvents() {
     if (m_hyprSocketDir.isEmpty() || m_eventSocket.state() != QLocalSocket::UnconnectedState)
         return;
     const QString eventSocket = m_hyprSocketDir + QStringLiteral("/.socket2.sock");
-    if (!QFileInfo::exists(eventSocket))
+    if (!isOwnedSocket(eventSocket))
         return;
     m_eventBuffer.clear();
     m_eventSocket.connectToServer(eventSocket);
@@ -163,7 +188,7 @@ void Theme::refreshRounding() {
     if (m_hyprSocketDir.isEmpty() || m_roundingSocket)
         return;
     const QString requestSocket = m_hyprSocketDir + QStringLiteral("/.socket.sock");
-    if (!QFileInfo::exists(requestSocket))
+    if (!isOwnedSocket(requestSocket))
         return;
     auto *socket = new QLocalSocket(this);
     m_roundingSocket = socket;
@@ -494,11 +519,13 @@ void Theme::reload() {
         // A theme with only an accent (or another mode) keeps the neutrals around it.
         palette.insert("accent", read.value("accent"));
     }
-    if (palette != m_palette || light != m_light || omarchy != m_omarchy || m_tokens.isEmpty()) {
+    if (palette != m_palette || light != m_light || omarchy != m_omarchy ||
+        desktop != m_omarchyAvailable || m_tokens.isEmpty()) {
         m_tokens = deriveTokens(palette, light, omarchy);
         m_palette = palette;
         m_light = light;
         m_omarchy = omarchy;
+        m_omarchyAvailable = desktop;
         emit changed();
     }
 }

@@ -128,4 +128,5 @@ private:
     QByteArray m_sample;
     int m_sampleRate = 24000;
     QPointer<Ai::Reply> m_castingReply;
+    QList<QPointer<Ai::Reply>> m_forgetReplies;
 };

@@ -4,6 +4,7 @@
 #include "ai/localmodels.h"
 
 #include <QCoreApplication>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -13,9 +14,19 @@
 #include <QProcess>
 #include <QStandardPaths>
 #include <QThreadPool>
+#include <QUrl>
+
+#include <memory>
 
 namespace {
 const QString ollama = QStringLiteral("http://127.0.0.1:11434");
+constexpr qsizetype kMaxSetupJsonBytes = 1024 * 1024;
+constexpr qsizetype kMaxPullLineBytes = 256 * 1024;
+constexpr int kMaxPullLayers = 256;
+
+bool detectFlatpak() {
+    return QFileInfo::exists(QStringLiteral("/.flatpak-info")) || !qEnvironmentVariableIsEmpty("FLATPAK_ID");
+}
 
 QMutex &defaultProbeMutex() {
     static QMutex mutex;
@@ -44,7 +55,7 @@ QString titleOf(const QString &model) {
 LocalSetup::LocalSetup(AiServices *ai, QObject *parent) : LocalSetup(ai, nullptr, parent) {}
 
 LocalSetup::LocalSetup(AiServices *ai, LocalHardwareProbe *probe, QObject *parent)
-    : QObject(parent), m_ai(ai), m_probe(probe) {
+    : QObject(parent), m_ai(ai), m_probe(probe), m_inFlatpak(detectFlatpak()) {
     // After the terminal opens: look for Ollama every few seconds, for a while.
     m_poll.setInterval(3000);
     connect(&m_poll, &QTimer::timeout, this, [this] {
@@ -56,6 +67,17 @@ LocalSetup::LocalSetup(AiServices *ai, LocalHardwareProbe *probe, QObject *paren
         }
         this->probe();
     });
+}
+
+LocalSetup::~LocalSetup() {
+    ++m_pullGen;
+    m_poll.stop();
+    m_waiting = false;
+    m_pulling = false;
+    if (m_reply) {
+        m_reply->disconnect(this);
+        m_reply->abort();
+    }
 }
 
 void LocalSetup::setHardwareProbe(LocalHardwareProbe *probe) {
@@ -103,7 +125,9 @@ void LocalSetup::applyMachine(const LocalHardwareInfo &machine) {
 }
 
 void LocalSetup::refresh() {
-    m_installed = !QStandardPaths::findExecutable(QStringLiteral("ollama")).isEmpty();
+    // Inside Flatpak, host /usr/bin/ollama is outside the sandbox; rely on the
+    // live http://127.0.0.1:11434/api/tags probe instead of findExecutable().
+    m_installed = m_inFlatpak ? m_running : !QStandardPaths::findExecutable(QStringLiteral("ollama")).isEmpty();
     if (m_inspected) {
         applyMachine(m_machine);
     } else if (!m_inspecting) {
@@ -144,16 +168,39 @@ void LocalSetup::refresh() {
 
 // A model's download size, from the layers its manifest lists.
 void LocalSetup::size(const QString &model, bool text) {
+    const QString repo = model.section(QLatin1Char(':'), 0, 0);
+    const QString tag = model.contains(QLatin1Char(':')) ? model.section(QLatin1Char(':'), 1) : QStringLiteral("latest");
     QNetworkRequest request(QUrl(QStringLiteral("https://registry.ollama.ai/v2/library/%1/manifests/%2")
-                                     .arg(model.section(QLatin1Char(':'), 0, 0), model.section(QLatin1Char(':'), 1))));
+                                     .arg(QString::fromLatin1(QUrl::toPercentEncoding(repo)),
+                                          QString::fromLatin1(QUrl::toPercentEncoding(tag)))));
     request.setRawHeader("Accept", "application/vnd.docker.distribution.manifest.v2+json");
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     request.setTransferTimeout(8000);
     QNetworkReply *reply = m_network.get(request);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, text, model] {
+    auto body = std::make_shared<QByteArray>();
+    auto overflowed = std::make_shared<bool>(false);
+    connect(reply, &QNetworkReply::readyRead, this, [reply, body, overflowed] {
+        if (*overflowed)
+            return;
+        const QByteArray chunk = reply->readAll();
+        if (chunk.size() > kMaxSetupJsonBytes || body->size() > kMaxSetupJsonBytes - chunk.size()) {
+            *overflowed = true;
+            body->clear();
+            reply->abort();
+            return;
+        }
+        body->append(chunk);
+    });
+    connect(reply, &QNetworkReply::finished, this, [this, reply, text, model, body, overflowed] {
         reply->deleteLater();
+        if (*overflowed || reply->error() != QNetworkReply::NoError)
+            return;
+        const QByteArray tail = reply->readAll();
+        if (tail.size() > kMaxSetupJsonBytes || body->size() > kMaxSetupJsonBytes - tail.size())
+            return;
+        body->append(tail);
         qint64 bytes = 0;
-        for (const QJsonValue &layer : QJsonDocument::fromJson(reply->readAll()).object().value("layers").toArray())
+        for (const QJsonValue &layer : QJsonDocument::fromJson(*body).object().value("layers").toArray())
             bytes += layer.toObject().value("size").toInteger();
         if (bytes > 0) {
             m_sizes.insert(model, bytes);
@@ -171,12 +218,35 @@ void LocalSetup::probe() {
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     request.setTransferTimeout(1500);
     QNetworkReply *reply = m_network.get(request);
-    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+    auto body = std::make_shared<QByteArray>();
+    auto overflowed = std::make_shared<bool>(false);
+    connect(reply, &QNetworkReply::readyRead, this, [reply, body, overflowed] {
+        if (*overflowed)
+            return;
+        const QByteArray chunk = reply->readAll();
+        if (chunk.size() > kMaxSetupJsonBytes || body->size() > kMaxSetupJsonBytes - chunk.size()) {
+            *overflowed = true;
+            body->clear();
+            reply->abort();
+            return;
+        }
+        body->append(chunk);
+    });
+    connect(reply, &QNetworkReply::finished, this, [this, reply, body, overflowed] {
         reply->deleteLater();
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        const QJsonObject json = QJsonDocument::fromJson(reply->readAll()).object();
-        const bool running = reply->error() == QNetworkReply::NoError && status == 200 && json.contains(QStringLiteral("models"));
-        m_installed = m_installed || running || !QStandardPaths::findExecutable(QStringLiteral("ollama")).isEmpty();
+        bool running = false;
+        if (!*overflowed && reply->error() == QNetworkReply::NoError && status == 200) {
+            const QByteArray tail = reply->readAll();
+            if (tail.size() <= kMaxSetupJsonBytes && body->size() <= kMaxSetupJsonBytes - tail.size()) {
+                body->append(tail);
+                const QJsonObject json = QJsonDocument::fromJson(*body).object();
+                running = json.contains(QStringLiteral("models"));
+            }
+        }
+        m_installed = m_inFlatpak
+                          ? running
+                          : (m_installed || running || !QStandardPaths::findExecutable(QStringLiteral("ollama")).isEmpty());
         const bool shouldFind = (running && m_waiting) || (running != m_running);
         if (running && m_waiting) {
             m_waiting = false;
@@ -199,19 +269,43 @@ QString LocalSetup::ollamaPackage() const {
     return QStringLiteral("ollama");
 }
 
+QString LocalSetup::installCommandFor(bool installed, bool inFlatpak, bool hasOmarchyPkg, bool hasPacman,
+                                      const QString &pkg) {
+    if (inFlatpak)
+        return QStringLiteral("curl -fsSL https://ollama.com/install.sh | sh");
+    if (installed)
+        return QStringLiteral("sudo systemctl enable --now ollama");
+    if (hasOmarchyPkg)
+        return QStringLiteral("omarchy-pkg-add %1 && sudo systemctl enable --now ollama").arg(pkg);
+    if (hasPacman)
+        return QStringLiteral("sudo pacman -S --needed %1 && sudo systemctl enable --now ollama").arg(pkg);
+    return QStringLiteral("curl -fsSL https://ollama.com/install.sh | sh");
+}
+
+bool LocalSetup::canAutoInstall() const {
+    if (m_inFlatpak)
+        return false;
+    const bool hasOmarchyPkg = !QStandardPaths::findExecutable(QStringLiteral("omarchy-pkg-add")).isEmpty();
+    const bool hasTerm =
+        !QStandardPaths::findExecutable(QStringLiteral("omarchy-launch-floating-terminal-with-presentation")).isEmpty() ||
+        !QStandardPaths::findExecutable(QStringLiteral("xdg-terminal-exec")).isEmpty();
+    return hasTerm && (hasOmarchyPkg || m_installed);
+}
+
+QString LocalSetup::installCommand() const {
+    const bool hasOmarchyPkg = !m_inFlatpak && !QStandardPaths::findExecutable(QStringLiteral("omarchy-pkg-add")).isEmpty();
+    const bool hasPacman = !m_inFlatpak && !QStandardPaths::findExecutable(QStringLiteral("pacman")).isEmpty();
+    return installCommandFor(m_installed, m_inFlatpak, hasOmarchyPkg, hasPacman, ollamaPackage());
+}
+
 void LocalSetup::install() {
     m_problem.clear();
-    const bool hasOmarchyPkg = !QStandardPaths::findExecutable(QStringLiteral("omarchy-pkg-add")).isEmpty();
-    if (!m_installed && !hasOmarchyPkg) {
-        m_problem = tr("Install Ollama from ollama.com (or your package manager), start it, then click Find.");
+    const QString command = installCommand();
+    if (!canAutoInstall()) {
+        m_problem = tr("Run `%1` in a terminal, start Ollama, then click Check again.").arg(command);
         emit changed();
         return;
     }
-    // Installing needs the reader's password, so it happens where they can
-    // see it and type it: Omarchy's terminal.
-    const QString pkg = ollamaPackage();
-    const QString command = m_installed ? QStringLiteral("sudo systemctl enable --now ollama")
-                                        : QStringLiteral("omarchy-pkg-add %1 && sudo systemctl enable --now ollama").arg(pkg);
     const QString omarchy = QStandardPaths::findExecutable(QStringLiteral("omarchy-launch-floating-terminal-with-presentation"));
     const bool started = !omarchy.isEmpty()
                              ? QProcess::startDetached(omarchy, {command})
@@ -219,7 +313,7 @@ void LocalSetup::install() {
                                                        {QStringLiteral("bash"), QStringLiteral("-c"),
                                                         command + QStringLiteral("; read -p 'Press Enter to close'")});
     if (!started) {
-        m_problem = tr("No terminal opened. Install Ollama yourself (omarchy-pkg-add %1), then come back.").arg(pkg);
+        m_problem = tr("No terminal opened. Run `%1`, then click Check again.").arg(command);
         emit changed();
         return;
     }
@@ -346,6 +440,8 @@ void LocalSetup::pull(const QStringList &models) {
     QNetworkReply *reply = m_network.post(request, QJsonDocument(QJsonObject{{"model", model}, {"stream", true}}).toJson());
     m_reply = reply;
     auto buffer = std::make_shared<QByteArray>();
+    auto cursor = std::make_shared<qsizetype>(0);
+    auto overflowed = std::make_shared<bool>(false);
     auto failed = std::make_shared<QString>();
     // Track per-digest layer bytes so progress advances cumulatively across layers
     // instead of resetting to 0% on every small manifest/config layer.
@@ -364,7 +460,9 @@ void LocalSetup::pull(const QStringList &models) {
         const qint64 total = line.value(QStringLiteral("total")).toInteger();
         const qint64 done = line.value(QStringLiteral("completed")).toInteger();
         if (total > 0) {
-            const QString digest = line.value(QStringLiteral("digest")).toString(QStringLiteral("_layer"));
+            QString digest = line.value(QStringLiteral("digest")).toString(QStringLiteral("_layer"));
+            if (!layers->contains(digest) && layers->size() >= kMaxPullLayers)
+                digest = QStringLiteral("_overflow");
             auto &entry = (*layers)[digest];
             entry.first = qMax(entry.first, done);
             entry.second = qMax(entry.second, total);
@@ -385,37 +483,67 @@ void LocalSetup::pull(const QStringList &models) {
             emit changed();
         }
     };
-    const auto parseLines = [buffer, handleLine](bool flushAll) {
-        qsizetype end;
-        while ((end = buffer->indexOf('\n')) >= 0) {
-            const QByteArray raw = buffer->left(end).trimmed();
-            buffer->remove(0, end + 1);
+    const auto parseLines = [buffer, cursor, handleLine](bool flushAll) {
+        while (*cursor < buffer->size()) {
+            const qsizetype end = buffer->indexOf('\n', *cursor);
+            if (end < 0)
+                break;
+            const QByteArray raw = buffer->mid(*cursor, end - *cursor).trimmed();
+            *cursor = end + 1;
             handleLine(raw);
         }
-        if (flushAll && !buffer->trimmed().isEmpty()) {
-            const QByteArray tail = buffer->trimmed();
+        if (flushAll && *cursor < buffer->size()) {
+            const QByteArray tail = buffer->mid(*cursor).trimmed();
+            *cursor = buffer->size();
+            if (!tail.isEmpty())
+                handleLine(tail);
+        }
+        if (*cursor >= buffer->size()) {
             buffer->clear();
-            handleLine(tail);
+            *cursor = 0;
+        } else if (*cursor >= 65536) {
+            buffer->remove(0, *cursor);
+            *cursor = 0;
         }
     };
-    connect(reply, &QNetworkReply::readyRead, this, [this, gen, reply, buffer, parseLines] {
-        if (gen != m_pullGen)
+    connect(reply, &QNetworkReply::readyRead, this, [this, gen, reply, buffer, cursor, overflowed, failed, parseLines] {
+        if (gen != m_pullGen || *overflowed)
             return;
-        *buffer += reply->readAll();
+        const QByteArray chunk = reply->readAll();
+        const qsizetype unread = buffer->size() - *cursor;
+        if (chunk.size() > kMaxPullLineBytes || unread > kMaxPullLineBytes - chunk.size()) {
+            *overflowed = true;
+            *failed = tr("Server response exceeded line size limit.");
+            buffer->clear();
+            *cursor = 0;
+            reply->abort();
+            return;
+        }
+        buffer->append(chunk);
         parseLines(false);
     });
-    connect(reply, &QNetworkReply::finished, this, [this, gen, reply, buffer, failed, remaining, parseLines] {
+    connect(reply, &QNetworkReply::finished, this,
+            [this, gen, reply, buffer, cursor, overflowed, failed, remaining, parseLines] {
         reply->deleteLater();
         if (gen != m_pullGen)
             return;
-        *buffer += reply->readAll();
-        parseLines(true);
-        if (reply->error() != QNetworkReply::NoError || !failed->isEmpty()) {
+        if (!*overflowed) {
+            const QByteArray tail = reply->readAll();
+            const qsizetype unread = buffer->size() - *cursor;
+            if (tail.size() > kMaxPullLineBytes || unread > kMaxPullLineBytes - tail.size()) {
+                *overflowed = true;
+                *failed = tr("Server response exceeded line size limit.");
+            } else {
+                buffer->append(tail);
+                parseLines(true);
+            }
+        }
+        if (*overflowed || reply->error() != QNetworkReply::NoError || !failed->isEmpty()) {
             m_pulling = false;
             m_pullCustom = false;
             m_customPulledModel.clear();
             m_status.clear();
-            m_problem = reply->error() == QNetworkReply::OperationCanceledError
+            m_problem = (reply->error() == QNetworkReply::OperationCanceledError && failed->isEmpty())
                             ? QString()
                             : tr("The download stopped: %1").arg(failed->isEmpty() ? reply->errorString() : *failed);
             emit changed();

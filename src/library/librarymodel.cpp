@@ -2,9 +2,12 @@
 
 #include "library/library.h"
 
+#include <QCollator>
 #include <QDateTime>
 #include <QThread>
 #include <algorithm>
+#include <cmath>
+#include <optional>
 #include <tuple>
 
 WorksModel::WorksModel(Library *library, QObject *parent)
@@ -29,30 +32,31 @@ int WorksModel::rowCount(const QModelIndex &parent) const {
 }
 
 QHash<int, QByteArray> WorksModel::roleNames() const {
-    return {{KeyRole, "key"},
-            {BookIdRole, "bookId"},
-            {TitleRole, "title"},
-            {AuthorRole, "author"},
-            {EditionLineRole, "editionLine"},
-            {EditionsRole, "editions"},
-            {CoverRole, "cover"},
-            {ProgressRole, "progress"},
-            {FinishedRole, "finished"},
-            {FormatRole, "format"},
-            {ProblemRole, "problem"},
-            {YearRole, "year"},
-            {OpenedRole, "opened"},
-            {SeriesRole, "series"},
-            {SeriesIndexRole, "seriesIndex"},
-            {MinutesLeftRole, "minutesLeft"},
-            {SecondsReadRole, "secondsRead"},
-            {AddedAtRole, "addedAt"},
-            {PagesRole, "pages"},
-            {WantToReadRole, "wantToRead"},
-            {ListeningRole, "listening"},
-            {DownloadedRole, "downloaded"},
-            {AudiobookRole, "audiobook"},
-            {ArticleRole, "article"}};
+    static const QHash<int, QByteArray> names{{KeyRole, "key"},
+                                              {BookIdRole, "bookId"},
+                                              {TitleRole, "title"},
+                                              {AuthorRole, "author"},
+                                              {EditionLineRole, "editionLine"},
+                                              {EditionsRole, "editions"},
+                                              {CoverRole, "cover"},
+                                              {ProgressRole, "progress"},
+                                              {FinishedRole, "finished"},
+                                              {FormatRole, "format"},
+                                              {ProblemRole, "problem"},
+                                              {YearRole, "year"},
+                                              {OpenedRole, "opened"},
+                                              {SeriesRole, "series"},
+                                              {SeriesIndexRole, "seriesIndex"},
+                                              {MinutesLeftRole, "minutesLeft"},
+                                              {SecondsReadRole, "secondsRead"},
+                                              {AddedAtRole, "addedAt"},
+                                              {PagesRole, "pages"},
+                                              {WantToReadRole, "wantToRead"},
+                                              {ListeningRole, "listening"},
+                                              {DownloadedRole, "downloaded"},
+                                              {AudiobookRole, "audiobook"},
+                                              {ArticleRole, "article"}};
+    return names;
 }
 
 QVariant WorksModel::data(const QModelIndex &index, int role) const {
@@ -121,13 +125,39 @@ QVariant WorksModel::data(const QModelIndex &index, int role) const {
 
 QVariantMap WorksModel::get(int row) const {
     Q_ASSERT(QThread::currentThread() == thread());
-    QVariantMap map;
     if (row < 0 || row >= m_works.size())
-        return map;
-    const QHash<int, QByteArray> names = roleNames();
-    for (auto it = names.cbegin(); it != names.cend(); ++it)
-        map.insert(QString::fromLatin1(it.value()), data(index(row), it.key()));
-    return map;
+        return {};
+    const Work &work = m_works[row];
+    const BookRecord *bookPtr = findBook(work.representative);
+    if (!bookPtr)
+        return {};
+    const BookRecord &book = *bookPtr;
+    return {
+        {QStringLiteral("key"), work.key},
+        {QStringLiteral("bookId"), book.id},
+        {QStringLiteral("title"), book.title},
+        {QStringLiteral("author"), book.author},
+        {QStringLiteral("editionLine"), book.editionLine()},
+        {QStringLiteral("editions"), int(work.books.size())},
+        {QStringLiteral("cover"), m_library ? m_library->coverUrl(book.id) : book.cover},
+        {QStringLiteral("progress"), book.progress},
+        {QStringLiteral("finished"), book.finishedAt > 0},
+        {QStringLiteral("format"), book.format},
+        {QStringLiteral("problem"), book.problem},
+        {QStringLiteral("year"), book.year},
+        {QStringLiteral("opened"), book.openedAt > 0},
+        {QStringLiteral("series"), book.series},
+        {QStringLiteral("seriesIndex"), book.seriesIndex},
+        {QStringLiteral("minutesLeft"), m_library ? m_library->minutesLeft(book.id) : 0},
+        {QStringLiteral("secondsRead"), double(book.secondsRead)},
+        {QStringLiteral("addedAt"), double(book.addedAt)},
+        {QStringLiteral("pages"), book.pages},
+        {QStringLiteral("wantToRead"), book.wantAt > 0 && book.finishedAt == 0},
+        {QStringLiteral("listening"), book.listenedAt > 0},
+        {QStringLiteral("downloaded"), m_downloaded.contains(book.id)},
+        {QStringLiteral("audiobook"), m_audiobooks.contains(book.id)},
+        {QStringLiteral("article"), m_articles.contains(book.id)},
+    };
 }
 
 int WorksModel::rowOfBook(int bookId) const {
@@ -164,7 +194,9 @@ void WorksModel::setGrouped(bool grouped) {
 
 void WorksModel::setStatusFilter(const QString &status) {
     Q_ASSERT(QThread::currentThread() == thread());
-    const QString normalized = (status == QLatin1String("all")) ? QString() : status.trimmed().toLower();
+    QString normalized = status.trimmed().toLower();
+    if (normalized == QLatin1String("all"))
+        normalized.clear();
     if (normalized == m_statusFilter)
         return;
     m_statusFilter = normalized;
@@ -175,7 +207,9 @@ void WorksModel::setStatusFilter(const QString &status) {
 
 void WorksModel::setFormatFilter(const QString &format) {
     Q_ASSERT(QThread::currentThread() == thread());
-    const QString normalized = (format == QLatin1String("all")) ? QString() : format.trimmed().toLower();
+    QString normalized = format.trimmed().toLower();
+    if (normalized == QLatin1String("all"))
+        normalized.clear();
     if (normalized == m_formatFilter)
         return;
     m_formatFilter = normalized;
@@ -406,13 +440,19 @@ void WorksModel::rebuildSeriesList() {
 }
 
 bool WorksModel::passesFilters(const BookRecord &book) const {
+    const qint64 cutoff = (m_statusFilter == QLatin1String("recent"))
+                              ? (QDateTime::currentSecsSinceEpoch() - recentWindowSecs)
+                              : 0;
+    return passesFilters(book, cutoff);
+}
+
+bool WorksModel::passesFilters(const BookRecord &book, qint64 recentCutoff) const {
     if (!m_statusFilter.isEmpty()) {
         if (m_statusFilter == QLatin1String("reading")) {
             if (book.finishedAt > 0 || book.openedAt <= 0)
                 return false;
         } else if (m_statusFilter == QLatin1String("recent")) {
-            const qint64 cutoff = QDateTime::currentSecsSinceEpoch() - recentWindowSecs;
-            if (book.addedAt <= 0 || book.addedAt < cutoff)
+            if (book.addedAt <= 0 || book.addedAt < recentCutoff)
                 return false;
         } else if (m_statusFilter == QLatin1String("unread")) {
             if (book.finishedAt > 0 || book.openedAt > 0)
@@ -493,10 +533,13 @@ void WorksModel::rebuild() {
         return *it;
     };
     const QStringList tokens = searchable(m_search).split(' ', Qt::SkipEmptyParts);
+    const qint64 recentCutoff = (m_statusFilter == QLatin1String("recent"))
+                                    ? (QDateTime::currentSecsSinceEpoch() - recentWindowSecs)
+                                    : 0;
     QHash<QString, Work> groups;
     QStringList order;
     for (const auto &book : books) {
-        if (!book.visible() || !passesFilters(book))
+        if (!book.visible() || !passesFilters(book, recentCutoff))
             continue;
         const QString key = m_grouped && !book.workKey.isEmpty() ? book.workKey
                                                                   : QStringLiteral("book:%1").arg(book.id);
@@ -508,6 +551,7 @@ void WorksModel::rebuild() {
     }
 
     QList<Work> works;
+    works.reserve(order.size());
     for (const QString &key : std::as_const(order)) {
         Work work = groups.value(key);
         bool any = tokens.isEmpty();
@@ -515,6 +559,9 @@ void WorksModel::rebuild() {
             any = any || matches(id, tokens);
         if (!any)
             continue;
+        // Sort edition IDs deterministically so QHash bucket order never causes
+        // spurious sameShape model resets.
+        std::sort(work.books.begin(), work.books.end());
         // The edition shown is the one being read; otherwise a readable
         // EPUB with a cover, the newest first.
         auto score = [&recordOf](int id) {
@@ -528,77 +575,124 @@ void WorksModel::rebuild() {
             work.openedAt = qMax(work.openedAt, b.openedAt);
             work.addedAt = qMax(work.addedAt, b.addedAt);
         }
-        works.append(work);
+        works.append(std::move(work));
     }
 
-    auto title = [&recordOf](const Work &w) -> const QString & { return recordOf(w.representative).sortTitle; };
-    auto byTitle = [&](const Work &a, const Work &b) {
-        const int c = title(a).localeAwareCompare(title(b));
+    // Precompute collation sort keys and finite numeric keys once per work (O(N))
+    // rather than invoking ICU localeAwareCompare or risking NaN comparator UB
+    // inside std::sort's O(N log N) comparisons.
+    const bool sortRecentShelf = (m_statusFilter == QLatin1String("recent"));
+    const bool sortAuthor = !sortRecentShelf && m_sort == QLatin1String("author");
+    const bool sortSeries = !sortRecentShelf && m_sort == QLatin1String("series");
+    const bool sortProgress = !sortRecentShelf && m_sort == QLatin1String("progress");
+
+    QCollator collator;
+    struct SortItem {
+        qsizetype index = 0;
+        QString key;
+        int representative = 0;
+        qint64 openedAt = 0;
+        qint64 addedAt = 0;
+        QCollatorSortKey titleKey;
+        std::optional<QCollatorSortKey> secondaryKey;
+        bool hasSeries = false;
+        double seriesIndex = 0.0;
+        int progressRank = 1;
+        double progress = 0.0;
+    };
+    QList<SortItem> items;
+    items.reserve(works.size());
+    for (qsizetype i = 0; i < works.size(); ++i) {
+        const Work &w = works[i];
+        const BookRecord &b = recordOf(w.representative);
+        SortItem item{
+            i,
+            w.key,
+            w.representative,
+            w.openedAt,
+            w.addedAt,
+            collator.sortKey(b.sortTitle),
+            std::nullopt,
+            false,
+            0.0,
+            1,
+            0.0,
+        };
+        if (sortAuthor) {
+            item.secondaryKey.emplace(collator.sortKey(b.sortAuthor));
+        } else if (sortSeries) {
+            const QString trimmedSeries = b.series.trimmed();
+            item.hasSeries = !trimmedSeries.isEmpty();
+            item.secondaryKey.emplace(collator.sortKey(item.hasSeries ? trimmedSeries : b.sortAuthor));
+            item.seriesIndex = std::isfinite(b.seriesIndex) ? b.seriesIndex : 0.0;
+        } else if (sortProgress) {
+            item.progress = std::isfinite(b.progress) ? std::clamp(b.progress, 0.0, 1.0) : 0.0;
+            item.progressRank = b.finishedAt > 0 ? 2 : item.progress > 0.0 ? 0 : 1;
+        }
+        items.append(std::move(item));
+    }
+
+    auto byTitle = [](const SortItem &a, const SortItem &b) {
+        const int c = a.titleKey.compare(b.titleKey);
         return c != 0 ? c < 0 : a.key < b.key;
     };
-    if (m_statusFilter == QLatin1String("recent")) {
-        std::sort(works.begin(), works.end(), [&](const Work &a, const Work &b) {
+    if (sortRecentShelf) {
+        std::sort(items.begin(), items.end(), [&](const SortItem &a, const SortItem &b) {
             if (a.addedAt != b.addedAt)
                 return a.addedAt > b.addedAt;
             return a.representative != b.representative ? a.representative > b.representative : byTitle(a, b);
         });
-    } else if (m_sort == "title") {
-        std::sort(works.begin(), works.end(), byTitle);
-    } else if (m_sort == "author") {
-        std::sort(works.begin(), works.end(), [&](const Work &a, const Work &b) {
-            const int c = recordOf(a.representative).sortAuthor.localeAwareCompare(recordOf(b.representative).sortAuthor);
+    } else if (m_sort == QLatin1String("title")) {
+        std::sort(items.begin(), items.end(), byTitle);
+    } else if (sortAuthor) {
+        std::sort(items.begin(), items.end(), [&](const SortItem &a, const SortItem &b) {
+            const int c = a.secondaryKey->compare(*b.secondaryKey);
             return c != 0 ? c < 0 : byTitle(a, b);
         });
-    } else if (m_sort == "series") {
-        std::sort(works.begin(), works.end(), [&](const Work &a, const Work &b) {
-            const BookRecord &ba = recordOf(a.representative);
-            const BookRecord &bb = recordOf(b.representative);
-            const QString sa = ba.series.trimmed();
-            const QString sb = bb.series.trimmed();
-            const bool hasA = !sa.isEmpty();
-            const bool hasB = !sb.isEmpty();
-            if (hasA != hasB)
-                return hasA;
-            if (hasA) {
-                const int sc = sa.localeAwareCompare(sb);
+    } else if (sortSeries) {
+        std::sort(items.begin(), items.end(), [&](const SortItem &a, const SortItem &b) {
+            if (a.hasSeries != b.hasSeries)
+                return a.hasSeries;
+            if (a.hasSeries) {
+                const int sc = a.secondaryKey->compare(*b.secondaryKey);
                 if (sc != 0)
                     return sc < 0;
-                const bool idxA = ba.seriesIndex > 0;
-                const bool idxB = bb.seriesIndex > 0;
+                const bool idxA = a.seriesIndex > 0.0;
+                const bool idxB = b.seriesIndex > 0.0;
                 if (idxA != idxB)
                     return idxA;
-                if (ba.seriesIndex != bb.seriesIndex)
-                    return ba.seriesIndex < bb.seriesIndex;
+                if (a.seriesIndex != b.seriesIndex)
+                    return a.seriesIndex < b.seriesIndex;
                 return byTitle(a, b);
             }
-            const int ac = ba.sortAuthor.localeAwareCompare(bb.sortAuthor);
+            const int ac = a.secondaryKey->compare(*b.secondaryKey);
             return ac != 0 ? ac < 0 : byTitle(a, b);
         });
-    } else if (m_sort == "added") {
-        std::sort(works.begin(), works.end(), [&](const Work &a, const Work &b) {
+    } else if (m_sort == QLatin1String("added")) {
+        std::sort(items.begin(), items.end(), [&](const SortItem &a, const SortItem &b) {
             return a.addedAt != b.addedAt ? a.addedAt > b.addedAt : byTitle(a, b);
         });
-    } else if (m_sort == "progress") {
+    } else if (sortProgress) {
         // Books under way first, the furthest along leading; then unread;
         // finished last.
-        auto rank = [&recordOf](const Work &w) {
-            const BookRecord &b = recordOf(w.representative);
-            return b.finishedAt > 0 ? 2 : b.progress > 0 ? 0 : 1;
-        };
-        std::sort(works.begin(), works.end(), [&](const Work &a, const Work &b) {
-            const int ra = rank(a), rb = rank(b);
-            if (ra != rb)
-                return ra < rb;
-            const double pa = recordOf(a.representative).progress, pb = recordOf(b.representative).progress;
-            return pa != pb ? pa > pb : byTitle(a, b);
+        std::sort(items.begin(), items.end(), [&](const SortItem &a, const SortItem &b) {
+            if (a.progressRank != b.progressRank)
+                return a.progressRank < b.progressRank;
+            return a.progress != b.progress ? a.progress > b.progress : byTitle(a, b);
         });
     } else {
-        std::sort(works.begin(), works.end(), [&](const Work &a, const Work &b) {
+        std::sort(items.begin(), items.end(), [&](const SortItem &a, const SortItem &b) {
             if (a.openedAt != b.openedAt)
                 return a.openedAt > b.openedAt;
             return a.addedAt != b.addedAt ? a.addedAt > b.addedAt : byTitle(a, b);
         });
     }
+
+    QList<Work> sortedWorks;
+    sortedWorks.reserve(items.size());
+    for (const SortItem &item : std::as_const(items))
+        sortedWorks.append(std::move(works[item.index]));
+    works = std::move(sortedWorks);
 
     // The same works in the same order only need repainting, which keeps
     // the grid's scroll position and selection while a book is read.

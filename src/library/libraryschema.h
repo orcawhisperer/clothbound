@@ -26,11 +26,14 @@ public:
     bool commit();
     void rollback();
 
-    // Current active savepoint nesting depth on this thread (for invariant checks/tests).
-    static int activeDepth();
+    // Current active savepoint nesting depth on this thread. When
+    // `connectionName` is non-empty, returns the depth for that specific
+    // connection; otherwise returns the total across all connections.
+    static int activeDepth(const QString &connectionName = {});
 
 private:
     QSqlDatabase m_db;
+    QString m_connectionName;
     QString m_name;
     bool m_active = false;
 };
@@ -58,11 +61,11 @@ struct LibrarySnapshot {
     QHash<int, int> highlightCounts;
 };
 
-// SQLite schema management, migrations (v1..v5), connection pragmas, and
+// SQLite schema management, migrations (v1..v6), connection pragmas, and
 // row-level persistence helpers for library.sqlite.
 namespace LibrarySchema {
 // Raise with every new migration in migrate(), or existing libraries skip it.
-inline constexpr int kLatestVersion = 5;
+inline constexpr int kLatestVersion = 6;
 
 // Configures SQLite connection pragmas. When `readOnly` is true, skips WAL and
 // any write-capable pragmas and enables PRAGMA query_only=ON.
@@ -82,8 +85,9 @@ bool hasColumn(const QSqlDatabase &db, const QString &table, const QString &colu
 // Fails closed if PRAGMA user_version > kLatestVersion or the core `books` table is absent.
 bool validateReadOnly(QSqlDatabase &db, QString *errorOut = nullptr);
 
-// Applies schema creation and incremental migrations v1..v5 inside a savepoint.
-// Fails closed if PRAGMA user_version > kLatestVersion.
+// Applies schema creation and incremental migrations v1..v6 inside a write
+// transaction (BEGIN IMMEDIATE) or savepoint. Fails closed if
+// PRAGMA user_version > kLatestVersion.
 bool migrate(QSqlDatabase &db, QString *errorOut = nullptr);
 
 const QString &bookColumns();
@@ -124,5 +128,7 @@ bool renameCollection(QSqlDatabase &db, int id, const QString &name, QString *er
 bool deleteCollection(QSqlDatabase &db, int id, QString *errorOut = nullptr);
 bool addBookToCollection(QSqlDatabase &db, int bookId, int collectionId, qint64 addedAt,
                          QString *errorOut = nullptr);
+bool addBooksToCollection(QSqlDatabase &db, const QList<QPair<int, int>> &bookCollectionPairs, qint64 addedAt,
+                          QString *errorOut = nullptr);
 bool removeBookFromCollection(QSqlDatabase &db, int bookId, int collectionId, QString *errorOut = nullptr);
 }  // namespace LibrarySchema

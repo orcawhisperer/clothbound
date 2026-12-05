@@ -74,11 +74,22 @@ bool clearIn(const SecretSchema *target, const QString &provider) {
 }
 }  // namespace
 
-QFuture<QString> SecretKeyStore::loadLater(const QString &provider) {
-    return QtConcurrent::run(keyringPool(), &SecretKeyStore::lookup, provider);
+QString SecretKeyStore::load(const QString &provider) {
+    const QByteArray label =
+        QCoreApplication::translate("KeyStore", "Clothbound: %1 API key").arg(provider).toUtf8();
+    const QString unavailable = QCoreApplication::translate("KeyStore", "keyring unavailable");
+    return lookup(provider, label, unavailable);
 }
 
-QString SecretKeyStore::lookup(const QString &provider) {
+QFuture<QString> SecretKeyStore::loadLater(const QString &provider) {
+    const QByteArray label =
+        QCoreApplication::translate("KeyStore", "Clothbound: %1 API key").arg(provider).toUtf8();
+    const QString unavailable = QCoreApplication::translate("KeyStore", "keyring unavailable");
+    return QtConcurrent::run(keyringPool(), &SecretKeyStore::lookup, provider, label, unavailable);
+}
+
+QString SecretKeyStore::lookup(const QString &provider, const QByteArray &migrationLabel,
+                               const QString &unavailableMessage) {
     QString key = lookupIn(schema(), provider);
     if (!key.isEmpty())
         return key;
@@ -86,14 +97,13 @@ QString SecretKeyStore::lookup(const QString &provider) {
     if (!key.isEmpty()) {
         // Mirror into Clothbound's schema on first read so future lookups hit
         // the primary schema directly while leaving the legacy entry intact.
-        const QByteArray label =
-            QCoreApplication::translate("KeyStore", "Clothbound: %1 API key").arg(provider).toUtf8();
-        store(provider, key, label);
+        store(provider, key, migrationLabel, unavailableMessage);
     }
     return key;
 }
 
-QPair<bool, QString> SecretKeyStore::store(const QString &provider, const QString &key, const QByteArray &label) {
+QPair<bool, QString> SecretKeyStore::store(const QString &provider, const QString &key, const QByteArray &label,
+                                           const QString &unavailableMessage) {
     GError *error = nullptr;
     const gboolean ok = secret_password_store_sync(schema(), SECRET_COLLECTION_DEFAULT, label.constData(),
                                                    key.toUtf8().constData(), nullptr, &error, "provider",
@@ -105,7 +115,7 @@ QPair<bool, QString> SecretKeyStore::store(const QString &provider, const QStrin
         g_clear_error(&error);
     }
     if (!ok && message.isEmpty())
-        message = QCoreApplication::translate("KeyStore", "keyring unavailable");
+        message = unavailableMessage;
     return {bool(ok), message};
 }
 
@@ -118,7 +128,8 @@ bool SecretKeyStore::clear(const QString &provider) {
 bool SecretKeyStore::save(const QString &provider, const QString &key, QString *message) {
     const QByteArray label =
         QCoreApplication::translate("KeyStore", "Clothbound: %1 API key").arg(provider).toUtf8();
-    const auto [ok, err] = store(provider, key, label);
+    const QString unavailable = QCoreApplication::translate("KeyStore", "keyring unavailable");
+    const auto [ok, err] = store(provider, key, label, unavailable);
     if (message && !err.isEmpty())
         *message = err;
     return ok;
@@ -127,7 +138,8 @@ bool SecretKeyStore::save(const QString &provider, const QString &key, QString *
 QFuture<QPair<bool, QString>> SecretKeyStore::saveLater(const QString &provider, const QString &key) {
     const QByteArray label =
         QCoreApplication::translate("KeyStore", "Clothbound: %1 API key").arg(provider).toUtf8();
-    return QtConcurrent::run(keyringPool(), &SecretKeyStore::store, provider, key, label);
+    const QString unavailable = QCoreApplication::translate("KeyStore", "keyring unavailable");
+    return QtConcurrent::run(keyringPool(), &SecretKeyStore::store, provider, key, label, unavailable);
 }
 
 bool SecretKeyStore::remove(const QString &provider) { return clear(provider); }

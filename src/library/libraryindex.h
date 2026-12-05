@@ -67,6 +67,8 @@ signals:
     void progressChanged();
 
 private:
+    struct WorkerState;
+
     bool ensureDatabase() const;
     void next();
 
@@ -74,6 +76,7 @@ private:
     QString m_connection;
     mutable bool m_available = false;
     bool m_indexing = false;
+    bool m_rebuilding = false;
     int m_done = 0;
     int m_total = 0;
     QThreadPool m_pool;
@@ -85,5 +88,7 @@ private:
     QString m_activePath;
     QList<Source> m_last;
     std::shared_ptr<std::atomic<bool>> m_cancel;
+    std::shared_ptr<std::atomic<bool>> m_activeTaskCancel;
+    std::shared_ptr<WorkerState> m_worker;
     quint64 m_generation = 0;
 };

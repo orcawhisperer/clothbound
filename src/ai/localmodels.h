@@ -10,7 +10,7 @@
 class QNetworkReply;
 
 // A model server the reader runs on their own computer (Ollama, llama.cpp's
-// llama-server, LM Studio, MLX, vLLM, or any OpenAI-compatible one), for
+// llama-server, LM Studio, vLLM, or any OpenAI-compatible one), for
 // text, embeddings and, where it offers /v1/audio/speech, voices. Nothing
 // is bundled: Clothbound talks to what's installed. The only place in Clothbound
 // that knows these servers' wire formats.
@@ -18,7 +18,7 @@ class LocalModels : public Ai::Provider, public Ai::TextModel, public Ai::Embedd
     Q_OBJECT
 
 public:
-    enum Kind { Ollama, LlamaCpp, LmStudio, Mlx, Vllm, Generic };
+    enum Kind { Ollama, LlamaCpp, LmStudio, Vllm, Generic };
     Q_ENUM(Kind)
 
     struct Server {
@@ -71,8 +71,7 @@ public:
 
     Ai::Reply *generate(const Ai::TextRequest &request) override;
     QString textModelName(bool) const override { return m_textModel; }
-    // MLX's server has no structured output: its JSON is checked instead.
-    bool supportsSchema() const override { return m_server.kind != Mlx; }
+    bool supportsSchema() const override { return true; }
     int contextWindow(bool fast = false) const override;
 
     Ai::Reply *embed(const QStringList &texts, bool query) override;
@@ -96,9 +95,10 @@ public:
     // A reply's text, without a reasoning model's thinking or a fence
     // around its JSON.
     static QString cleanText(const QString &text, bool json);
-    // Embedding models that want their queries marked (Qwen3-Embedding,
-    // EmbeddingGemma, nomic) get the mark they were trained with.
+    // Embedding models that want their queries or documents marked (Qwen3-Embedding,
+    // EmbeddingGemma, nomic, E5) get the prompts they were trained with.
     static QString queryText(const QString &model, const QString &text);
+    static QString documentText(const QString &model, const QString &text);
     // Speech models that read instructions on how to speak (Qwen3-TTS's
     // instruct models, gpt-4o-mini-tts-style servers), so styles work.
     static bool takesInstructions(const QString &model) {
@@ -127,8 +127,8 @@ private:
 };
 
 // Finds the model servers running on this computer, by asking each usual
-// port what it is: the answer's shape tells the servers apart, since some
-// share a port (llama-server and MLX use 8080, LM Studio 1234).
+// port what it is: the answer's shape tells the servers apart (Ollama uses
+// 11434, LM Studio 1234, llama-server 8080, vLLM 8000).
 class ServerFinder : public QObject {
     Q_OBJECT
 
@@ -154,6 +154,7 @@ private:
 
     QNetworkAccessManager m_network;
     QList<LocalModels::Server> m_found;
+    QList<QUrl> m_extraUrls;
     QList<QPointer<QNetworkReply>> m_replies;
     int m_pending = 0;
     int m_generation = 0;

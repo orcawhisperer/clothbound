@@ -9,6 +9,8 @@
 #include <QVariantList>
 #include <QVector>
 
+class QJsonArray;
+
 // One sentence as narrated: where it is in the chapter's text (the reader's
 // offsets, so its highlight lands exactly) and the words actually said.
 struct SpeechSentence {
@@ -53,6 +55,7 @@ struct DialogueSpan {
 
 namespace Speech {
 QList<SpeechBlock> parseBlocks(const QString &json);
+QList<SpeechBlock> parseBlocks(const QJsonArray &array);
 // A block's sentences, at model offsets, without the skipped spans.
 QList<SpeechSentence> sentences(const SpeechBlock &block);
 // Splits a paragraph that mixes quoted speech and narration tags into

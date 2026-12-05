@@ -133,6 +133,7 @@ private:
     void rebuild();
     void rebuildSeriesList();
     bool passesFilters(const BookRecord &book) const;
+    bool passesFilters(const BookRecord &book, qint64 recentCutoff) const;
     bool matches(int id, const QStringList &tokens) const;
     static QString searchableFor(const BookRecord &book);
 

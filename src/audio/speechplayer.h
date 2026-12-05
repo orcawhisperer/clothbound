@@ -36,6 +36,10 @@ public:
     // samples `[windowStart, windowStart + windowLen)`.
     bool processWindow(const qint16 *window, qint64 windowStart, qint64 windowLen, qint64 available, bool complete,
                        double rate, int room, QVector<qint16> &out);
+    // Crossfades the active WSOLA overlap tail smoothly into 1.0x pass-through
+    // samples so switching from non-1.0x back to 1.0x has zero boundary click.
+    bool hasActiveTail() const { return m_previous >= 0 && !m_flushing && !m_done && m_tail.size() == hop; }
+    void finishExit(QVector<qint16> &plainOut, bool complete);
     // Where in the source the next output sample comes from.
     qint64 position() const { return qint64(m_position); }
     qint64 previous() const { return m_previous; }
@@ -48,6 +52,31 @@ private:
     int m_finalPos = 0;
     bool m_flushing = false;
     bool m_done = false;
+};
+
+// Stateful streaming sample-rate converter preserving fractional phase and
+// filter history across chunk boundaries (zero 170 ms boundary ticks and zero
+// 24 kHz <-> 44.1 kHz cumulative sample drift).
+class StreamResampler {
+public:
+    void reset(int srcRate = 0, int dstRate = 0);
+    int srcRate() const { return m_srcRate; }
+    int dstRate() const { return m_dstRate; }
+    void process(const float *in, qsizetype count, QVector<float> &out);
+    QByteArray processPcm16(const QByteArray &pcm16);
+    void flush(QVector<float> &out);
+    QByteArray flushPcm16();
+
+private:
+    void runKernel(qsizetype limitExclusive, bool flushMode, QVector<float> &out);
+
+    int m_srcRate = 0;
+    int m_dstRate = 0;
+    double m_phase = 0.0;
+    std::vector<float> m_buf;
+    bool m_started = false;
+    char m_trailingByte = 0;
+    bool m_hasTrailingByte = false;
 };
 
 // Narration as one continuous stream: clips ("tracks") are queued in order,

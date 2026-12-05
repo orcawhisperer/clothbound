@@ -14,9 +14,11 @@
 #include <QDateTime>
 #include <QElapsedTimer>
 #include <QEventLoop>
+#include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QPair>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QSqlDatabase>
 #include <QSqlError>
@@ -28,6 +30,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
+#include <sys/stat.h>
 
 namespace {
 
@@ -101,32 +105,7 @@ QJsonArray collectionNamesFromList(const QVariantList &cols) {
     return names;
 }
 
-bool databasePathHasPassageVectorsReadOnly(const QString &dbPath) {
-    if (dbPath.isEmpty() || !QFileInfo::exists(dbPath))
-        return false;
-    bool hasVectors = false;
-    const QString connName = QStringLiteral("mcp-pv-ro-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-    {
-        QSqlDatabase db;
-        if (LibraryQueryService::openSqliteReadOnly(dbPath, connName, &db)) {
-            Q_ASSERT(db.connectOptions().contains(QLatin1String("QSQLITE_OPEN_READONLY")));
-            QSqlQuery q(db);
-            if (q.exec(QStringLiteral("SELECT 1 FROM sqlite_master WHERE type='table' AND name='passage_vectors'")) &&
-                q.next()) {
-                QSqlQuery c(db);
-                hasVectors = c.exec(QStringLiteral("SELECT 1 FROM passage_vectors LIMIT 1")) && c.next();
-            }
-            db.close();
-        }
-    }
-    QSqlDatabase::removeDatabase(connName);
-    return hasVectors;
-}
-
 bool databaseHasPassageVectorsReadOnly(const QSqlDatabase &existingDb) {
-    const QString dbPath = existingDb.databaseName();
-    if (!dbPath.isEmpty() && dbPath != QLatin1String(":memory:"))
-        return databasePathHasPassageVectorsReadOnly(dbPath);
     if (!existingDb.isOpen())
         return false;
     QSqlQuery q(existingDb);
@@ -135,124 +114,6 @@ bool databaseHasPassageVectorsReadOnly(const QSqlDatabase &existingDb) {
         return false;
     QSqlQuery c(existingDb);
     return c.exec(QStringLiteral("SELECT 1 FROM passage_vectors LIMIT 1")) && c.next();
-}
-
-QHash<int, QPair<qint64, QString>> readIndexedMapReadOnly(const QString &dbPath) {
-    QHash<int, QPair<qint64, QString>> indexed;
-    if (dbPath.isEmpty() || !QFileInfo::exists(dbPath))
-        return indexed;
-    const QString connName = QStringLiteral("mcp-idx-ro-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-    {
-        QSqlDatabase db;
-        if (LibraryQueryService::openSqliteReadOnly(dbPath, connName, &db)) {
-            Q_ASSERT(db.connectOptions().contains(QLatin1String("QSQLITE_OPEN_READONLY")));
-            QSqlQuery q(db);
-            if (q.exec(QStringLiteral("SELECT book, mtime, path FROM indexed"))) {
-                while (q.next())
-                    indexed.insert(q.value(0).toInt(), {q.value(1).toLongLong(), q.value(2).toString()});
-            }
-            db.close();
-        }
-    }
-    QSqlDatabase::removeDatabase(connName);
-    return indexed;
-}
-
-QVariantList searchFtsReadOnly(const QString &dbPath, const QString &query, int limit, int bookId) {
-    QVariantList results;
-    const QString match = LibraryIndex::matchExpression(query);
-    if (dbPath.isEmpty() || !QFileInfo::exists(dbPath) || match.isEmpty())
-        return results;
-    const QString connName = QStringLiteral("mcp-fts-ro-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-    {
-        QSqlDatabase db;
-        if (LibraryQueryService::openSqliteReadOnly(dbPath, connName, &db)) {
-            Q_ASSERT(db.connectOptions().contains(QLatin1String("QSQLITE_OPEN_READONLY")));
-            QSqlQuery q(db);
-            if (bookId > 0) {
-                q.prepare(QStringLiteral(
-                    "SELECT book, chapter, snippet(chapter_text, 0, '‹', '›', '…', 14), body "
-                    "FROM chapter_text WHERE chapter_text MATCH ? AND book = ? ORDER BY rank LIMIT ?"));
-                q.addBindValue(match);
-                q.addBindValue(bookId);
-                q.addBindValue(qMax(1, limit));
-            } else {
-                q.prepare(QStringLiteral(
-                    "SELECT book, chapter, snippet(chapter_text, 0, '‹', '›', '…', 14), body "
-                    "FROM chapter_text WHERE chapter_text MATCH ? ORDER BY rank LIMIT ?"));
-                q.addBindValue(match);
-                q.addBindValue(qMax(1, limit));
-            }
-            if (q.exec()) {
-                static const QRegularExpression firstWord(QStringLiteral("[\\p{L}\\p{N}]+"));
-                const QString first = firstWord.match(query).captured(0);
-                while (q.next()) {
-                    const QString body = q.value(3).toString();
-                    qint64 offset = first.isEmpty() ? 0 : body.indexOf(first, 0, Qt::CaseInsensitive);
-                    if (offset < 0) {
-                        const QString snippet = q.value(2).toString();
-                        const qsizetype a = snippet.indexOf(QStringLiteral("‹"));
-                        const qsizetype b = snippet.indexOf(QStringLiteral("›"));
-                        offset = a >= 0 && b > a
-                                     ? qMax<qint64>(0, body.indexOf(snippet.mid(a + 1, b - a - 1), 0, Qt::CaseInsensitive))
-                                     : 0;
-                    }
-                    results.append(QVariantMap{{QStringLiteral("bookId"), q.value(0).toInt()},
-                                               {QStringLiteral("chapter"), q.value(1).toInt()},
-                                               {QStringLiteral("offset"), double(offset)},
-                                               {QStringLiteral("snippet"), q.value(2).toString().simplified()}});
-                }
-            }
-            db.close();
-        }
-    }
-    QSqlDatabase::removeDatabase(connName);
-    return results;
-}
-
-QString readPassageFromIndexReadOnly(const QString &dbPath, int bookId, int chapter, qint64 start, qint64 end) {
-    if (dbPath.isEmpty() || !QFileInfo::exists(dbPath) || end <= start)
-        return {};
-    QString out;
-    const QString connName = QStringLiteral("mcp-psg-ro-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-    {
-        QSqlDatabase db;
-        if (LibraryQueryService::openSqliteReadOnly(dbPath, connName, &db)) {
-            Q_ASSERT(db.connectOptions().contains(QLatin1String("QSQLITE_OPEN_READONLY")));
-            bool found = false;
-            {
-                QSqlQuery fast(db);
-                if (fast.prepare(QStringLiteral(
-                        "SELECT substr(c.body, ?, ?) FROM chapter_rows r "
-                        "JOIN chapter_text c ON c.rowid = r.fts_rowid "
-                        "WHERE r.book = ? AND r.chapter = ? LIMIT 1"))) {
-                    fast.addBindValue(start + 1);
-                    fast.addBindValue(end - start);
-                    fast.addBindValue(bookId);
-                    fast.addBindValue(chapter);
-                    if (fast.exec() && fast.next()) {
-                        out = fast.value(0).toString().simplified();
-                        found = true;
-                    }
-                }
-            }
-            if (!found) {
-                QSqlQuery q(db);
-                if (q.prepare(QStringLiteral(
-                        "SELECT substr(body, ?, ?) FROM chapter_text WHERE book = ? AND chapter = ? LIMIT 1"))) {
-                    q.addBindValue(start + 1);
-                    q.addBindValue(end - start);
-                    q.addBindValue(bookId);
-                    q.addBindValue(chapter);
-                    if (q.exec() && q.next())
-                        out = q.value(0).toString().simplified();
-                }
-            }
-            db.close();
-        }
-    }
-    QSqlDatabase::removeDatabase(connName);
-    return out;
 }
 
 QString makeLexicalSnippet(const QString &body, qsizetype pos, qsizetype matchLen) {
@@ -415,6 +276,7 @@ LibraryQueryService::LibraryQueryService(Library *library,
 
 LibraryQueryService::~LibraryQueryService() {
     m_passageIndex.reset();
+    closeReadOnlyIndex();
     if (!m_roLibraryConn.isEmpty()) {
         {
             QSqlDatabase db = QSqlDatabase::database(m_roLibraryConn, false);
@@ -425,6 +287,183 @@ LibraryQueryService::~LibraryQueryService() {
         m_roLibraryConn.clear();
         m_roLibraryOpen = false;
     }
+}
+
+void LibraryQueryService::closeReadOnlyIndex() const {
+    if (m_roIndexConn.isEmpty()) {
+        m_roIndexOpen = false;
+        return;
+    }
+    {
+        QSqlDatabase db = QSqlDatabase::database(m_roIndexConn, false);
+        if (db.isOpen())
+            db.close();
+    }
+    QSqlDatabase::removeDatabase(m_roIndexConn);
+    m_roIndexConn.clear();
+    m_roIndexPath.clear();
+    m_roIndexOpen = false;
+    m_roIndexDev = 0;
+    m_roIndexIno = 0;
+}
+
+bool LibraryQueryService::ensureReadOnlyIndexOpen(QSqlDatabase *dbOut) const {
+    const QString path = resolvedIndexPath();
+    if (path.isEmpty()) {
+        closeReadOnlyIndex();
+        return false;
+    }
+    struct stat st {};
+    if (::stat(QFile::encodeName(path).constData(), &st) != 0) {
+        closeReadOnlyIndex();
+        return false;
+    }
+    const quint64 dev = quint64(st.st_dev);
+    const quint64 ino = quint64(st.st_ino);
+    if (m_roIndexOpen && m_roIndexPath == path && m_roIndexDev == dev && m_roIndexIno == ino) {
+        QSqlDatabase db = QSqlDatabase::database(m_roIndexConn, false);
+        if (db.isOpen()) {
+            Q_ASSERT(db.connectOptions().contains(QLatin1String("QSQLITE_OPEN_READONLY")));
+            if (dbOut)
+                *dbOut = db;
+            return true;
+        }
+    }
+
+    closeReadOnlyIndex();
+    const QString connName = QStringLiteral("mcp-idx-ro-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QSqlDatabase db;
+    if (!openSqliteReadOnly(path, connName, &db))
+        return false;
+    Q_ASSERT(db.connectOptions().contains(QLatin1String("QSQLITE_OPEN_READONLY")));
+    m_roIndexConn = connName;
+    m_roIndexPath = path;
+    m_roIndexOpen = true;
+    m_roIndexDev = dev;
+    m_roIndexIno = ino;
+    ++m_roIndexOpenCount;
+    if (dbOut)
+        *dbOut = db;
+    return true;
+}
+
+QHash<int, QPair<qint64, QString>> LibraryQueryService::readIndexedMapReadOnly() const {
+    QHash<int, QPair<qint64, QString>> indexed;
+    QSqlDatabase db;
+    if (!ensureReadOnlyIndexOpen(&db))
+        return indexed;
+    QSqlQuery q(db);
+    if (q.exec(QStringLiteral("SELECT book, mtime, path FROM indexed"))) {
+        while (q.next())
+            indexed.insert(q.value(0).toInt(), {q.value(1).toLongLong(), q.value(2).toString()});
+    }
+    return indexed;
+}
+
+QVariantList LibraryQueryService::searchFtsReadOnly(const QString &query, int limit, int bookId) const {
+    QVariantList results;
+    const QString match = LibraryIndex::matchExpression(query);
+    if (match.isEmpty())
+        return results;
+    QSqlDatabase db;
+    if (!ensureReadOnlyIndexOpen(&db))
+        return results;
+    QSqlQuery q(db);
+    if (bookId > 0) {
+        q.prepare(QStringLiteral(
+            "SELECT book, chapter, snippet(chapter_text, 0, '‹', '›', '…', 14), body "
+            "FROM chapter_text WHERE chapter_text MATCH ? AND book = ? ORDER BY rank LIMIT ?"));
+        q.addBindValue(match);
+        q.addBindValue(bookId);
+        q.addBindValue(qMax(1, limit));
+    } else {
+        q.prepare(QStringLiteral(
+            "SELECT book, chapter, snippet(chapter_text, 0, '‹', '›', '…', 14), body "
+            "FROM chapter_text WHERE chapter_text MATCH ? ORDER BY rank LIMIT ?"));
+        q.addBindValue(match);
+        q.addBindValue(qMax(1, limit));
+    }
+    if (q.exec()) {
+        static const QRegularExpression firstWord(QStringLiteral("[\\p{L}\\p{N}]+"));
+        const QString first = firstWord.match(query).captured(0);
+        while (q.next()) {
+            const QString body = q.value(3).toString();
+            qint64 offset = first.isEmpty() ? 0 : body.indexOf(first, 0, Qt::CaseInsensitive);
+            if (offset < 0) {
+                const QString snippet = q.value(2).toString();
+                const qsizetype a = snippet.indexOf(QStringLiteral("‹"));
+                const qsizetype b = snippet.indexOf(QStringLiteral("›"));
+                offset = a >= 0 && b > a
+                             ? qMax<qint64>(0, body.indexOf(snippet.mid(a + 1, b - a - 1), 0, Qt::CaseInsensitive))
+                             : 0;
+            }
+            results.append(QVariantMap{{QStringLiteral("bookId"), q.value(0).toInt()},
+                                       {QStringLiteral("chapter"), q.value(1).toInt()},
+                                       {QStringLiteral("offset"), double(offset)},
+                                       {QStringLiteral("snippet"), q.value(2).toString().simplified()}});
+        }
+    }
+    return results;
+}
+
+QString LibraryQueryService::readPassageFromIndexReadOnly(int bookId, int chapter, qint64 start, qint64 end) const {
+    if (end <= start)
+        return {};
+    QSqlDatabase db;
+    if (!ensureReadOnlyIndexOpen(&db))
+        return {};
+    {
+        QSqlQuery fast(db);
+        if (fast.prepare(QStringLiteral(
+                "SELECT substr(c.body, ?, ?) FROM chapter_rows r "
+                "JOIN chapter_text c ON c.rowid = r.fts_rowid "
+                "WHERE r.book = ? AND r.chapter = ? LIMIT 1"))) {
+            fast.addBindValue(start + 1);
+            fast.addBindValue(end - start);
+            fast.addBindValue(bookId);
+            fast.addBindValue(chapter);
+            if (fast.exec() && fast.next())
+                return fast.value(0).toString().simplified();
+        }
+    }
+    QSqlQuery q(db);
+    if (q.prepare(QStringLiteral(
+            "SELECT substr(body, ?, ?) FROM chapter_text WHERE book = ? AND chapter = ? LIMIT 1"))) {
+        q.addBindValue(start + 1);
+        q.addBindValue(end - start);
+        q.addBindValue(bookId);
+        q.addBindValue(chapter);
+        if (q.exec() && q.next())
+            return q.value(0).toString().simplified();
+    }
+    return {};
+}
+
+QString LibraryQueryService::readChapterBodyFromIndexReadOnly(int bookId, int chapter) const {
+    QSqlDatabase db;
+    if (!ensureReadOnlyIndexOpen(&db))
+        return {};
+    {
+        QSqlQuery fast(db);
+        if (fast.prepare(QStringLiteral(
+                "SELECT c.body FROM chapter_rows r "
+                "JOIN chapter_text c ON c.rowid = r.fts_rowid "
+                "WHERE r.book = ? AND r.chapter = ? LIMIT 1"))) {
+            fast.addBindValue(bookId);
+            fast.addBindValue(chapter);
+            if (fast.exec() && fast.next())
+                return fast.value(0).toString();
+        }
+    }
+    QSqlQuery q(db);
+    if (q.prepare(QStringLiteral(
+            "SELECT body FROM chapter_text WHERE book = ? AND chapter = ? LIMIT 1"))) {
+        q.addBindValue(bookId);
+        q.addBindValue(chapter);
+        if (q.exec() && q.next())
+            return q.value(0).toString();
+    }
+    return {};
 }
 
 QString LibraryQueryService::defaultSettingsFile() {
@@ -821,7 +860,7 @@ QString LibraryQueryService::chapterTitleFor(const BookRecord &rec, int chapter)
 
 QString LibraryQueryService::extractPassageText(int bookId, int chapter, qint64 start, qint64 end) const {
     if (end > start) {
-        const QString fromIndex = readPassageFromIndexReadOnly(resolvedIndexPath(), bookId, chapter, start, end);
+        const QString fromIndex = readPassageFromIndexReadOnly(bookId, chapter, start, end);
         if (!fromIndex.isEmpty())
             return fromIndex;
         if (m_indexPath.isEmpty() && m_index && m_index->available()) {
@@ -941,9 +980,8 @@ QJsonObject LibraryQueryService::searchLibrary(const QString &query, int bookId,
     }
     limit = qBound(1, limit, 50);
 
-    const QString idxPath = resolvedIndexPath();
-    const QHash<int, QPair<qint64, QString>> indexedMap = readIndexedMapReadOnly(idxPath);
-    QVariantList hits = searchFtsReadOnly(idxPath, trimmed, limit, bookId);
+    const QHash<int, QPair<qint64, QString>> indexedMap = readIndexedMapReadOnly();
+    QVariantList hits = searchFtsReadOnly(trimmed, limit, bookId);
     if (hits.isEmpty() && m_indexPath.isEmpty() && m_index && m_index->available())
         hits = m_index->search(trimmed, limit, bookId);
     if (hits.size() < limit && hasLibraryData()) {
@@ -1062,47 +1100,75 @@ QJsonObject LibraryQueryService::searchPassages(const QString &query,
         };
     }
 
-    struct CitedPassage {
+    struct FusedPassage {
         int bookId = 0;
         int chapter = 0;
         qint64 start = 0;
         qint64 end = 0;
         QString text;
-        double score = 0.0;
-        QString matchKind;
+        bool hasSemantic = false;
+        bool hasLexical = false;
+        int semRank = -1;
+        int lexRank = -1;
+        double semScore = 0.0;
+        double lexScore = 0.0;
+        double rrfScore = 0.0;
     };
 
-    QList<CitedPassage> chosen;
-    QSet<QPair<int, int>> seenChapters;
-    bool usedSemantic = false;
-    bool usedLexical = false;
+    QList<FusedPassage> fused;
+    const bool singleBookScope = (allowedBooks.size() == 1);
 
-    // 1. Try strictly local, read-only semantic search when local loopback embeddings exist.
+    // 1. Strictly local, read-only semantic search when local loopback embeddings exist.
     //    MCP mode NEVER invokes cloud providers (Gemini) or writes ai_usage / DDL.
     if (hasPassageVectors()) {
         QList<PassageIndex::LibraryHit> semHits;
-        const int askCount = qMin(60, limit * 2);
+        const int askCount = qMin(60, qMax(20, limit * 4));
         if (m_localEmbedder && m_localEmbedder->embedder() && m_localEmbedder->isLocal()) {
             const QString dbPath = libraryDatabasePath();
             const QString modelKey = QStringLiteral("local/") + m_localEmbedder->embeddingModelName();
             if (!dbPath.isEmpty() && dbPath != QLatin1String(":memory:")) {
-                Ai::Reply *reply = m_localEmbedder->embedder()->embed({trimmed}, true);
-                QEventLoop loop;
-                QTimer timeout;
-                timeout.setSingleShot(true);
-                QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
-                QObject::connect(reply, &Ai::Reply::finished, &loop, &QEventLoop::quit);
-                if (!reply->isFinished()) {
-                    timeout.start(10000);
-                    loop.exec();
+                struct EmbedWaitState {
+                    QPointer<QEventLoop> loop;
+                    bool done = false;
+                    bool ok = false;
+                    QList<QList<float>> vectors;
+                };
+                auto state = std::make_shared<EmbedWaitState>();
+                QPointer<Ai::Reply> reply = m_localEmbedder->embedder()->embed({trimmed}, true);
+                if (reply) {
+                    QEventLoop loop;
+                    state->loop = &loop;
+                    QTimer timeout;
+                    timeout.setSingleShot(true);
+                    QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+                    QObject::connect(reply, &Ai::Reply::finished, &loop, [state, reply]() {
+                        state->done = true;
+                        if (reply && !reply->error()) {
+                            state->ok = true;
+                            state->vectors = reply->vectors();
+                        }
+                        if (state->loop)
+                            state->loop->quit();
+                    });
+                    if (!reply->isFinished() && !state->done) {
+                        timeout.start(10000);
+                        loop.exec(QEventLoop::ExcludeUserInputEvents);
+                    }
+                    state->loop.clear();
+                    if (reply) {
+                        if (!reply->isFinished())
+                            reply->abort();
+                        if (!state->done && !reply->error()) {
+                            state->ok = true;
+                            state->vectors = reply->vectors();
+                        }
+                        reply->deleteLater();
+                    }
+                    if (state->ok && !state->vectors.isEmpty()) {
+                        semHits = PassageIndex::rankLibrary(dbPath, modelKey, state->vectors.first(), askCount,
+                                                            PassageIndex::minSemanticScore, allowedBooks);
+                    }
                 }
-                if (!reply->isFinished())
-                    reply->abort();
-                if (!reply->error() && !reply->vectors().isEmpty()) {
-                    semHits = PassageIndex::rankLibrary(dbPath, modelKey, reply->vectors().first(), askCount,
-                                                        PassageIndex::minSemanticScore, allowedBooks);
-                }
-                reply->deleteLater();
             }
         } else if (m_ai && m_library) {
             Ai::Provider *embProvider = m_ai->embedderProvider();
@@ -1113,76 +1179,105 @@ QJsonObject LibraryQueryService::searchPassages(const QString &query,
                         std::make_unique<PassageIndex>(m_ai, m_library->database().connectionName(), nullptr, true);
                 }
                 if (m_passageIndex->booksPrepared() > 0) {
-                    bool finished = false;
+                    struct SearchWaitState {
+                        QPointer<QEventLoop> loop;
+                        bool finished = false;
+                        QList<PassageIndex::LibraryHit> hits;
+                    };
+                    auto state = std::make_shared<SearchWaitState>();
                     QEventLoop loop;
+                    state->loop = &loop;
                     QTimer timeout;
                     timeout.setSingleShot(true);
                     QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
                     m_passageIndex->searchLibrary(
                         trimmed, askCount,
-                        [&](const QList<PassageIndex::LibraryHit> &hits) {
-                            semHits = hits;
-                            finished = true;
-                            loop.quit();
+                        [state](const QList<PassageIndex::LibraryHit> &hits) {
+                            state->hits = hits;
+                            state->finished = true;
+                            if (state->loop)
+                                state->loop->quit();
                         },
                         allowedBooks);
-                    if (!finished) {
+                    if (!state->finished) {
                         timeout.start(10000);
-                        loop.exec();
+                        loop.exec(QEventLoop::ExcludeUserInputEvents);
                     }
-                    if (!finished)
+                    state->loop.clear();
+                    if (!state->finished)
                         m_passageIndex->cancel();
+                    else
+                        semHits = std::move(state->hits);
                 }
             }
         }
+
+        QSet<QPair<int, int>> seenSemChapters;
+        int semRank = 0;
         for (const PassageIndex::LibraryHit &h : std::as_const(semHits)) {
             if (!allowedBooks.contains(h.bookId))
+                continue;
+            if (!singleBookScope && seenSemChapters.contains({h.bookId, h.chapter}))
                 continue;
             const QString text = extractPassageText(h.bookId, h.chapter, h.start, h.end);
             if (text.isEmpty())
                 continue;
-            seenChapters.insert({h.bookId, h.chapter});
-            chosen.append({h.bookId, h.chapter, h.start, h.end, text, h.score, QStringLiteral("semantic")});
-            usedSemantic = true;
-            if (chosen.size() >= limit)
+            seenSemChapters.insert({h.bookId, h.chapter});
+            FusedPassage fp;
+            fp.bookId = h.bookId;
+            fp.chapter = h.chapter;
+            fp.start = h.start;
+            fp.end = h.end;
+            fp.text = text;
+            fp.hasSemantic = true;
+            fp.semRank = semRank++;
+            fp.semScore = std::isfinite(h.score) ? h.score : 0.0;
+            fused.append(std::move(fp));
+            if (semRank >= askCount)
                 break;
         }
     }
 
-    // 2. Automatic read-only FTS5 + BM25 lexical fallback (or hybrid completion when semantic hits < limit).
-    if (chosen.size() < limit) {
-        const QString idxPath = resolvedIndexPath();
+    // 2. Always run read-only FTS5 + BM25 lexical search so passages matching both
+    //    semantically and lexically receive true Reciprocal Rank Fusion (RRF) boosts.
+    {
         QList<QPair<int, int>> candidates;
         QSet<QPair<int, int>> seenCand;
         auto addCandidate = [&](int bId, int ch) {
             if (!allowedBooks.contains(bId))
                 return;
-            if (seenChapters.contains({bId, ch}) || seenCand.contains({bId, ch}))
+            if (seenCand.contains({bId, ch}))
                 return;
             seenCand.insert({bId, ch});
             candidates.append({bId, ch});
         };
 
-        if (QFileInfo::exists(idxPath)) {
+        const QHash<int, QPair<qint64, QString>> indexedMap = readIndexedMapReadOnly();
+        auto isIndexedFresh = [&indexedMap](const BookRecord &r) {
+            const auto found = indexedMap.constFind(r.id);
+            return found != indexedMap.cend() && found->first == r.mtime && found->second == r.path;
+        };
+
+        if (!indexedMap.isEmpty()) {
             const int ftsLimit = qMin(60, qMax(24, limit * 4));
-            const QVariantList direct = searchFtsReadOnly(idxPath, trimmed, ftsLimit, bookId);
+            const QVariantList direct = searchFtsReadOnly(trimmed, ftsLimit, bookId);
             for (const QVariant &v : direct) {
                 const QVariantMap m = v.toMap();
                 addCandidate(m.value(QStringLiteral("bookId")).toInt(), m.value(QStringLiteral("chapter")).toInt());
             }
-            if (candidates.size() < limit) {
+            if (candidates.size() < qMax(limit, 8)) {
                 const QStringList terms = significantQueryTerms(trimmed);
                 if (terms.size() > 1) {
-                    const QVariantList sig = searchFtsReadOnly(idxPath, terms.join(QLatin1Char(' ')), ftsLimit, bookId);
+                    const QVariantList sig = searchFtsReadOnly(terms.join(QLatin1Char(' ')), ftsLimit, bookId);
                     for (const QVariant &v : sig) {
                         const QVariantMap m = v.toMap();
                         addCandidate(m.value(QStringLiteral("bookId")).toInt(),
                                      m.value(QStringLiteral("chapter")).toInt());
                     }
                 }
-                if (candidates.size() < limit) {
+                if (candidates.size() < qMax(limit, 8)) {
                     for (const QString &term : terms) {
-                        const QVariantList perTerm = searchFtsReadOnly(idxPath, term, qMin(20, ftsLimit), bookId);
+                        const QVariantList perTerm = searchFtsReadOnly(term, qMin(20, ftsLimit), bookId);
                         for (const QVariant &v : perTerm) {
                             const QVariantMap m = v.toMap();
                             addCandidate(m.value(QStringLiteral("bookId")).toInt(),
@@ -1195,6 +1290,14 @@ QJsonObject LibraryQueryService::searchPassages(const QString &query,
             }
         }
 
+        // Also include semantic-hit chapters in the BM25 pool so overlapping lexical
+        // evidence in unindexed books is still captured for RRF fusion.
+        for (const FusedPassage &fp : std::as_const(fused)) {
+            if (candidates.size() >= 32)
+                break;
+            addCandidate(fp.bookId, fp.chapter);
+        }
+
         struct CandidatePassage {
             int bookId = 0;
             PassageIndex::Passage passage;
@@ -1202,36 +1305,49 @@ QJsonObject LibraryQueryService::searchPassages(const QString &query,
         QList<CandidatePassage> pool;
         QList<PassageIndex::Passage> bm25Input;
 
+        auto appendChapterText = [&](int bId, int ch, const QString &text) {
+            if (text.trimmed().isEmpty())
+                return;
+            for (const PassageIndex::Passage &psg : PassageIndex::split(ch, text, 1100)) {
+                pool.append({bId, psg});
+                bm25Input.append(psg);
+            }
+        };
+
         auto appendBookChapters = [&](const BookRecord &rec, const QList<int> &chaptersToRead) {
-            if (!rec.visible() || rec.path.isEmpty() || !QFileInfo::exists(rec.path))
+            if (!rec.visible() || rec.path.isEmpty())
+                return;
+            // Fast path: read chapter bodies directly from the persistent read-only index.sqlite
+            // when the book's indexed mtime & path are fresh (avoids reopening EPUB/PDF archives).
+            QList<int> remaining;
+            if (!chaptersToRead.isEmpty() && isIndexedFresh(rec)) {
+                for (int ch : chaptersToRead) {
+                    const QString body = readChapterBodyFromIndexReadOnly(rec.id, ch);
+                    if (!body.isEmpty())
+                        appendChapterText(rec.id, ch, body);
+                    else
+                        remaining.append(ch);
+                }
+                if (remaining.isEmpty())
+                    return;
+            } else {
+                remaining = chaptersToRead;
+            }
+            if (!QFileInfo::exists(rec.path))
                 return;
             if (rec.format.compare(QLatin1String("pdf"), Qt::CaseInsensitive) == 0) {
                 PdfBook pdf(rec.path);
                 if (!pdf.open())
                     return;
                 const int total = pdf.pageCount();
-                if (chaptersToRead.isEmpty()) {
+                if (remaining.isEmpty()) {
                     const int cap = qMin(total, 80);
-                    for (int p = 0; p < cap; ++p) {
-                        const QString text = pdf.pageText(p);
-                        if (text.trimmed().isEmpty())
-                            continue;
-                        for (const PassageIndex::Passage &psg : PassageIndex::split(p, text, 1100)) {
-                            pool.append({rec.id, psg});
-                            bm25Input.append(psg);
-                        }
-                    }
+                    for (int p = 0; p < cap; ++p)
+                        appendChapterText(rec.id, p, pdf.pageText(p));
                 } else {
-                    for (int p : chaptersToRead) {
-                        if (p < 0 || p >= total)
-                            continue;
-                        const QString text = pdf.pageText(p);
-                        if (text.trimmed().isEmpty())
-                            continue;
-                        for (const PassageIndex::Passage &psg : PassageIndex::split(p, text, 1100)) {
-                            pool.append({rec.id, psg});
-                            bm25Input.append(psg);
-                        }
+                    for (int p : std::as_const(remaining)) {
+                        if (p >= 0 && p < total)
+                            appendChapterText(rec.id, p, pdf.pageText(p));
                     }
                 }
             } else {
@@ -1239,28 +1355,14 @@ QJsonObject LibraryQueryService::searchPassages(const QString &query,
                 if (!epub.open() || epub.isDrmProtected())
                     return;
                 const int total = int(epub.spine().size());
-                if (chaptersToRead.isEmpty()) {
+                if (remaining.isEmpty()) {
                     const int cap = qMin(total, 80);
-                    for (int ch = 0; ch < cap; ++ch) {
-                        const QString text = epub.chapterText(ch);
-                        if (text.trimmed().isEmpty())
-                            continue;
-                        for (const PassageIndex::Passage &psg : PassageIndex::split(ch, text, 1100)) {
-                            pool.append({rec.id, psg});
-                            bm25Input.append(psg);
-                        }
-                    }
+                    for (int ch = 0; ch < cap; ++ch)
+                        appendChapterText(rec.id, ch, epub.chapterText(ch));
                 } else {
-                    for (int ch : chaptersToRead) {
-                        if (ch < 0 || ch >= total)
-                            continue;
-                        const QString text = epub.chapterText(ch);
-                        if (text.trimmed().isEmpty())
-                            continue;
-                        for (const PassageIndex::Passage &psg : PassageIndex::split(ch, text, 1100)) {
-                            pool.append({rec.id, psg});
-                            bm25Input.append(psg);
-                        }
+                    for (int ch : std::as_const(remaining)) {
+                        if (ch >= 0 && ch < total)
+                            appendChapterText(rec.id, ch, epub.chapterText(ch));
                     }
                 }
             }
@@ -1282,31 +1384,108 @@ QJsonObject LibraryQueryService::searchPassages(const QString &query,
             QList<PassageIndex::Passage> tagged = bm25Input;
             for (int i = 0; i < tagged.size(); ++i)
                 tagged[i].chapter = i;
-            const int needed = limit - int(chosen.size());
-            const QList<PassageIndex::Hit> bmHits = PassageIndex::byWords(tagged, trimmed, needed * 3);
+            const int lexAsk = qMax(24, limit * 4);
+            const QList<PassageIndex::Hit> bmHits = PassageIndex::byWords(tagged, trimmed, lexAsk);
+            QSet<QPair<int, int>> seenLexChapters;
+            int lexRank = 0;
             for (const PassageIndex::Hit &h : bmHits) {
                 const int poolIdx = h.passage.chapter;
                 if (poolIdx < 0 || poolIdx >= pool.size())
                     continue;
                 const CandidatePassage &cp = pool[poolIdx];
-                if (seenChapters.contains({cp.bookId, cp.passage.chapter}) && allowedBooks.size() > 1)
+                if (!singleBookScope && seenLexChapters.contains({cp.bookId, cp.passage.chapter}))
                     continue;
-                seenChapters.insert({cp.bookId, cp.passage.chapter});
-                chosen.append({cp.bookId, cp.passage.chapter, cp.passage.start, cp.passage.end, cp.passage.text,
-                               h.lexical > 0 ? h.lexical : h.score, QStringLiteral("lexical")});
-                usedLexical = true;
-                if (chosen.size() >= limit)
-                    break;
+                seenLexChapters.insert({cp.bookId, cp.passage.chapter});
+                const double bmScore = std::isfinite(h.lexical) && h.lexical > 0.0
+                                           ? h.lexical
+                                           : (std::isfinite(h.score) ? h.score : 0.0);
+
+                // Merge with an existing semantic hit if it covers the same chapter (in multi-book
+                // scope) or an overlapping span in the same chapter (in single-book scope).
+                int mergeIdx = -1;
+                for (int i = 0; i < fused.size(); ++i) {
+                    const FusedPassage &ex = fused[i];
+                    if (ex.bookId != cp.bookId || ex.chapter != cp.passage.chapter)
+                        continue;
+                    const bool overlaps = (cp.passage.start < ex.end && cp.passage.end > ex.start) ||
+                                          (ex.start == cp.passage.start && ex.end == cp.passage.end);
+                    if (!singleBookScope || overlaps) {
+                        mergeIdx = i;
+                        break;
+                    }
+                }
+                if (mergeIdx >= 0) {
+                    if (!fused[mergeIdx].hasLexical) {
+                        fused[mergeIdx].hasLexical = true;
+                        fused[mergeIdx].lexRank = lexRank;
+                        fused[mergeIdx].lexScore = bmScore;
+                    }
+                } else {
+                    FusedPassage fp;
+                    fp.bookId = cp.bookId;
+                    fp.chapter = cp.passage.chapter;
+                    fp.start = cp.passage.start;
+                    fp.end = cp.passage.end;
+                    fp.text = cp.passage.text;
+                    fp.hasLexical = true;
+                    fp.lexRank = lexRank;
+                    fp.lexScore = bmScore;
+                    fused.append(std::move(fp));
+                }
+                ++lexRank;
             }
         }
     }
 
+    // 3. Compute Reciprocal Rank Fusion scores and rank with a strict total order.
+    constexpr double kRrfK = 60.0;
+    constexpr double kWeightSem = 1.0;
+    constexpr double kWeightLex = 0.7;
+    for (FusedPassage &fp : fused) {
+        double rrf = 0.0;
+        if (fp.hasSemantic && fp.semRank >= 0)
+            rrf += kWeightSem / (kRrfK + double(fp.semRank + 1));
+        if (fp.hasLexical && fp.lexRank >= 0)
+            rrf += kWeightLex / (kRrfK + double(fp.lexRank + 1));
+        fp.rrfScore = std::isfinite(rrf) ? rrf : 0.0;
+    }
+
+    std::sort(fused.begin(), fused.end(), [](const FusedPassage &a, const FusedPassage &b) {
+        if (a.rrfScore != b.rrfScore)
+            return a.rrfScore > b.rrfScore;
+        if (a.semScore != b.semScore)
+            return a.semScore > b.semScore;
+        if (a.lexScore != b.lexScore)
+            return a.lexScore > b.lexScore;
+        if (a.bookId != b.bookId)
+            return a.bookId < b.bookId;
+        if (a.chapter != b.chapter)
+            return a.chapter < b.chapter;
+        if (a.start != b.start)
+            return a.start < b.start;
+        return a.end < b.end;
+    });
+
+    bool usedSemantic = false;
+    bool usedLexical = false;
     QJsonArray passagesJson;
-    for (const CitedPassage &p : std::as_const(chosen)) {
+    for (const FusedPassage &p : std::as_const(fused)) {
+        if (passagesJson.size() >= limit)
+            break;
         const BookRecord rec = bookRecord(p.bookId);
         if (!rec.visible())
             continue;
         const bool isPdf = rec.format.compare(QLatin1String("pdf"), Qt::CaseInsensitive) == 0;
+        const QString matchKind = (p.hasSemantic && p.hasLexical) ? QStringLiteral("hybrid")
+                                  : p.hasSemantic                 ? QStringLiteral("semantic")
+                                                                  : QStringLiteral("lexical");
+        if (p.hasSemantic)
+            usedSemantic = true;
+        if (p.hasLexical)
+            usedLexical = true;
+        const double displayScore = (p.hasSemantic && p.hasLexical) ? p.rrfScore
+                                    : p.hasSemantic                 ? p.semScore
+                                                                    : p.lexScore;
         passagesJson.append(QJsonObject{
             {QStringLiteral("book_id"), rec.id},
             {QStringLiteral("title"), rec.title},
@@ -1317,8 +1496,8 @@ QJsonObject LibraryQueryService::searchPassages(const QString &query,
             {QStringLiteral("start"), double(p.start)},
             {QStringLiteral("end"), double(p.end)},
             {QStringLiteral("text"), p.text},
-            {QStringLiteral("score"), std::round(p.score * 10000.0) / 10000.0},
-            {QStringLiteral("match"), p.matchKind},
+            {QStringLiteral("score"), std::round(displayScore * 10000.0) / 10000.0},
+            {QStringLiteral("match"), matchKind},
         });
     }
 
