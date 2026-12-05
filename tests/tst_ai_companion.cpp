@@ -3161,8 +3161,9 @@ void ClothboundTests::w5AiMcpDagCompanionExtraction() {
         companion.ask(QStringLiteral("Who calibrated the interferometer?"));
         QTRY_VERIFY_WITH_TIMEOUT(!companion.busy(), 5000);
         QVERIFY2(companion.problem().isEmpty(), qPrintable(companion.problem()));
-        QVERIFY(companion.answer().contains(QStringLiteral("Clara Vance")));
         QCOMPARE(companion.conversation().size(), 2);
+        QVERIFY(companion.conversation()[1].toMap().value(QStringLiteral("text")).toString().contains(
+            QStringLiteral("Clara Vance")));
 
         const QByteArray wwJson =
             "{\"terms\":[{\"name\":\"Clara Vance\",\"also\":\"Dr. Vance\",\"who\":\"Calibrated the interferometer.\",\"chapter\":\"Method\"}]}";
