@@ -236,6 +236,8 @@ add_library(clothbound_app STATIC
     src/reader/reader.cpp
     src/reader/readerimageprovider.h
     src/reader/readerimageprovider.cpp
+    src/reader/surfacebridge.h
+    src/reader/surfacebridge.cpp
 
     # Audio
     src/audio/audiobook.h

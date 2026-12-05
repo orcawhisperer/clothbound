@@ -43,6 +43,10 @@ const clothbound = (() => {
         warmGen: 0,
         warmTimer: 0,
         loadGen: 0,
+        speakGen: 0,
+        foundGen: 0,
+        pendingChapterDelta: 0,
+        chapterDrainQueued: false,
         lastTurnAt: 0,
         navBusy: 0,
         queue: Promise.resolve(),
@@ -51,7 +55,58 @@ const clothbound = (() => {
     }
     const FRAME_LOAD_TIMEOUT_MS = 10000
     const pendingFrameLoads = new Map()
+    const frameGen = new WeakMap()
     const docStyles = new WeakMap()
+    const docSavedInline = new WeakMap()
+
+    function bumpFrameGen(targetFrame) {
+        if (!targetFrame)
+            return 0
+        const next = (frameGen.get(targetFrame) || 0) + 1
+        frameGen.set(targetFrame, next)
+        return next
+    }
+
+    function safeDecodeURI(text) {
+        if (typeof text !== 'string')
+            return ''
+        try {
+            return decodeURIComponent(text)
+        } catch (e) {
+            return text
+        }
+    }
+
+    function sanitizeFontFamily(font) {
+        if (typeof font !== 'string')
+            return ''
+        const trimmed = font.trim()
+        if (!trimmed || trimmed === 'publisher' || trimmed.length > 80)
+            return ''
+        if (!/^[\p{L}\p{N} ._-]{1,80}$/u.test(trimmed))
+            return ''
+        return trimmed
+    }
+
+    function alignSurrogateStart(data, index) {
+        if (index > 0 && index < data.length) {
+            const code = data.charCodeAt(index)
+            const prev = data.charCodeAt(index - 1)
+            if (code >= 0xDC00 && code <= 0xDFFF && prev >= 0xD800 && prev <= 0xDBFF)
+                return index - 1
+        }
+        return index
+    }
+
+    function codePointWidth(data, index) {
+        if (index >= 0 && index + 1 < data.length) {
+            const hi = data.charCodeAt(index)
+            const lo = data.charCodeAt(index + 1)
+            if (hi >= 0xD800 && hi <= 0xDBFF && lo >= 0xDC00 && lo <= 0xDFFF)
+                return 2
+        }
+        return 1
+    }
 
     function cancelFrameLoad(targetFrame) {
         if (!targetFrame)
@@ -224,7 +279,7 @@ const clothbound = (() => {
         }
         const height = Math.max(160, H - s.marginTop - s.marginBottom)
         const singleForced = !!s.singleColumn
-        const twoGap = clamp(Math.round(W * 0.0875), 56, 112)
+        const twoGap = clamp(Math.round(W * 0.0875), 56, 112) & ~1
         const twoFit = !singleForced && (W - 2 * side - twoGap) / 2 >= 21 * em
         // Fall back to one column when tiled too narrow or while Companion is docked.
         const wantDouble = !singleForced && (s.layout === 'double' || (s.layout === 'auto' && twoFit && W > H * 1.15))
@@ -278,7 +333,8 @@ const clothbound = (() => {
         const s = state.style, t = s.theme
         const hyphenation = hyphenOverride !== undefined ? hyphenOverride : state.hyphenation
         const own = !s.publisher
-        const family = own && s.font && s.font !== 'publisher' ? `"${s.font}", "Literata", serif` : ''
+        const safeFont = sanitizeFontFamily(s.font)
+        const family = own && safeFont ? `"${safeFont}", "Literata", serif` : ''
         const weight = clamp(Math.round(s.fontWeight || 400), 300, 700)
         const boldWeight = Math.min(900, weight + 250)
         const headingWeight = clamp(weight + 100, 500, 700)
@@ -410,31 +466,76 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
 
     // Inline style="color: #000 !important" beats stylesheet !important rules in
     // CSS cascade; clear forced author ink/fill/bg inline declarations when our
-    // theme is active (especially dark themes) so text never turns invisible.
+    // theme is active (especially dark themes) so text never turns invisible,
+    // while preserving the original inline values so switching Dark -> Publisher
+    // Light restores publisher styling losslessly.
     function normalizeInlineContrast(doc) {
         if (!doc || !doc.body || !state.style || typeof doc.querySelectorAll !== 'function')
             return
         const s = state.style
         const enforce = !s.publisher || !!(s.theme && s.theme.dark)
-        if (!enforce)
+        const props = ['color', '-webkit-text-fill-color', 'background-color', 'background', 'opacity']
+        if (!enforce) {
+            const savedMap = docSavedInline.get(doc)
+            if (!savedMap)
+                return
+            for (const [el, saved] of savedMap.entries()) {
+                const st = el && el.style
+                if (!st || typeof st.setProperty !== 'function' || typeof st.removeProperty !== 'function')
+                    continue
+                for (const prop of props) {
+                    const orig = saved[prop]
+                    if (orig && orig[0])
+                        st.setProperty(prop, orig[0], orig[1] || '')
+                    else
+                        st.removeProperty(prop)
+                }
+            }
+            docSavedInline.delete(doc)
             return
+        }
+        let savedMap = docSavedInline.get(doc)
+        if (!savedMap) {
+            savedMap = new Map()
+            docSavedInline.set(doc, savedMap)
+        }
         const cleanInline = (el) => {
             const st = el && el.style
             if (!st || typeof st.removeProperty !== 'function')
                 return
-            if (st.color)
-                st.removeProperty('color')
-            if (st.webkitTextFillColor)
-                st.removeProperty('-webkit-text-fill-color')
-            if (st.backgroundColor)
-                st.removeProperty('background-color')
-            if (st.background && !String(st.background).includes('url('))
-                st.removeProperty('background')
-            if (st.opacity !== '' && st.opacity !== undefined) {
-                const op = parseFloat(st.opacity)
-                if (Number.isFinite(op) && op > 0 && op < 0.55 && typeof st.setProperty === 'function')
-                    st.setProperty('opacity', '0.85', 'important')
+            const hasGet = typeof st.getPropertyValue === 'function' && typeof st.getPropertyPriority === 'function'
+            const hasColor = !!st.color
+            const hasFill = !!st.webkitTextFillColor
+            const hasBgColor = !!st.backgroundColor
+            const hasBg = !!(st.background && !String(st.background).includes('url('))
+            const opVal = (st.opacity !== '' && st.opacity !== undefined) ? parseFloat(st.opacity) : NaN
+            const needOpacityFix = Number.isFinite(opVal) && opVal > 0 && opVal < 0.55
+            if (!hasColor && !hasFill && !hasBgColor && !hasBg && !needOpacityFix)
+                return
+            if (!savedMap.has(el)) {
+                const snap = {}
+                if (hasGet) {
+                    for (const prop of props)
+                        snap[prop] = [st.getPropertyValue(prop), st.getPropertyPriority(prop)]
+                } else {
+                    snap.color = [st.color || '', '']
+                    snap['-webkit-text-fill-color'] = [st.webkitTextFillColor || '', '']
+                    snap['background-color'] = [st.backgroundColor || '', '']
+                    snap.background = [st.background || '', '']
+                    snap.opacity = [st.opacity !== undefined ? String(st.opacity) : '', '']
+                }
+                savedMap.set(el, snap)
             }
+            if (hasColor)
+                st.removeProperty('color')
+            if (hasFill)
+                st.removeProperty('-webkit-text-fill-color')
+            if (hasBgColor)
+                st.removeProperty('background-color')
+            if (hasBg)
+                st.removeProperty('background')
+            if (needOpacityFix && typeof st.setProperty === 'function')
+                st.setProperty('opacity', '0.85', 'important')
         }
         cleanInline(doc.documentElement)
         cleanInline(doc.body)
@@ -509,10 +610,18 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
         if (view && !g.scroll && !g.vertical && !nowrapChecked) {
             if (rootEl && rootEl.setAttribute)
                 rootEl.setAttribute('data-cb-nowrap-checked', '1')
+            const skipNowrap = new Set([
+                'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th',
+                'pre', 'code', 'kbd', 'samp', 'tt', 'math', 'svg', 'script', 'style',
+            ])
             const nowrapFixes = []
             for (const el of doc.querySelectorAll('body *')) {
                 const tag = el.localName
-                if (tag === 'table' || tag === 'thead' || tag === 'tbody' || tag === 'tfoot' || tag === 'tr' || tag === 'td' || tag === 'th' || tag === 'pre')
+                if (skipNowrap.has(tag))
+                    continue
+                if (el.namespaceURI && el.namespaceURI !== 'http://www.w3.org/1999/xhtml')
+                    continue
+                if (el.closest && el.closest('pre, code, kbd, samp, tt, math, svg, table'))
                     continue
                 const ws = view.getComputedStyle(el).whiteSpace
                 if (ws === 'nowrap')
@@ -641,18 +750,42 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
     // Running text is marked so the reader's alignment applies to it and
     // not to centered headings, verse, or end-aligned signatures.
     // Batch all getComputedStyle reads before setAttribute writes to avoid O(N²) reflows.
+    const BLOCK_TAGS = new Set([
+        'address', 'article', 'aside', 'blockquote', 'dd', 'details', 'dialog', 'div', 'dl', 'dt',
+        'fieldset', 'figcaption', 'figure', 'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+        'header', 'hgroup', 'hr', 'li', 'main', 'nav', 'ol', 'p', 'pre', 'section', 'table', 'ul',
+    ])
+    function hasOwnInlineText(element) {
+        const stack = element && element.childNodes ? [...element.childNodes] : []
+        while (stack.length) {
+            const child = stack.pop()
+            if (!child)
+                continue
+            if (child.nodeType === Node.TEXT_NODE) {
+                if (child.data && child.data.trim())
+                    return true
+            } else if (child.nodeType === 1) {
+                const tag = child.localName || (child.tagName ? child.tagName.toLowerCase() : '')
+                if (!BLOCK_TAGS.has(tag) && tag !== 'script' && tag !== 'style' && tag !== 'svg' && tag !== 'math') {
+                    const kids = child.childNodes
+                    if (kids) {
+                        for (let i = kids.length - 1; i >= 0; --i)
+                            stack.push(kids[i])
+                    }
+                }
+            }
+        }
+        return false
+    }
+
     function markFlow(doc, rtlOverride) {
         const rtl = rtlOverride !== undefined ? rtlOverride : state.rtl
         const view = doc.defaultView
         const startEdge = rtl ? 'right' : 'left'
         const candidates = []
         for (const element of doc.querySelectorAll('p, li, dd, blockquote, div')) {
-            for (const child of element.childNodes) {
-                if (child.nodeType === Node.TEXT_NODE && child.data.trim()) {
-                    candidates.push(element)
-                    break
-                }
-            }
+            if (hasOwnInlineText(element))
+                candidates.push(element)
         }
         const flow = []
         for (const element of candidates) {
@@ -694,6 +827,65 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
             ])
     }
 
+    function hasPublisherDropCap(p, view) {
+        const dropClassRe = /(?:^|[\s_-])(drop[-_]?cap|initial|lettrine|first[-_]?letter|cap[-_]?drop|ornament)/i
+        const pClass = (p.getAttribute && p.getAttribute('class')) || ''
+        if (dropClassRe.test(pClass))
+            return true
+        let firstSignificant = null
+        if (p.childNodes) {
+            for (const child of p.childNodes) {
+                if (child.nodeType === Node.TEXT_NODE) {
+                    if (child.data && child.data.trim()) {
+                        firstSignificant = child
+                        break
+                    }
+                } else if (child.nodeType === 1) {
+                    firstSignificant = child
+                    break
+                }
+            }
+        }
+        const pCs = view && typeof view.getComputedStyle === 'function' ? view.getComputedStyle(p) : null
+        const pFontSize = pCs ? parseFloat(pCs.fontSize) : NaN
+        if (firstSignificant && firstSignificant.nodeType === 1) {
+            const tag = firstSignificant.localName || ''
+            if (tag === 'img' || tag === 'svg')
+                return true
+            const cls = (firstSignificant.getAttribute && firstSignificant.getAttribute('class')) || ''
+            const shortLen = (firstSignificant.textContent || '').trim().length
+            if (shortLen > 0 && shortLen <= 3 && dropClassRe.test(cls))
+                return true
+            if (view && typeof view.getComputedStyle === 'function') {
+                const cs = view.getComputedStyle(firstSignificant)
+                if (cs) {
+                    if (cs.float === 'left' || cs.float === 'right')
+                        return true
+                    if (cs.initialLetter && cs.initialLetter !== 'normal')
+                        return true
+                    const fs = parseFloat(cs.fontSize)
+                    if (shortLen > 0 && shortLen <= 3 && Number.isFinite(fs) && Number.isFinite(pFontSize) && fs > pFontSize * 1.45)
+                        return true
+                }
+            }
+        }
+        if (view && typeof view.getComputedStyle === 'function') {
+            try {
+                const fl = view.getComputedStyle(p, '::first-letter')
+                if (fl) {
+                    if (fl.float === 'left' || fl.float === 'right')
+                        return true
+                    if (fl.initialLetter && fl.initialLetter !== 'normal')
+                        return true
+                    const fs = parseFloat(fl.fontSize)
+                    if (Number.isFinite(fs) && Number.isFinite(pFontSize) && fs > pFontSize * 1.45)
+                        return true
+                }
+            } catch (e) { }
+        }
+        return false
+    }
+
     // A chapter opens with a drop cap, in Clothbound's own typography, for
     // horizontal left-to-right text (DropCap, dropcap.js, picks the paragraph).
     function markDropCap(doc, rtlOverride, verticalOverride) {
@@ -706,6 +898,11 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
             return
         const limit = DropCap.lookahead || 8
         const paragraphs = [...doc.querySelectorAll('p[data-cb-flow]')].slice(0, limit)
+        const view = doc.defaultView
+        for (const p of paragraphs) {
+            if (hasPublisherDropCap(p, view))
+                return
+        }
         const index = DropCap.choose(paragraphs.map(p => ({
             text: p.textContent,
             excluded: !!p.closest('blockquote, aside, figure, table, nav, header, footer, li, [class*="epigraph" i]'),
@@ -714,13 +911,39 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
             paragraphs[index].setAttribute('data-cb-dropcap', '')
     }
 
-    async function prepareDocument(doc) {
+    function effectiveChapterLanguage(doc) {
+        const bookLang = state.book && typeof state.book.language === 'string' ? state.book.language.trim() : ''
+        if (bookLang)
+            return bookLang
+        const root = doc && doc.documentElement
+        if (root && typeof root.getAttribute === 'function') {
+            const docLang = (root.getAttribute('lang') || root.getAttribute('xml:lang') || '').trim()
+            if (docLang)
+                return docLang
+        }
+        return ''
+    }
+
+    async function prepareDocument(doc, isStale) {
+        // Strip any <meta http-equiv="refresh"> inside untrusted book chapters.
+        if (typeof doc.querySelectorAll === 'function') {
+            for (const meta of [...doc.querySelectorAll('meta[http-equiv]')]) {
+                const equiv = (meta.getAttribute && meta.getAttribute('http-equiv') || '').trim().toLowerCase()
+                if (equiv === 'refresh' && typeof meta.remove === 'function')
+                    meta.remove()
+            }
+        }
         const hyphenatedNodes = new Map()
         const { rtl, vertical } = detectDirectionOf(doc)
         markFlow(doc, rtl)
         markDropCap(doc, rtl, vertical)
         const s = state.style
-        const hyphenation = !s.publisher && s.justify && s.hyphenate && await Hyphenation.load(state.book.language)
+        const hyphenation = !s.publisher && s.justify && s.hyphenate && await Hyphenation.load(effectiveChapterLanguage(doc))
+        if (isStale && isStale()) {
+            const err = new Error('Chapter preparation superseded')
+            err.cancelled = true
+            throw err
+        }
         if (hyphenation)
             hyphenate(doc, hyphenatedNodes)
         applyTypography(doc, hyphenation)
@@ -729,6 +952,15 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
                 fn(event)
         }
         doc.addEventListener('click', onlyActive(onChapterClick), true)
+        doc.addEventListener('auxclick', event => {
+            if (doc !== chapterDocument())
+                return
+            const anchor = event.target && event.target.closest ? event.target.closest('a[href], area[href], a') : null
+            if (anchor && hrefOf(anchor)) {
+                event.preventDefault()
+                event.stopPropagation()
+            }
+        }, true)
         doc.addEventListener('wheel', onlyActive(onWheel), { passive: false })
         doc.addEventListener('scroll', onlyActive(scheduleMarginNotes), { passive: true })
         doc.addEventListener('keydown', onlyActive(onKey), true)
@@ -765,12 +997,8 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
                 event.preventDefault()
                 if (fromHereBlock && state.bridge) {
                     const start = blockStart(fromHereBlock)
-                    if (start !== null) {
-                        if (state.bridge.listenFromSession)
-                            state.bridge.listenFromSession(sessionId(), state.chapter, start)
-                        else
-                            state.bridge.listenFrom(state.chapter, start)
-                    }
+                    if (start !== null && state.bridge.listenFromSession)
+                        state.bridge.listenFromSession(sessionId(), state.chapter, start)
                 }
                 hideFromHere(0)
             })
@@ -987,16 +1215,20 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
     function rectAt(offset) {
         const doc = chapterDocument()
         const range = doc.createRange()
-        for (let probe = offset, tries = 0; probe < state.index.length && tries < 400; ++probe, ++tries) {
+        for (let probe = offset, tries = 0; probe < state.index.length && tries < 400; ++tries) {
             const at = locate(probe)
             if (!at)
                 break
-            const end = Math.min(at.node.data.length, at.index + 1)
-            range.setStart(at.node, at.index)
+            const data = at.node.data
+            const startIdx = alignSurrogateStart(data, at.index)
+            const step = codePointWidth(data, startIdx)
+            const end = Math.min(data.length, startIdx + step)
+            range.setStart(at.node, startIdx)
             range.setEnd(at.node, end)
             const rects = range.getClientRects()
             if (rects.length && (rects[0].width > 0 || rects[0].height > 0))
                 return rects[0]
+            probe += step
         }
         const at = locate(offset)
         const element = at && at.node.parentElement
@@ -1106,33 +1338,38 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
                 continue
             let lowChar = 0, highChar = data.length - 1, first = -1
             while (lowChar <= highChar) {
-                const middle = (lowChar + highChar) >> 1
+                let middle = (lowChar + highChar) >> 1
+                if (middle > lowChar)
+                    middle = Math.max(lowChar, alignSurrogateStart(data, middle))
                 // Unbroken soft hyphens and collapsed whitespace have no boxes;
                 // probe forward to the next visible character before deciding.
-                let probe = middle, rect = null
+                let probe = middle, rect = null, lastStep = 1
                 while (probe <= highChar) {
-                    const code = data.charCodeAt(probe)
-                    const step = code >= 0xD800 && code <= 0xDBFF && probe + 1 < data.length ? 2 : 1
-                    range.setStart(entry.node, probe)
-                    range.setEnd(entry.node, probe + step)
+                    const startIdx = alignSurrogateStart(data, probe)
+                    const step = codePointWidth(data, startIdx)
+                    lastStep = step
+                    range.setStart(entry.node, startIdx)
+                    range.setEnd(entry.node, Math.min(data.length, startIdx + step))
                     const rects = range.getClientRects()
                     const candidate = rects.length ? rects[rects.length - 1] : null
                     if (candidate && (candidate.width > 0 || candidate.height > 0)) {
+                        probe = startIdx
                         rect = candidate
                         break
                     }
-                    probe += step
+                    probe = startIdx + step
                 }
                 if (rect && past(rect)) {
                     first = probe
                     highChar = middle - 1
                 } else {
-                    lowChar = probe + 1
+                    lowChar = Math.max(middle + codePointWidth(data, middle), probe + lastStep)
                 }
             }
             if (first >= 0) {
                 while (first < data.length && /\s/.test(data[first]))
                     ++first
+                first = alignSurrogateStart(data, first)
                 if (first < data.length)
                     return offsetOf(entry.node, first)
             }
@@ -1275,7 +1512,7 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
             el.scrollTo({ [axis]: target, behavior: 'instant' })
             return Promise.resolve(true)
         }
-        // Silky Apple-grade deceleration glide with feathered outer margins;
+        // Smooth deceleration glide with feathered outer margins;
         // rapid presses retarget live from current scroll without queuing lag.
         const tsNow = performance.now()
         const rapid = retargeting || (tsNow - state.lastTurnAt < 260)
@@ -1351,8 +1588,10 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
         clearTimeout(state.warmTimer)
         state.warmTimer = 0
         state.warm = null
-        if (standbyFrameEl && standbyFrameEl !== activeFrameEl)
+        if (standbyFrameEl && standbyFrameEl !== activeFrameEl) {
+            bumpFrameGen(standbyFrameEl)
             cancelFrameLoad(standbyFrameEl)
+        }
     }
 
     async function prepareIntoFrame(targetFrame, chapter) {
@@ -1360,6 +1599,8 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
             throw new Error('Cannot load chapter: missing frame or spine entry')
         const sid = sessionId()
         const gen = state.loadGen
+        const fGen = bumpFrameGen(targetFrame)
+        const isStale = () => gen !== state.loadGen || sid !== sessionId() || !state.book || frameGen.get(targetFrame) !== fGen
         const url = state.book.base + state.book.spine[chapter].href
         cancelFrameLoad(targetFrame)
         await new Promise((resolve, reject) => {
@@ -1400,7 +1641,7 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
                 finish(err)
             }
         })
-        if (gen !== state.loadGen || sid !== sessionId() || !state.book) {
+        if (isStale()) {
             const err = new Error('Chapter load superseded')
             err.cancelled = true
             throw err
@@ -1408,8 +1649,8 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
         const doc = targetFrame.contentDocument
         if (!doc || !(doc.body || doc.documentElement))
             throw new Error('Chapter frame has no document: ' + url)
-        const prep = await prepareDocument(doc)
-        if (gen !== state.loadGen || sid !== sessionId() || !state.book) {
+        const prep = await prepareDocument(doc, isStale)
+        if (isStale()) {
             const err = new Error('Chapter preparation superseded')
             err.cancelled = true
             throw err
@@ -1418,7 +1659,7 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
         const g = computeGeometry(prep.vertical)
         applyLayoutTo(targetFrame, doc, g, prep.rtl)
         await settle(doc)
-        if (gen !== state.loadGen || sid !== sessionId() || !state.book) {
+        if (isStale()) {
             const err = new Error('Chapter settle superseded')
             err.cancelled = true
             throw err
@@ -1920,8 +2161,8 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
         const base = new URL(state.book.base)
         if (url.origin !== base.origin || !url.pathname.startsWith(base.pathname))
             return -1
-        const path = decodeURIComponent(url.pathname.slice(base.pathname.length))
-        return state.book.spine.findIndex(item => decodeURIComponent(item.href) === path)
+        const path = safeDecodeURI(url.pathname.slice(base.pathname.length))
+        return state.book.spine.findIndex(item => safeDecodeURI(item.href) === path)
     }
 
     // Note references are marked as such in good books; in others they're a
@@ -1967,7 +2208,7 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
             const href = hrefOf(link)
             const text = link.textContent.trim()
             const isBackArrow = /^[\s↩↑⮐⤴]+$|^(back|return)$/i.test(text)
-            const pointsBack = !!(href && sourcePath && decodeURIComponent(href.split('#')[0]).endsWith(sourcePath))
+            const pointsBack = !!(href && sourcePath && safeDecodeURI(href.split('#')[0]).endsWith(sourcePath))
             const isMarker = text.length <= 6 && /^[\s↩↑⮐⤴\[\]()0-9*†‡§¶.]+$/.test(text)
             if (isBackArrow || (pointsBack && isMarker)) {
                 link.remove()
@@ -1977,17 +2218,27 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
                 link.replaceWith(span)
             }
         }
-        for (const element of [...clone.querySelectorAll('script, style, iframe, object, embed, form')])
-            element.remove()
+        for (const el of [...clone.querySelectorAll('script, style, iframe, object, embed, form, meta, link, base, audio, video, svg')])
+            el.remove()
+        for (const el of [clone, ...clone.querySelectorAll('*')]) {
+            if (!el.attributes)
+                continue
+            for (const attr of [...el.attributes]) {
+                if (/^on/i.test(attr.name))
+                    el.removeAttribute(attr.name)
+            }
+        }
         return new XMLSerializer().serializeToString(clone)
     }
 
     function noteCss() {
         const s = state.style, t = s.theme
+        const safeFont = sanitizeFontFamily(s.font)
+        const scale = Number.isFinite(Number(s.fontScale)) ? clamp(Number(s.fontScale), 0.5, 2.5) : 1.0
         return `:root { color-scheme: ${t.dark ? 'dark' : 'light'}; }
                 html, body { margin: 0; padding: 0; background: transparent; color: ${t.fg}; }
-                body { font-family: ${s.font && s.font !== 'publisher' ? `"${s.font}", ` : ''}"Literata", serif;
-                       font-size: ${15 * Math.min(1.3, s.fontScale)}px; line-height: 1.5; overflow-wrap: anywhere; }
+                body { font-family: ${safeFont ? `"${safeFont}", ` : ''}"Literata", serif;
+                       font-size: ${15 * Math.min(1.3, scale)}px; line-height: 1.5; overflow-wrap: anywhere; }
                 body * { color: inherit !important; background: transparent !important; font-family: inherit !important; }
                 p { margin: 0 0 .5em; text-indent: 0 !important; }
                 img { max-width: 100%; height: auto; }
@@ -2003,6 +2254,8 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
         return true
     }
 
+    const NOTE_CSP = "default-src 'self' data: blob:; script-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'"
+
     async function showNote(anchor, url, chapter, fragment) {
         let doc
         try {
@@ -2013,7 +2266,7 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
         const target = doc.getElementById(fragment) || doc.querySelector(`[name="${CSS.escape(fragment)}"]`)
         if (!target)
             return false
-        const sourceDocumentPath = decodeURIComponent(new URL(chapterDocument().URL).pathname.split('/').pop())
+        const sourceDocumentPath = safeDecodeURI(new URL(chapterDocument().URL).pathname.split('/').pop())
         const html = noteContent(target, sourceDocumentPath)
         if (!html)
             return false
@@ -2025,7 +2278,7 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
         const view = document.createElement('iframe')
         view.setAttribute('sandbox', 'allow-same-origin')
         view.style.colorScheme = t.dark ? 'dark' : 'light'
-        view.srcdoc = `<!doctype html><html dir="${state.rtl ? 'rtl' : 'ltr'}"><head><base href="${escapeAttr(url.origin + url.pathname)}"><style>${noteCss()}</style></head><body>${html}</body></html>`
+        view.srcdoc = `<!doctype html><html dir="${state.rtl ? 'rtl' : 'ltr'}"><head><meta http-equiv="Content-Security-Policy" content="${escapeAttr(NOTE_CSP)}"><base href="${escapeAttr(url.origin + url.pathname)}"><style>${noteCss()}</style></head><body>${html}</body></html>`
         const actions = document.createElement('div')
         actions.className = 'actions'
         const go = document.createElement('button')
@@ -2081,7 +2334,7 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
         const chapter = spineIndexOf(url)
         if (chapter < 0)
             return
-        const fragment = decodeURIComponent(url.hash.slice(1))
+        const fragment = safeDecodeURI(url.hash.slice(1))
         if (fragment && isNoteReference(anchor) && await showNote(anchor, url, chapter, fragment))
             return
         await run(async () => {
@@ -2108,6 +2361,12 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
         return btoa(binary)
     }
 
+    function clampSvgDim(rawAttr, fallback) {
+        const parsed = typeof rawAttr === 'string' && !rawAttr.trim().endsWith('%') ? parseFloat(rawAttr) : NaN
+        const base = Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
+        return Math.max(1, Math.min(2048, Math.round(base || 600)))
+    }
+
     function extractImage(media) {
         const rect = media.getBoundingClientRect()
         const caption = captionFor(media)
@@ -2117,28 +2376,54 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
                 const href = inner.getAttribute('href') || inner.getAttributeNS(XLINK, 'href') || ''
                 if (href) {
                     try {
-                        return { url: new URL(href, media.ownerDocument.baseURI).href, caption, session: sessionId() }
+                        const resolved = new URL(href, media.ownerDocument.baseURI)
+                        if (resolved.protocol === 'clothbound:' || resolved.protocol === 'data:')
+                            return { url: resolved.href, caption, session: sessionId() }
                     } catch (e) { }
                 }
             }
             if (rect.width < 32 && rect.height < 32)
                 return null
             const clone = media.cloneNode(true)
+            for (const bad of [...clone.querySelectorAll('script, foreignObject, iframe, object, embed, audio, video, meta, link, base')])
+                bad.remove()
+            for (const imgEl of [...clone.querySelectorAll('image, feImage')]) {
+                const href = (imgEl.getAttribute('href') || imgEl.getAttributeNS(XLINK, 'href') || '').trim()
+                if (!/^data:image\/(?:png|jpe?g|webp|gif|bmp|avif);base64,/i.test(href))
+                    imgEl.remove()
+            }
+            for (const el of [clone, ...clone.querySelectorAll('*')]) {
+                if (!el.attributes)
+                    continue
+                for (const attr of [...el.attributes]) {
+                    if (/^on/i.test(attr.name))
+                        el.removeAttribute(attr.name)
+                }
+            }
             clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg')
             if (!clone.getAttribute('viewBox') && rect.width > 0 && rect.height > 0)
                 clone.setAttribute('viewBox', `0 0 ${Math.round(rect.width)} ${Math.round(rect.height)}`)
-            if (!clone.getAttribute('width') || clone.getAttribute('width').endsWith('%'))
-                clone.setAttribute('width', String(Math.max(120, Math.round(rect.width || 600))))
-            if (!clone.getAttribute('height') || clone.getAttribute('height').endsWith('%'))
-                clone.setAttribute('height', String(Math.max(120, Math.round(rect.height || 600))))
+            let w = clampSvgDim(clone.getAttribute('width'), Math.max(120, rect.width || 600))
+            let h = clampSvgDim(clone.getAttribute('height'), Math.max(120, rect.height || 600))
+            const rawW = parseFloat(clone.getAttribute('width') || '')
+            const rawH = parseFloat(clone.getAttribute('height') || '')
+            if (Number.isFinite(rawW) && Number.isFinite(rawH) && rawW > 0 && rawH > 0 && (rawW > 2048 || rawH > 2048)) {
+                const scale = 2048 / Math.max(rawW, rawH)
+                w = Math.max(1, Math.round(rawW * scale))
+                h = Math.max(1, Math.round(rawH * scale))
+            }
+            clone.setAttribute('width', String(w))
+            clone.setAttribute('height', String(h))
             const xml = new XMLSerializer().serializeToString(clone)
+            if (xml.length > 4 * 1024 * 1024)
+                return null
             return { dataUrl: 'data:image/svg+xml;base64,' + toBase64Utf8(xml), caption, session: sessionId() }
         }
         if (media.localName === 'img') {
             if (rect.width < 32 && rect.height < 32 && (media.naturalWidth || 0) < 48 && (media.naturalHeight || 0) < 48)
                 return null
             const url = media.currentSrc || media.src || ''
-            if (!url)
+            if (!url || (!url.startsWith('clothbound:') && !/^data:image\//i.test(url)))
                 return null
             return { url, caption, session: sessionId() }
         }
@@ -2152,18 +2437,23 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
             event.preventDefault()
             return
         }
+        // Always prevent default navigation on chapter anchors BEFORE selection /
+        // double-click guards so double-clicking a link can never hijack the iframe.
+        const anchor = event.target && event.target.closest ? event.target.closest('a[href], area[href], a') : null
+        if (anchor && hrefOf(anchor)) {
+            event.preventDefault()
+            event.stopPropagation()
+            const selection = doc.getSelection()
+            if ((selection && !selection.isCollapsed) || event.detail > 1)
+                return
+            follow(anchor)
+            return
+        }
         const selection = doc.getSelection()
         if (selection && !selection.isCollapsed)
             return
         if (event.detail > 1)
             return
-        const anchor = event.target.closest ? event.target.closest('a[href], area[href], a') : null
-        if (anchor && hrefOf(anchor)) {
-            event.preventDefault()
-            event.stopPropagation()
-            follow(anchor)
-            return
-        }
         const mark = markAtPoint(doc, event.clientX, event.clientY)
         if (mark) {
             event.preventDefault()
@@ -2538,11 +2828,65 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
         return blocksOf(doc)
     }
 
-        // --- The window's interface ------------------------------------------------
+    async function applyChapterDelta(delta) {
+        if (!state.book || delta === 0)
+            return
+        if (delta > 0) {
+            let target = state.chapter
+            for (let i = 0; i < delta; ++i) {
+                const next = linearAfter(target)
+                if (next < 0)
+                    break
+                target = next
+            }
+            if (target >= 0 && target !== state.chapter) {
+                emitPageTurn(1)
+                await show({ chapter: target, offset: 0 }, true, 1)
+            }
+            return
+        }
+        let steps = -delta
+        let target = state.chapter
+        let moved = false
+        if (state.page > 0) {
+            moved = true
+            --steps
+        }
+        for (let i = 0; i < steps; ++i) {
+            const prev = linearBefore(target)
+            if (prev < 0)
+                break
+            target = prev
+            moved = true
+        }
+        if (moved && target >= 0) {
+            emitPageTurn(-1)
+            await show({ chapter: target, offset: 0 }, true, -1)
+        }
+    }
+
+    async function applySpeakInQueue(start, end, follow) {
+        api.highlight('cb-spoken', start > 0 ? [{ start: 0, end: start }] : [])
+        api.highlight('cb-speaking', [{ start, end }])
+        if (!follow)
+            return
+        const page = pageOfOffset(start)
+        if (page !== state.page) {
+            await turnTo(page, true)
+            report(true)
+        }
+    }
+
+    // --- The window's interface ------------------------------------------------
 
     const api = {
         open(book, position, style) {
             ++state.loadGen
+            ++state.speakGen
+            ++state.foundGen
+            state.pendingChapterDelta = 0
+            bumpFrameGen(activeFrameEl)
+            bumpFrameGen(standbyFrameEl)
             cancelAllFrameLoads()
             cancelAnimation()
             invalidateWarm()
@@ -2554,6 +2898,8 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
                 hideFromHere(0)
                 activeFrameEl = document.getElementById('book')
                 standbyFrameEl = document.getElementById('book-back')
+                bumpFrameGen(activeFrameEl)
+                bumpFrameGen(standbyFrameEl)
                 if (standbyFrameEl) {
                     hideFrameImmediately(standbyFrameEl)
                     standbyFrameEl.onload = null
@@ -2588,6 +2934,11 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
 
         close() {
             ++state.loadGen
+            ++state.speakGen
+            ++state.foundGen
+            state.pendingChapterDelta = 0
+            bumpFrameGen(activeFrameEl)
+            bumpFrameGen(standbyFrameEl)
             cancelAllFrameLoads()
             cancelAnimation()
             invalidateWarm()
@@ -2623,6 +2974,7 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
                 for (const f of [frame(), standby()]) {
                     if (!f)
                         continue
+                    bumpFrameGen(f)
                     hideFrameImmediately(f)
                     f.onload = null
                     f.onerror = null
@@ -2658,7 +3010,7 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
                 const place = { chapter: state.chapter, offset: state.location.offset, snippet: state.location.snippet }
                 const wantHyphen = !style.publisher && style.justify && style.hyphenate
                 if (wantHyphen && !state.hyphenation) {
-                    state.hyphenation = await Hyphenation.load(state.book.language)
+                    state.hyphenation = await Hyphenation.load(effectiveChapterLanguage(doc))
                     if (state.hyphenation) {
                         hyphenate(doc)
                         state.index = buildIndex(doc)
@@ -2692,6 +3044,7 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
         },
 
         next() {
+            state.pendingChapterDelta = 0
             cancelAnimation(!!state.index && state.page < state.pages - 1)
             return run(async () => {
                 if (!state.index)
@@ -2716,6 +3069,7 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
         },
 
         prev() {
+            state.pendingChapterDelta = 0
             cancelAnimation(!!state.index && state.page > 0)
             return run(async () => {
                 if (!state.index)
@@ -2739,28 +3093,36 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
 
         nextChapter() {
             cancelAnimation(false)
+            state.pendingChapterDelta += 1
+            if (state.chapterDrainQueued)
+                return state.queue
+            state.chapterDrainQueued = true
             return run(async () => {
-                const chapter = linearAfter(state.chapter)
-                if (chapter >= 0) {
-                    emitPageTurn(1)
-                    await show({ chapter, offset: 0 }, true, 1)
-                }
+                const delta = state.pendingChapterDelta
+                state.pendingChapterDelta = 0
+                state.chapterDrainQueued = false
+                if (delta !== 0)
+                    await applyChapterDelta(delta)
             })
         },
 
         prevChapter() {
             cancelAnimation(false)
+            state.pendingChapterDelta -= 1
+            if (state.chapterDrainQueued)
+                return state.queue
+            state.chapterDrainQueued = true
             return run(async () => {
-                // From inside a chapter, its own start; from its start, the one before.
-                const chapter = state.page > 0 ? state.chapter : linearBefore(state.chapter)
-                if (chapter >= 0) {
-                    emitPageTurn(-1)
-                    await show({ chapter, offset: 0 }, true, -1)
-                }
+                const delta = state.pendingChapterDelta
+                state.pendingChapterDelta = 0
+                state.chapterDrainQueued = false
+                if (delta !== 0)
+                    await applyChapterDelta(delta)
             })
         },
 
         goTo(place) {
+            state.pendingChapterDelta = 0
             cancelAnimation(false)
             return run(async () => {
                 if (!place.quiet)
@@ -2769,7 +3131,57 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
             })
         },
 
+        goToAndSpeak(target, chapter, start, end, follow, expectedSession) {
+            state.pendingChapterDelta = 0
+            const gen = state.loadGen
+            const sGen = ++state.speakGen
+            const sid = (expectedSession !== undefined && expectedSession !== null && Number(expectedSession) > 0)
+                ? Number(expectedSession) : sessionId()
+            const wantedChapter = (chapter !== undefined && chapter !== null)
+                ? Number(chapter) : (target && target.chapter !== undefined ? Number(target.chapter) : -1)
+            cancelAnimation(false)
+            return run(async () => {
+                if (gen !== state.loadGen || sGen !== state.speakGen || !state.book || (sid && sessionId() !== sid))
+                    return false
+                if (target && !target.quiet)
+                    remember()
+                await show(target, !(target && target.instant), 0)
+                if (gen !== state.loadGen || sGen !== state.speakGen || !state.index || !state.book
+                    || (sid && sessionId() !== sid))
+                    return false
+                if (wantedChapter >= 0 && state.chapter !== wantedChapter)
+                    return false
+                await applySpeakInQueue(start, end, !!follow)
+                return true
+            })
+        },
+
+        goToAndFound(target, hits, current, expectedSession) {
+            state.pendingChapterDelta = 0
+            const gen = state.loadGen
+            const fGen = ++state.foundGen
+            const sid = (expectedSession !== undefined && expectedSession !== null && Number(expectedSession) > 0)
+                ? Number(expectedSession) : sessionId()
+            const wantedChapter = target && target.chapter !== undefined ? Number(target.chapter) : -1
+            cancelAnimation(false)
+            return run(async () => {
+                if (gen !== state.loadGen || fGen !== state.foundGen || !state.book || (sid && sessionId() !== sid))
+                    return false
+                if (target && !target.quiet)
+                    remember()
+                await show(target, !(target && target.instant), 0)
+                if (gen !== state.loadGen || fGen !== state.foundGen || !state.index || !state.book
+                    || (sid && sessionId() !== sid))
+                    return false
+                if (wantedChapter >= 0 && state.chapter !== wantedChapter)
+                    return false
+                api.found(hits, current)
+                return true
+            })
+        },
+
         back() {
+            state.pendingChapterDelta = 0
             cancelAnimation(false)
             return run(async () => {
                 const place = state.history.pop()
@@ -2787,6 +3199,7 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
         },
 
         forward() {
+            state.pendingChapterDelta = 0
             cancelAnimation(false)
             return run(async () => {
                 const place = state.forward.pop()
@@ -2856,8 +3269,10 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
             } else {
                 view.CSS.highlights.delete(name)
             }
-            if (name === 'cb-speaking' && !(spans && spans.length))
+            if (name === 'cb-speaking' && !(spans && spans.length)) {
+                ++state.speakGen
                 api.highlight('cb-spoken', [])
+            }
         },
 
         // The chapter's highlights, each in its color; those with notes are
@@ -2878,6 +3293,7 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
 
         // Search hits in the chapter shown, and the one gone to.
         found(spans, current) {
+            ++state.foundGen
             api.highlight('cb-search', spans)
             api.highlight('cb-found', current ? [current] : [])
         },
@@ -2888,12 +3304,9 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
             const sid = sessionId()
             const wanted = chapter === undefined || chapter === null || chapter < 0 ? state.chapter : chapter
             const deliver = blocks => {
-                if (sid !== sessionId() || !state.bridge)
+                if (sid !== sessionId() || !state.bridge || !state.bridge.speakableReadyFor)
                     return
-                if (state.bridge.speakableReadyFor)
-                    state.bridge.speakableReadyFor(sid, wanted, blocks)
-                else
-                    state.bridge.speakableReady(wanted, blocks)
+                state.bridge.speakableReadyFor(sid, wanted, blocks)
             }
             blocksOfChapter(wanted)
                 .then(blocks => deliver(JSON.stringify(blocks)))
@@ -2908,21 +3321,36 @@ html body:not(#__cb_none) [data-cb-dropcap]::first-letter { initial-letter: 3; f
             return state.location ? { chapter: state.location.chapter, offset: state.location.offset } : null
         },
 
-        // The sentence being spoken: highlighted, with already-spoken text before
-        // it dimmed to muted ink, and the page turned to it when `follow` is set.
-        speak(start, end, follow) {
-            if (!state.index)
-                return
-            api.highlight('cb-spoken', start > 0 ? [{ start: 0, end: start }] : [])
-            api.highlight('cb-speaking', [{ start, end }])
-            if (!follow)
-                return
-            const page = pageOfOffset(start)
-            if (page !== state.page)
-                run(async () => {
-                    await turnTo(page, true)
-                    report(true)
-                })
+        // The sentence being spoken: serialized through state.queue whenever
+        // navigation is active or page-following is requested, verifying active
+        // session and target chapter before highlighting or turning.
+        speak(start, end, follow, chapter, expectedSession) {
+            const gen = state.loadGen
+            const sGen = ++state.speakGen
+            const sid = (expectedSession !== undefined && expectedSession !== null && Number(expectedSession) > 0)
+                ? Number(expectedSession) : sessionId()
+            const targetChapter = (chapter !== undefined && chapter !== null) ? Number(chapter) : null
+            if (state.navBusy === 0 && !follow) {
+                if (!state.index || !state.book)
+                    return Promise.resolve(false)
+                if (sid && sessionId() !== sid)
+                    return Promise.resolve(false)
+                if (targetChapter !== null && state.chapter !== targetChapter)
+                    return Promise.resolve(false)
+                api.highlight('cb-spoken', start > 0 ? [{ start: 0, end: start }] : [])
+                api.highlight('cb-speaking', [{ start, end }])
+                return Promise.resolve(true)
+            }
+            return run(async () => {
+                if (gen !== state.loadGen || sGen !== state.speakGen || !state.index || !state.book)
+                    return false
+                if (sid && sessionId() !== sid)
+                    return false
+                if (targetChapter !== null && state.chapter !== targetChapter)
+                    return false
+                await applySpeakInQueue(start, end, !!follow)
+                return true
+            })
         },
 
         // A few sentences from the page in view: how a voice would read

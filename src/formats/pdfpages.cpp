@@ -167,9 +167,9 @@ public:
                 if (!m_cancelled.load(std::memory_order_relaxed)) {
                     rendered = m_worker->book->renderPageRaw(m_page, size);
                     if (!m_cancelled.load(std::memory_order_relaxed) && !rendered.isNull()) {
-                        PdfPages::storeRaw(m_token, rawKey, rendered);
-                        // Detach before in-place compositeAndRecolor so raw cache stays untouched.
-                        rendered = rendered.copy();
+                        // Detach before in-place compositeAndRecolor ONLY if raw cache took a copy.
+                        if (PdfPages::storeRaw(m_token, rawKey, rendered))
+                            rendered = rendered.copy();
                     }
                 }
             }
@@ -255,8 +255,8 @@ public:
             rendered = m_worker->book->renderPageRaw(m_page, size);
             if (rendered.isNull() || m_gen != PdfPages::s_prefetchGen.load(std::memory_order_relaxed))
                 return;
-            PdfPages::storeRaw(m_token, rawKey, rendered);
-            rendered = rendered.copy();
+            if (PdfPages::storeRaw(m_token, rawKey, rendered))
+                rendered = rendered.copy();
         }
         PdfPages::compositeAndRecolor(rendered, m_bg, m_fg);
         if (m_gen == PdfPages::s_prefetchGen.load(std::memory_order_relaxed))
@@ -553,20 +553,29 @@ QImage PdfPages::cachedDownscaleMatch(const QString &id, const QSize &requestedS
         return {};
     auto &entries = it.value();
     int bestW = INT_MAX;
-    QImage bestImg;
+    QString bestKey;
     for (int i = int(entries.size()) - 1; i >= 0; --i) {
         const auto &[w, key] = entries[i];
-        const QImage *img = s_cache.object(key);
-        if (!img) {
+        // Use contains() while scanning so non-matching widths never pollute LRU recency.
+        if (!s_cache.contains(key)) {
             entries.removeAt(i);
             continue;
         }
         if (w >= reqW && w <= maxW && w < bestW) {
             bestW = w;
-            bestImg = *img;
+            bestKey = key;
         }
     }
-    return bestImg;
+    if (entries.isEmpty()) {
+        s_idWidths.erase(it);
+        const QString token = id.section(QLatin1Char('?'), 0, 0).section(QLatin1Char('/'), 0, 0);
+        if (auto tokIt = s_tokenIds.find(token); tokIt != s_tokenIds.end())
+            tokIt.value().remove(id);
+    }
+    if (bestKey.isEmpty())
+        return {};
+    const QImage *img = s_cache.object(bestKey);
+    return img ? *img : QImage();
 }
 
 void PdfPages::storeCached(const QString &token, const QString &id, int width, const QString &key, const QImage &image) {
@@ -600,7 +609,28 @@ void PdfPages::storeCached(const QString &token, const QString &id, int width, c
             }
             if (!present)
                 list.append({width, key});
-            s_tokenIds[token].insert(id);
+            auto &tokenIds = s_tokenIds[token];
+            tokenIds.insert(id);
+            if (tokenIds.size() > s_cache.count() + 64) {
+                for (auto idIt = tokenIds.begin(); idIt != tokenIds.end();) {
+                    auto wIt = s_idWidths.find(*idIt);
+                    if (wIt == s_idWidths.end()) {
+                        idIt = tokenIds.erase(idIt);
+                        continue;
+                    }
+                    auto &wList = wIt.value();
+                    for (int j = int(wList.size()) - 1; j >= 0; --j) {
+                        if (!s_cache.contains(wList[j].second))
+                            wList.removeAt(j);
+                    }
+                    if (wList.isEmpty()) {
+                        s_idWidths.erase(wIt);
+                        idIt = tokenIds.erase(idIt);
+                    } else {
+                        ++idIt;
+                    }
+                }
+            }
         }
     }
 }
@@ -640,15 +670,15 @@ QImage PdfPages::cachedRaw(const QString &rawKey) {
     return img ? *img : QImage();
 }
 
-void PdfPages::storeRaw(const QString &token, const QString &rawKey, const QImage &image) {
+bool PdfPages::storeRaw(const QString &token, const QString &rawKey, const QImage &image) {
     if (image.isNull())
-        return;
+        return false;
     QMutexLocker lock(&s_mutex);
     if (!s_paths.contains(token))
-        return;
+        return false;
     const qsizetype bytes = image.sizeInBytes();
     if (bytes <= 0 || bytes > s_rawCache.maxCost())
-        return;
+        return false;
     if (s_rawCache.insert(rawKey, new QImage(image), int(bytes))) {
         auto &rawKeys = s_tokenRawKeys[token];
         rawKeys.insert(rawKey);
@@ -660,7 +690,9 @@ void PdfPages::storeRaw(const QString &token, const QString &rawKey, const QImag
                     ++it;
             }
         }
+        return true;
     }
+    return false;
 }
 
 QQuickImageResponse *PdfPages::requestImageResponse(const QString &id, const QSize &requestedSize) {
@@ -668,7 +700,10 @@ QQuickImageResponse *PdfPages::requestImageResponse(const QString &id, const QSi
     const QString cacheKey = makeCacheKey(id, requestedSize);
     const QString path = id.section(QLatin1Char('?'), 0, 0);
     const QString token = path.section(QLatin1Char('/'), 0, 0);
-    const int page = path.section(QLatin1Char('/'), 1).toInt();
+    bool pageOk = false;
+    const int page = path.section(QLatin1Char('/'), 1).toInt(&pageOk);
+    if (token.isEmpty() || !pageOk || page < 0)
+        return new CachedPageResponse(QImage());
     const QUrlQuery query(id.section(QLatin1Char('?'), 1));
     const TileSpec tile = parseTileSpec(query);
 
@@ -780,7 +815,14 @@ struct RecolorLut {
 }  // namespace
 
 void PdfPages::recolor(QImage &image, const QColor &bg, const QColor &fg) {
-    if (image.format() != QImage::Format_RGB32 && image.format() != QImage::Format_ARGB32)
+    if (image.isNull())
+        return;
+    if (image.format() == QImage::Format_ARGB32 || image.format() == QImage::Format_ARGB32_Premultiplied ||
+        image.hasAlphaChannel()) {
+        compositeAndRecolor(image, bg, fg);
+        return;
+    }
+    if (image.format() != QImage::Format_RGB32)
         image = image.convertToFormat(QImage::Format_RGB32);
     // Pure white paper and black ink stay untouched.
     if (bg == Qt::white && fg == Qt::black)

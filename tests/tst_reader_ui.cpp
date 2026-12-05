@@ -33,6 +33,7 @@
 #include "online/webimporter.h"
 #include "reader/reader.h"
 #include "reader/readerimageprovider.h"
+#include "reader/surfacebridge.h"
 #include "testbooks.h"
 
 #include <QBuffer>
@@ -47,6 +48,9 @@
 #include <QJsonDocument>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QMetaMethod>
+#include <QMetaObject>
+#include <QMetaProperty>
 #include <QPainter>
 #include <QPdfWriter>
 #include <QProcess>
@@ -97,6 +101,112 @@ void ClothboundTests::readerMapsPositionsOntoTheBook() {
     reader.relocated({{"chapter", 1}, {"offset", 3}, {"snippet", "note"}, {"page", 0}, {"pages", 1}});
     QCOMPARE(reader.chapter(), 1);
     QCOMPARE(reader.chapterTitle(), QString("Notes"));
+
+    // Security P0: SurfaceBridge exposes ONLY the 12 allowlisted surface->host methods,
+    // zero extra properties, and enforces mandatory active-session token checks + clamping.
+    {
+        QObject *bridgeObj = reader.surfaceBridge();
+        QVERIFY(bridgeObj != nullptr);
+        auto *bridge = qobject_cast<SurfaceBridge *>(bridgeObj);
+        QVERIFY(bridge != nullptr);
+        const QMetaObject *mo = bridge->metaObject();
+        QCOMPARE(mo->propertyCount(), QObject::staticMetaObject.propertyCount());
+
+        QSet<QByteArray> exposed;
+        for (int i = QObject::staticMetaObject.methodCount(); i < mo->methodCount(); ++i)
+            exposed.insert(mo->method(i).name());
+        const QSet<QByteArray> expected = {
+            "surfaceLoaded",    "relocated",        "tapped",           "keyPressed",
+            "selectionChanged", "markClicked",      "imageClicked",     "openExternal",
+            "speakableReadyFor","listenFromSession","notifyPageTurn",   "log",
+        };
+        QCOMPARE(exposed, expected);
+        // Privileged Reader methods & sessionless audio callbacks MUST NOT exist on SurfaceBridge.
+        QCOMPARE(mo->indexOfMethod("openBook(int)"), -1);
+        QCOMPARE(mo->indexOfMethod("formatBookCitation(QVariantMap,QString)"), -1);
+        QCOMPARE(mo->indexOfMethod("passageFrom(int,int)"), -1);
+        QCOMPARE(mo->indexOfMethod("copyText(QString)"), -1);
+        QCOMPARE(mo->indexOfMethod("saveBookAppearance(QVariantMap)"), -1);
+        QCOMPARE(mo->indexOfMethod("speakableReady(int,QString)"), -1);
+        QCOMPARE(mo->indexOfMethod("listenFrom(int,qint64)"), -1);
+
+        const qint64 sid = reader.session();
+        QVERIFY(sid > 0);
+        // Missing, string-typed, NaN, and stale session tokens MUST be rejected.
+        bridge->relocated({{"chapter", 0}, {"offset", 0}, {"page", 0}, {"pages", 1}});
+        QCOMPARE(reader.chapter(), 1);
+        bridge->relocated({{"session", QString::number(sid)}, {"chapter", 0}, {"offset", 0}, {"page", 0}, {"pages", 1}});
+        QCOMPARE(reader.chapter(), 1);
+        bridge->relocated({{"session", std::numeric_limits<double>::quiet_NaN()}, {"chapter", 0}, {"offset", 0}});
+        QCOMPARE(reader.chapter(), 1);
+        bridge->relocated({{"session", sid + 1}, {"chapter", 0}, {"offset", 0}, {"page", 0}, {"pages", 1}});
+        QCOMPARE(reader.chapter(), 1);
+
+        QSignalSpy selSpy(&reader, &Reader::selected);
+        QSignalSpy markSpy(&reader, &Reader::markChosen);
+        QSignalSpy imgSpy(&reader, &Reader::imageChosen);
+        QSignalSpy spokeSpy(&reader, &Reader::speakable);
+        QSignalSpy listenSpy(&reader, &Reader::listenRequested);
+        bridge->selectionChanged({{"text", "hi"}});
+        bridge->selectionChanged({{"session", sid - 1}, {"text", "hi"}});
+        bridge->markClicked(1, {{"x", 10}});
+        bridge->markClicked(1, {{"session", sid + 5}, {"x", 10}});
+        bridge->imageClicked({{"url", "data:image/png;base64,iVBORw0KGgo="}});
+        bridge->imageClicked({{"session", sid + 5}, {"url", "data:image/png;base64,iVBORw0KGgo="}});
+        bridge->speakableReadyFor(sid + 1, 0, QStringLiteral("[]"));
+        bridge->listenFromSession(sid + 1, 0, 5);
+        QCOMPARE(selSpy.count(), 0);
+        QCOMPARE(markSpy.count(), 0);
+        QCOMPARE(imgSpy.count(), 0);
+        QCOMPARE(spokeSpy.count(), 0);
+        QCOMPARE(listenSpy.count(), 0);
+
+        // Valid session accepts and clamps out-of-range chapter/page/offset values.
+        bridge->relocated({{"session", sid}, {"chapter", 999}, {"offset", -42}, {"page", 999}, {"pages", 2}});
+        QCOMPARE(reader.chapter(), 1);
+        QCOMPARE(reader.page(), 1);
+        QCOMPARE(reader.pageStart(), 0);
+        bridge->relocated({{"session", sid}, {"chapter", -5}, {"offset", 0}, {"page", -3}, {"pages", 1}});
+        QCOMPARE(reader.chapter(), 0);
+        QCOMPARE(reader.page(), 0);
+        // Restore expected final position before close check.
+        bridge->relocated({{"session", sid}, {"chapter", 1}, {"offset", 3}, {"snippet", "note"}, {"page", 0}, {"pages", 1}});
+        QCOMPARE(reader.chapter(), 1);
+
+        // Tapped zone allowlist and openExternal scheme/control-char hardening.
+        QSignalSpy tapSpy(&reader, &Reader::tap);
+        bridge->tapped(QStringLiteral("bogus"));
+        QCOMPARE(tapSpy.count(), 0);
+        bridge->tapped(QStringLiteral("center"));
+        QCOMPARE(tapSpy.count(), 1);
+
+        QSignalSpy extSpy(&reader, &Reader::externalLink);
+        bridge->openExternal(QStringLiteral("javascript:alert(1)"));
+        bridge->openExternal(QStringLiteral("file:///etc/passwd"));
+        bridge->openExternal(QStringLiteral("https://example.com/\r\nbad"));
+        bridge->openExternal(QStringLiteral("https://"));
+        QCOMPARE(extSpy.count(), 0);
+        bridge->openExternal(QStringLiteral("https://example.com/reference"));
+        QCOMPARE(extSpy.count(), 1);
+
+        // EpubReader.qml wiring verification: minimal SurfaceBridge, strict WebEngine settings,
+        // no dead readerProfile, closeWebSurface guard, and external link confirmation bar.
+        const QString erPath = QFINDTESTDATA("../src/ui/reader/EpubReader.qml");
+        QFile erFile(erPath);
+        QVERIFY(erFile.open(QIODevice::ReadOnly));
+        const QString erQml = QString::fromUtf8(erFile.readAll());
+        QVERIFY(erQml.contains(QStringLiteral("bridge: reader.surfaceBridge")));
+        QVERIFY(!erQml.contains(QStringLiteral("bridge: reader\n")));
+        QVERIFY(!erQml.contains(QStringLiteral("id: readerProfile")));
+        QVERIFY(erQml.contains(QStringLiteral("settings.localStorageEnabled: false")));
+        QVERIFY(erQml.contains(QStringLiteral("settings.dnsPrefetchEnabled: false")));
+        QVERIFY(erQml.contains(QStringLiteral("settings.hyperlinkAuditingEnabled: false")));
+        QVERIFY(erQml.contains(QStringLiteral("settings.allowRunningInsecureContent: false")));
+        QVERIFY(erQml.contains(QStringLiteral("if (!epubSurfaceOpen)")));
+        QVERIFY(erQml.contains(QStringLiteral("id: externalLinkBar")));
+        QVERIFY(erQml.contains(QStringLiteral("pendingExternalUrl")));
+    }
+
     reader.close();
     QCOMPARE(library.record(id).position, QString(R"({"chapter":1,"offset":3,"snippet":"note","title":"Notes"})"));
 }
@@ -208,6 +318,28 @@ void ClothboundTests::readerPerBookAppearanceRoundTripAndIsolation() {
                                {QStringLiteral("font"), QStringLiteral("Literata")}});
     QCOMPARE(reader.bookAppearance().value(QStringLiteral("fontWeight")).toInt(), 300);
     QCOMPARE(reader.bookAppearance().value(QStringLiteral("paragraphSpacing")).toDouble(), 0.0);
+
+    // saveBookAppearance allowlist & CSS-injection / NaN rejection.
+    reader.saveBookAppearance({{QStringLiteral("font"), QStringLiteral("Literata\"; } body { color: red } /*")},
+                               {QStringLiteral("fontScale"), std::numeric_limits<double>::quiet_NaN()},
+                               {QStringLiteral("layout"), QStringLiteral("grid")},
+                               {QStringLiteral("evilKey"), QStringLiteral("injected")},
+                               {QStringLiteral("lineHeight"), 1.6}});
+    QCOMPARE(reader.bookAppearance().keys(), QStringList{QStringLiteral("lineHeight")});
+    QCOMPARE(reader.bookAppearance().value(QStringLiteral("lineHeight")).toDouble(), 1.6);
+    // All-invalid map is ignored without clobbering existing valid override.
+    reader.saveBookAppearance({{QStringLiteral("evilKey"), 123},
+                               {QStringLiteral("font"), QStringLiteral("bad;font:url(x)")}});
+    QCOMPARE(reader.bookAppearance().keys(), QStringList{QStringLiteral("lineHeight")});
+    // Non-finite paragraph spacing is rejected cleanly.
+    const double prevSpacing = reader.paragraphSpacing();
+    reader.setParagraphSpacing(std::numeric_limits<double>::quiet_NaN());
+    reader.setParagraphSpacing(std::numeric_limits<double>::infinity());
+    QCOMPARE(reader.paragraphSpacing(), prevSpacing);
+    // Restore Book A's expected appearance before switching to Book B.
+    reader.saveBookAppearance({{QStringLiteral("fontWeight"), 150},
+                               {QStringLiteral("paragraphSpacing"), -0.4},
+                               {QStringLiteral("font"), QStringLiteral("Literata")}});
 
     // Switching to Book B isolates per-book appearance completely.
     QVERIFY(reader.openBook(idB));
@@ -608,7 +740,13 @@ void ClothboundTests::readerJsSuppressesNudgeRelayoutAndAllowsRealResize() {
         QSKIP("node executable not available");
 
     const QString readerJsPath = QFINDTESTDATA("../src/reader/reader.js");
+    const QString hyphenJsPath = QFINDTESTDATA("../src/reader/hyphenation.js");
+    const QString patPath = QFINDTESTDATA("../src/reader/hyphenation/hyph-en-us.pat.txt");
+    const QString hypPath = QFINDTESTDATA("../src/reader/hyphenation/hyph-en-us.hyp.txt");
     QVERIFY(QFileInfo::exists(readerJsPath));
+    QVERIFY(QFileInfo::exists(hyphenJsPath));
+    QVERIFY(QFileInfo::exists(patPath));
+    QVERIFY(QFileInfo::exists(hypPath));
 
     const QString harness = QStringLiteral(R"JS(
 const fs = require('fs');
@@ -1584,7 +1722,13 @@ void ClothboundTests::fixReaderUiReaderJsRecoveryClobberAndPerf() {
         QSKIP("node executable not available");
 
     const QString readerJsPath = QFINDTESTDATA("../src/reader/reader.js");
+    const QString hyphenJsPath = QFINDTESTDATA("../src/reader/hyphenation.js");
+    const QString patPath = QFINDTESTDATA("../src/reader/hyphenation/hyph-en-us.pat.txt");
+    const QString hypPath = QFINDTESTDATA("../src/reader/hyphenation/hyph-en-us.hyp.txt");
     QVERIFY(QFileInfo::exists(readerJsPath));
+    QVERIFY(QFileInfo::exists(hyphenJsPath));
+    QVERIFY(QFileInfo::exists(patPath));
+    QVERIFY(QFileInfo::exists(hypPath));
 
     const QString harness = QStringLiteral(R"JS(
 const fs = require('fs');
@@ -1649,7 +1793,10 @@ function makeStyle() {
     return {
         props, cssText: '', opacity: '', transform: '', backgroundColor: '',
         willChange: '', colorScheme: '', left: '', top: '', width: '', height: '',
-        setProperty(k, v, prio) { this[k] = v; props[k] = { value: v, prio: prio || '' }; },
+        setProperty(k, v, prio) { this[k] = v; props[k] = { value: String(v), prio: prio || '' }; },
+        getPropertyValue(k) { return props[k] ? props[k].value : (this[k] ? String(this[k]) : ''); },
+        getPropertyPriority(k) { return props[k] ? props[k].prio : ''; },
+        removeProperty(k) { const old = this.getPropertyValue(k); delete props[k]; this[k] = ''; return old; },
     };
 }
 function makeClassList() {
@@ -1659,7 +1806,8 @@ function makeClassList() {
 
 let getImageDataCalls = 0;
 let badgeCreations = 0;
-const frameModes = new Map(); // url -> 'ok' | 'error' | 'hang' | 'nullDoc' | 'clobber' | 'image' | 'multipage'
+const frameLoadUrls = [];
+const frameModes = new Map(); // url -> 'ok' | 'error' | 'hang' | 'nullDoc' | 'clobber' | 'image' | 'multipage' | 'rich'
 const createdDocs = new Map();
 
 function makeDoc(ownerFrame, url, mode) {
@@ -1701,8 +1849,30 @@ function makeDoc(ownerFrame, url, mode) {
         setAttribute(k, v) { imgAttrs.set(k, v); },
         getAttribute(k) { return imgAttrs.get(k); },
     };
+    const richMeta = {
+        removed: false,
+        getAttribute(k) { return k === 'http-equiv' ? 'Refresh' : null; },
+        remove() { this.removed = true; },
+    };
+    const richSpanText = { nodeType: 3, data: 'Nested span flow paragraph text.' };
+    const richSpan = { nodeType: 1, localName: 'span', childNodes: [richSpanText] };
+    const richFlowAttrs = new Map();
+    const richFlowP = {
+        nodeType: 1, localName: 'p', childNodes: [richSpan],
+        closest() { return null; },
+        setAttribute(k, v) { richFlowAttrs.set(k, v); },
+        getAttribute(k) { return richFlowAttrs.get(k); },
+        hasAttribute(k) { return richFlowAttrs.has(k); },
+    };
+    const richInlineEl = { style: makeStyle() };
+    richInlineEl.style.setProperty('color', 'rgb(180, 20, 20)', '');
+    richInlineEl.style.setProperty('opacity', '0.4', '');
     const doc = {
         URL: url,
+        _listeners: listeners,
+        _richMeta: richMeta,
+        _richFlowP: richFlowP,
+        _richInlineEl: richInlineEl,
         _headChildren: headChildren,
         _byId: byId,
         _mockImg: mockImg,
@@ -1718,14 +1888,21 @@ function makeDoc(ownerFrame, url, mode) {
         fonts: { ready: Promise.resolve() },
         images: mode === 'image' ? [mockImg] : [],
         defaultView: {
-            getComputedStyle() { return { writingMode: 'horizontal-tb', direction: 'ltr', textAlign: 'start', whiteSpace: 'normal' }; },
+            getComputedStyle() { return { writingMode: 'horizontal-tb', direction: 'ltr', textAlign: 'start', whiteSpace: 'normal', opacity: '0.4' }; },
             CSS: { highlights: new Map() },
             Highlight: class { constructor(...r) { this.ranges = r; this.priority = 0; } },
         },
         getElementById(id) { return byId.get(id) || null; },
         createElementNS(_ns, tag) { return { localName: tag, id: '', textContent: '', style: makeStyle() }; },
         querySelector() { return null; },
-        querySelectorAll() { return []; },
+        querySelectorAll(sel) {
+            if (mode === 'rich') {
+                if (sel === 'meta[http-equiv]') return [richMeta];
+                if (sel === 'p, li, dd, blockquote, div') return [richFlowP];
+                if (sel === 'body [style]') return [richInlineEl];
+            }
+            return [];
+        },
         addEventListener(type, fn) {
             if (!listeners.has(type)) listeners.set(type, []);
             listeners.get(type).push(fn);
@@ -1773,6 +1950,7 @@ function makeFrame(id) {
                 this.contentWindow = null;
                 return;
             }
+            frameLoadUrls.push(v);
             const mode = frameModes.get(v) || 'ok';
             if (mode === 'hang') {
                 this.contentDocument = null;
@@ -1862,11 +2040,13 @@ const documentMock = {
 };
 
 const logs = [];
+const openExternalCalls = [];
 let lastLoc = null;
 const bridge = {
     surfaceLoaded() {},
     relocated(loc) { lastLoc = loc; },
     notifyPageTurn() {},
+    openExternal(u) { openExternalCalls.push(String(u)); },
     log(msg) { logs.push(String(msg)); },
 };
 
@@ -1989,13 +2169,129 @@ const makeBook = (session, href) => ({
     await pTurn;
     stepRaf(16);
     assert.strictEqual(badgeCreations, 1, 'layoutMarginNotes runs once after turnTo settles');
+    autoRaf = true;
+
+    // 8. goToAndSpeak() & goToAndFound() cancellation safety + speak() session/chapter guards.
+    const multiBook = (session, urls) => ({
+        session, base: `clothbound://book/${session}/`, language: 'en', rtl: false,
+        spine: urls.map(href => ({ href, linear: true })), pageTargets: [],
+    });
+    frameModes.set('clothbound://book/12/c0.xhtml', 'ok');
+    frameModes.set('clothbound://book/12/c1.xhtml', 'hang');
+    frameModes.set('clothbound://book/13/fresh.xhtml', 'ok');
+    await clothbound.open(multiBook(12, ['c0.xhtml', 'c1.xhtml']), { chapter: 0, offset: 0 }, makeStyleCfg(false));
+    const pSpeakCancel = clothbound.goToAndSpeak({ chapter: 1, offset: 0, instant: true }, 1, 0, 12, false, 12);
+    await Promise.resolve();
+    const pOpenFresh = clothbound.open(multiBook(13, ['fresh.xhtml']), { chapter: 0, offset: 0 }, makeStyleCfg(false));
+    await Promise.all([pSpeakCancel, pOpenFresh]);
+    const freshDoc = createdDocs.get('clothbound://book/13/fresh.xhtml');
+    assert.strictEqual(freshDoc.defaultView.CSS.highlights.has('cb-speaking'), false, 'cancelled goToAndSpeak must not highlight');
+    assert.strictEqual(freshDoc.defaultView.CSS.highlights.has('cb-spoken'), false, 'cancelled goToAndSpeak must not set cb-spoken');
+    // speak() rejects stale session and wrong chapter.
+    assert.strictEqual(await clothbound.speak(0, 10, false, 0, 12), false, 'speak rejects stale session');
+    assert.strictEqual(await clothbound.speak(0, 10, false, 1, 13), false, 'speak rejects wrong chapter');
+    assert.strictEqual(await clothbound.speak(2, 10, false, 0, 13), true, 'speak accepts matching session & chapter');
+    assert.strictEqual(freshDoc.defaultView.CSS.highlights.has('cb-speaking'), true);
+    clothbound.highlight('cb-speaking', []);
+    // goToAndFound() cancelled by found([], null) leaves zero search highlights.
+    frameModes.set('clothbound://book/14/c0.xhtml', 'ok');
+    frameModes.set('clothbound://book/14/c1.xhtml', 'ok');
+    await clothbound.open(multiBook(14, ['c0.xhtml', 'c1.xhtml']), { chapter: 0, offset: 0 }, makeStyleCfg(false));
+    const pFoundCancel = clothbound.goToAndFound({ chapter: 1, offset: 0, instant: true }, [{ start: 0, end: 8 }], { start: 0, end: 8 }, 14);
+    clothbound.found([], null);
+    assert.strictEqual(await pFoundCancel, false, 'cancelled goToAndFound returns false');
+    const ch14Doc0 = createdDocs.get('clothbound://book/14/c0.xhtml');
+    assert.strictEqual(ch14Doc0.defaultView.CSS.highlights.has('cb-found'), false, 'cancelled goToAndFound must not highlight active chapter');
+    // Mid-flight cancellation after show() begins also leaves zero search highlights.
+    const pFoundMid = clothbound.goToAndFound({ chapter: 1, offset: 0, instant: true }, [{ start: 0, end: 8 }], { start: 0, end: 8 }, 14);
+    await Promise.resolve();
+    clothbound.found([], null);
+    assert.strictEqual(await pFoundMid, false, 'mid-flight cancelled goToAndFound returns false');
+    const ch14Doc1 = createdDocs.get('clothbound://book/14/c1.xhtml');
+    if (ch14Doc1)
+        assert.strictEqual(ch14Doc1.defaultView.CSS.highlights.has('cb-found'), false, 'mid-flight cancelled goToAndFound must not highlight target chapter');
+
+    // 9. Rapid nextChapter() burst coalesces directly to chapter 3 without loading chapters 1 or 2.
+    frameModes.set('clothbound://book/15/c0.xhtml', 'ok');
+    frameModes.set('clothbound://book/15/c1.xhtml', 'ok');
+    frameModes.set('clothbound://book/15/c2.xhtml', 'ok');
+    frameModes.set('clothbound://book/15/c3.xhtml', 'ok');
+    await clothbound.open(multiBook(15, ['c0.xhtml', 'c1.xhtml', 'c2.xhtml', 'c3.xhtml']), { chapter: 0, offset: 0 }, makeStyleCfg(false));
+    frameLoadUrls.length = 0;
+    clothbound.nextChapter();
+    clothbound.nextChapter();
+    const pCoalesced = clothbound.nextChapter();
+    await pCoalesced;
+    assert.strictEqual(JSON.parse(clothbound.debug()).chapter, 3, 'rapid nextChapter() burst lands on chapter 3');
+    assert.ok(!frameLoadUrls.includes('clothbound://book/15/c1.xhtml'), 'coalesced burst skips intermediate c1');
+    assert.ok(!frameLoadUrls.includes('clothbound://book/15/c2.xhtml'), 'coalesced burst skips intermediate c2');
+
+    // 10. Meta-refresh stripping, nested <span> markFlow, even twoGap, double-click anchor preventDefault,
+    //     and Dark -> Publisher Light inline contrast restoration.
+    frameModes.set('clothbound://book/16/rich.xhtml', 'rich');
+    const dblStyle = { ...makeStyleCfg(false), layout: 'double', singleColumn: false };
+    await clothbound.open(makeBook(16, 'rich.xhtml'), { chapter: 0, offset: 0 }, dblStyle);
+    const richDoc = createdDocs.get('clothbound://book/16/rich.xhtml');
+    assert.strictEqual(richDoc._richMeta.removed, true, '<meta http-equiv="refresh"> must be stripped');
+    assert.strictEqual(richDoc._richFlowP.hasAttribute('data-cb-flow'), true, '<p><span>...</span></p> gets data-cb-flow');
+    assert.strictEqual(JSON.parse(clothbound.debug()).geometry.gap % 2, 0, 'two-column gap must be even');
+    // Double-click (detail: 2) on external link calls preventDefault() and does NOT openExternal.
+    openExternalCalls.length = 0;
+    const extAnchor = {
+        localName: 'a',
+        getAttribute(k) { return k === 'href' ? 'https://example.invalid/hijack' : null; },
+        closest(sel) { return sel.includes('a') ? this : null; },
+    };
+    const dblEvt = {
+        target: extAnchor, currentTarget: richDoc, detail: 2, defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; },
+        stopPropagation() {},
+    };
+    for (const fn of (richDoc._listeners.get('click') || [])) fn(dblEvt);
+    assert.strictEqual(dblEvt.defaultPrevented, true, 'double-click on <a> must call preventDefault()');
+    assert.strictEqual(openExternalCalls.length, 0, 'double-click on <a> must not openExternal');
+    // Switch Dark -> Publisher Light: original inline color & opacity are restored.
+    await clothbound.setStyle({ ...makeStyleCfg(true), publisher: false });
+    assert.strictEqual(richDoc._richInlineEl.style.getPropertyValue('color'), '', 'dark mode strips conflicting inline color');
+    await clothbound.setStyle({ ...makeStyleCfg(false), publisher: true });
+    assert.strictEqual(richDoc._richInlineEl.style.getPropertyValue('color'), 'rgb(180, 20, 20)', 'publisher light restores original color');
+    assert.strictEqual(richDoc._richInlineEl.style.getPropertyValue('opacity'), '0.4', 'publisher light restores original opacity');
+
+    // 11. hyphenation.js: flat CSR trie, failed fetch clears loading, Turkish 'İ' guard,
+    //     single &shy; preserves word without aborting text node, non-English/empty skips English.
+    const hypSrc = fs.readFileSync(process.argv[2], 'utf8');
+    const patTxt = fs.readFileSync(process.argv[3], 'utf8');
+    const hypTxt = fs.readFileSync(process.argv[4], 'utf8');
+    let failFirst = true;
+    const hypSandbox = {
+        Promise, Map, Set, Uint32Array, Uint16Array, Int32Array, Uint8Array, Math, Number, Object, Array, String, RegExp, Error,
+        fetch: async (u) => {
+            if (failFirst) { failFirst = false; return { ok: false, status: 500, text: async () => '' }; }
+            return { ok: true, text: async () => u.includes('.pat.') ? patTxt : hypTxt };
+        },
+    };
+    const hypCtx = vm.createContext(hypSandbox);
+    const Hyp = vm.runInContext(hypSrc + '\n;Hyphenation;', hypCtx);
+    assert.strictEqual(await Hyp.load('fr'), false, 'non-English language skips English patterns');
+    assert.strictEqual(await Hyp.load(''), false, 'empty language skips English patterns');
+    assert.strictEqual(await Hyp.load('en-US'), false, 'first failed fetch returns false and clears loading');
+    assert.strictEqual(await Hyp.load('en-US'), true, 'retry after failed fetch succeeds cleanly');
+    const turkishNode = { data: 'İSTANBUL internationalization' };
+    Hyp.node(turkishNode);
+    assert.ok(turkishNode.data.startsWith('İSTANBUL '), 'Turkish İ word untouched without index skew');
+    assert.ok(turkishNode.data.includes('\u00AD'), 'internationalization hyphenated cleanly');
+    const shyNode = { data: 'pre\u00ADexisting internationalization' };
+    Hyp.node(shyNode);
+    const [firstW, secondW] = shyNode.data.split(' ');
+    assert.strictEqual(firstW, 'pre\u00ADexisting', 'author soft-hyphen word preserved verbatim');
+    assert.ok(secondW.includes('\u00AD'), 'remaining words in same text node still hyphenated');
 
     process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });
 )JS");
 
     QProcess proc;
-    proc.start(node, {QStringLiteral("-e"), harness, readerJsPath});
+    proc.start(node, {QStringLiteral("-e"), harness, readerJsPath, hyphenJsPath, patPath, hypPath});
     QVERIFY2(proc.waitForFinished(10000), "node fix-reader-ui reader.js harness timed out");
     const QByteArray stderrOut = proc.readAllStandardError();
     QVERIFY2(proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0,
@@ -2616,7 +2912,13 @@ void ClothboundTests::aPlusCraftReaderJsSwipeQueueAndScrollQuiet() {
     QVERIFY2(!nodeBin.isEmpty(), "node executable required for reader.js verification");
 
     const QString readerJsPath = QFINDTESTDATA("../src/reader/reader.js");
+    const QString hyphenJsPath = QFINDTESTDATA("../src/reader/hyphenation.js");
+    const QString patPath = QFINDTESTDATA("../src/reader/hyphenation/hyph-en-us.pat.txt");
+    const QString hypPath = QFINDTESTDATA("../src/reader/hyphenation/hyph-en-us.hyp.txt");
     QVERIFY(QFileInfo::exists(readerJsPath));
+    QVERIFY(QFileInfo::exists(hyphenJsPath));
+    QVERIFY(QFileInfo::exists(patPath));
+    QVERIFY(QFileInfo::exists(hypPath));
 
     const QString harness = QStringLiteral(R"JS(
 const fs = require('fs');
@@ -2673,7 +2975,10 @@ function makeStyle() {
     return {
         props, cssText: '', opacity: '', transform: '', backgroundColor: '',
         willChange: '', colorScheme: '', left: '', top: '', width: '', height: '',
-        setProperty(k, v, prio) { this[k] = v; props[k] = { value: v, prio: prio || '' }; },
+        setProperty(k, v, prio) { this[k] = v; props[k] = { value: String(v), prio: prio || '' }; },
+        getPropertyValue(k) { return props[k] ? props[k].value : (this[k] ? String(this[k]) : ''); },
+        getPropertyPriority(k) { return props[k] ? props[k].prio : ''; },
+        removeProperty(k) { const old = this.getPropertyValue(k); delete props[k]; this[k] = ''; return old; },
     };
 }
 function makeClassList() {
@@ -3039,6 +3344,74 @@ void ClothboundTests::w5ReaderCraftAsyncLightboxSnipAndPeek() {
     }
     QVERIFY(!ReaderImageProvider::isRegistered());
 
+    // 1c. SVG sanitization, MIME-spoof defense, inline data:image/ routing, and Lightbox sourceSize.
+    {
+        const QByteArray evilSvg =
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9000\" height=\"4500\" onload=\"alert(1)\">"
+            "<script>alert(1)</script>"
+            "<foreignObject><div>xss</div></foreignObject>"
+            "<style>@import url('https://evil.invalid/a.css'); rect { fill: #336699; }</style>"
+            "<image href=\"https://evil.invalid/track.png\" width=\"10\" height=\"10\"/>"
+            "<feImage href=\"https://evil.invalid/fe.png\"/>"
+            "<rect width=\"9000\" height=\"4500\" fill=\"#336699\" onclick=\"evil()\"/>"
+            "</svg>";
+        const QByteArray cleanSvg = ReaderImageProvider::sanitizeSvgBytes(evilSvg);
+        QVERIFY(!cleanSvg.isEmpty());
+        QVERIFY(!cleanSvg.contains("<script"));
+        QVERIFY(!cleanSvg.contains("foreignObject"));
+        QVERIFY(!cleanSvg.contains("evil.invalid"));
+        QVERIFY(!cleanSvg.contains("onload"));
+        QVERIFY(!cleanSvg.contains("onclick"));
+        QVERIFY(!cleanSvg.contains("@import"));
+        QVERIFY(cleanSvg.contains("width=\"2048\""));
+        QVERIFY(cleanSvg.contains("height=\"1024\""));
+        QVERIFY(cleanSvg.contains("viewBox="));
+
+        // XML DTD / entity expansion payloads are rejected outright.
+        const QByteArray dtdSvg =
+            "<?xml version=\"1.0\"?><!DOCTYPE svg [<!ENTITY x \"boom\">]>"
+            "<svg xmlns=\"http://www.w3.org/2000/svg\">&x;</svg>";
+        QVERIFY(ReaderImageProvider::sanitizeSvgBytes(dtdSvg).isEmpty());
+
+        // MIME-spoofed SVG claiming image/png still gets sanitized and decodes safely.
+        const QImage spoofed = ReaderImageProvider::decodeImageBytes(evilSvg, QStringLiteral("image/png"));
+        QVERIFY(!spoofed.isNull());
+        QVERIFY(spoofed.width() <= ReaderImageProvider::kMaxDecodedDim);
+        QVERIFY(spoofed.height() <= ReaderImageProvider::kMaxDecodedDim);
+
+        // Inline data:image/svg+xml routed via ReaderImageProvider (never raw data: URL to QML).
+        QVERIFY(reader.openBook(epubId));
+        {
+            ReaderImageProvider provider;
+            QSignalSpy chosenSpy(&reader, &Reader::imageChosen);
+            const QString dataUrl =
+                QStringLiteral("data:image/svg+xml;base64,") + QString::fromLatin1(evilSvg.toBase64());
+            reader.imageClicked(QVariantMap{{QStringLiteral("url"), dataUrl},
+                                            {QStringLiteral("caption"), QStringLiteral("Inline SVG")}});
+            QCOMPARE(chosenSpy.count(), 1);
+            const QString routed = chosenSpy.first().at(0).toString();
+            QVERIFY2(routed.startsWith(QStringLiteral("image://bookimg/")), qPrintable(routed));
+            QVERIFY(routed.contains(QStringLiteral("__inline__/")));
+
+            const QString id = routed.mid(QStringLiteral("image://bookimg/").size());
+            std::unique_ptr<QQuickImageResponse> resp(provider.requestImageResponse(id, QSize(1024, 1024)));
+            int done = 0;
+            connect(resp.get(), &QQuickImageResponse::finished, this, [&done] { ++done; });
+            QTRY_COMPARE_WITH_TIMEOUT(done, 1, 5000);
+            std::unique_ptr<QQuickTextureFactory> factory(resp->textureFactory());
+            QVERIFY(factory != nullptr && !factory->image().isNull());
+            QVERIFY(factory->image().width() <= 2048);
+            reader.close();
+        }
+
+        // ReaderLightbox.qml enforces bounded sourceSize on lightboxImage.
+        QFile lbFile(QFINDTESTDATA("../src/ui/reader/ReaderLightbox.qml"));
+        QVERIFY(lbFile.open(QIODevice::ReadOnly));
+        const QString lbQml = QString::fromUtf8(lbFile.readAll());
+        QVERIFY(lbQml.contains(QStringLiteral("sourceSize.width:")));
+        QVERIFY(lbQml.contains(QStringLiteral("sourceSize.height:")));
+    }
+
     // 2. Async PDF snip & PDF peek offload off GUI thread and drop stale responses cleanly.
     const QString pdfPath = dir.filePath(QStringLiteral("async_snip_peek.pdf"));
     {
@@ -3104,7 +3477,7 @@ void ClothboundTests::w5ReaderCraftPdfSurfaceFocalZoomAndBaseCap() {
         writer.setPageSize(QPageSize(QSizeF(612, 792), QPageSize::Point));
         writer.setResolution(72);
         QPainter p(&writer);
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < 5; ++i) {
             if (i > 0)
                 writer.newPage();
             p.drawText(QRect(40, 60, 480, 100), QStringLiteral("Focal zoom page %1").arg(i + 1));
@@ -3250,6 +3623,141 @@ void ClothboundTests::w5ReaderCraftPdfSurfaceFocalZoomAndBaseCap() {
                                       Q_ARG(QVariant, 240.0), Q_ARG(QVariant, 800.0), Q_ARG(QVariant, 620.0)));
     QCoreApplication::processEvents();
     QVERIFY(surfObj->property("effectiveZoom").toDouble() > 1.5);
+
+    // 5. Cover-spread prefetch off-by-one fix: on a 5-page spread PDF, cover page 0 MUST
+    //    prefetch [1, 2] (not [2, 3]), and spread [1, 2] prefetches [3, 4, 0].
+    {
+        QVariantMap spreadStyle = styleMap;
+        spreadStyle.insert(QStringLiteral("layout"), QStringLiteral("double"));
+        QMetaObject::invokeMethod(surfObj.get(), "setStyle", Q_ARG(QVariant, spreadStyle));
+        QCoreApplication::processEvents();
+        QVERIFY(surfObj->property("spread").toBool());
+
+        QVariant p0Targets, p1Targets;
+        QVERIFY(QMetaObject::invokeMethod(surfObj.get(), "adjacentPrefetchPages",
+                                          Q_RETURN_ARG(QVariant, p0Targets), Q_ARG(QVariant, 0)));
+        const QVariantList list0 = p0Targets.toList();
+        QCOMPARE(list0.size(), 2);
+        QCOMPARE(list0.at(0).toInt(), 1);
+        QCOMPARE(list0.at(1).toInt(), 2);
+
+        QVERIFY(QMetaObject::invokeMethod(surfObj.get(), "adjacentPrefetchPages",
+                                          Q_RETURN_ARG(QVariant, p1Targets), Q_ARG(QVariant, 1)));
+        const QVariantList list1 = p1Targets.toList();
+        QCOMPARE(list1.size(), 3);
+        QCOMPARE(list1.at(0).toInt(), 3);
+        QCOMPARE(list1.at(1).toInt(), 4);
+        QCOMPARE(list1.at(2).toInt(), 0);
+    }
+
+    // 6. PdfPages::storeRaw bool return, malformed page ID rejection, Format_ARGB32 alpha recolor,
+    //    and cachedDownscaleMatch stale-key pruning.
+    {
+        PdfPages provider;
+        const QString tok = QStringLiteral("test-pdf-tok");
+        auto bookPtr = std::make_shared<PdfBook>(pdfPath);
+        QVERIFY(bookPtr->open());
+        PdfPages::add(tok, bookPtr);
+
+        // storeRaw rejects unknown token and oversized (>32 MiB) image, accepts valid image.
+        QImage smallImg(64, 64, QImage::Format_ARGB32);
+        smallImg.fill(Qt::white);
+        QVERIFY(!PdfPages::storeRaw(QStringLiteral("unknown-tok"), QStringLiteral("unknown-tok/0|64x64"), smallImg));
+        QImage hugeImg(3200, 3200, QImage::Format_ARGB32); // ~40 MiB > 32 MiB raw cache cap
+        QVERIFY(!PdfPages::storeRaw(tok, QStringLiteral("test-pdf-tok/0|3200x3200"), hugeImg));
+        QVERIFY(PdfPages::storeRaw(tok, QStringLiteral("test-pdf-tok/0|64x64"), smallImg));
+
+        // requestImageResponse rejects non-numeric and negative page indices (never renders page 0).
+        for (const QString &badId : {tok + QStringLiteral("/notanumber"), tok + QStringLiteral("/-1")}) {
+            std::unique_ptr<QQuickImageResponse> resp(provider.requestImageResponse(badId, QSize(200, 260)));
+            int done = 0;
+            connect(resp.get(), &QQuickImageResponse::finished, this, [&done] { ++done; });
+            QTRY_COMPARE_WITH_TIMEOUT(done, 1, 3000);
+            QVERIFY2(resp->textureFactory() == nullptr, qPrintable(badId));
+        }
+
+        // recolor() on Format_ARGB32 must treat transparent paper (0,0,0,0) as bg, not black ink!
+        QImage argb(2, 1, QImage::Format_ARGB32);
+        argb.setPixel(0, 0, qRgba(0, 0, 0, 0));     // transparent PDFium paper
+        argb.setPixel(1, 0, qRgba(0, 0, 0, 255));   // opaque black ink
+        const QColor bg(0x1e, 0x1d, 0x1b);
+        const QColor fg(0xdc, 0xd5, 0xc8);
+        PdfPages::recolor(argb, bg, fg);
+        QCOMPARE(argb.pixelColor(0, 0), bg);
+        QCOMPARE(argb.pixelColor(1, 0), fg);
+
+        // cachedDownscaleMatch prunes stale entries when s_cache evicts them.
+        const QString baseId = tok + QStringLiteral("/0");
+        const QString k100 = PdfPages::makeCacheKey(baseId, QSize(100, 0));
+        const QString k400 = PdfPages::makeCacheKey(baseId, QSize(400, 0));
+        QImage img100(100, 130, QImage::Format_RGB32);
+        img100.fill(Qt::red);
+        QImage img400(400, 520, QImage::Format_RGB32);
+        img400.fill(Qt::blue);
+        PdfPages::storeCached(tok, baseId, 100, k100, img100);
+        PdfPages::storeCached(tok, baseId, 400, k400, img400);
+        {
+            QMutexLocker lock(&PdfPages::s_mutex);
+            PdfPages::s_cache.remove(k400);
+        }
+        QVERIFY(PdfPages::cachedDownscaleMatch(baseId, QSize(250, 0)).isNull());
+        {
+            QMutexLocker lock(&PdfPages::s_mutex);
+            QCOMPARE(PdfPages::s_idWidths.value(baseId).size(), 1);
+            QCOMPARE(PdfPages::s_idWidths.value(baseId).first().first, 100);
+        }
+        PdfPages::remove(tok);
+    }
+
+    // 7. BookScheme::resolveRequestAsync resolves EPUB chapters on worker pool while invoking
+    //    and destroying callbacks strictly on BookScheme's thread (including cancelled requests).
+    {
+        const QString asyncEpubPath = dir.filePath(QStringLiteral("async_scheme.epub"));
+        QVERIFY(TestBooks::write(asyncEpubPath, TestBooks::epub2(png(16, 16))));
+        auto epubPtr = std::make_shared<EpubBook>(asyncEpubPath);
+        QVERIFY(epubPtr->open());
+
+        BookScheme asyncScheme;
+        const QString epubTok = asyncScheme.add(epubPtr);
+        const QUrl chapterUrl(BookScheme::baseUrl(epubTok) + QStringLiteral("OEBPS/text/chapter%201.xhtml"));
+        QThread *mainThread = QThread::currentThread();
+        struct ThreadGuard {
+            QThread *expected;
+            std::shared_ptr<std::atomic_bool> wrongThread;
+            ~ThreadGuard() {
+                if (QThread::currentThread() != expected)
+                    wrongThread->store(true);
+            }
+        };
+        auto wrongThread = std::make_shared<std::atomic_bool>(false);
+        std::atomic_int completed{0};
+        QObject longLivedContext;
+        for (int i = 0; i < 6; ++i) {
+            auto guard = std::make_shared<ThreadGuard>(ThreadGuard{mainThread, wrongThread});
+            asyncScheme.resolveRequestAsync(
+                chapterUrl, {}, &longLivedContext,
+                [guard, mainThread, wrongThread, &completed](BookScheme::ResolvedResource res) {
+                    if (QThread::currentThread() != mainThread)
+                        wrongThread->store(true);
+                    if (res.ok && !res.data.isEmpty())
+                        completed.fetch_add(1);
+                });
+        }
+        // Also cancel mid-flight by destroying context immediately: callback MUST still be destroyed on mainThread.
+        for (int i = 0; i < 4; ++i) {
+            auto shortCtx = std::make_unique<QObject>();
+            auto guard = std::make_shared<ThreadGuard>(ThreadGuard{mainThread, wrongThread});
+            asyncScheme.resolveRequestAsync(
+                chapterUrl, {}, shortCtx.get(),
+                [guard](BookScheme::ResolvedResource) {});
+            shortCtx.reset();
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(completed.load(), 6, 5000);
+        QCoreApplication::processEvents();
+        QVERIFY(!wrongThread->load());
+        asyncScheme.remove(epubTok);
+    }
+
     QVERIFY2(warnings.isEmpty(), qPrintable(warnings.isEmpty() ? QString() : warnings.first().toString()));
 }
 

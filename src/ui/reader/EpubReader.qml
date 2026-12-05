@@ -87,6 +87,8 @@ FocusScope {
     property bool pendingStartListening: false
     property bool jumpPillVisible: false
     property string jumpPillLabel: ""
+    property string pendingExternalUrl: ""
+    property string lastFoundKey: ""
     readonly property bool firstBookTipsActive: onboarding.tips.indexOf("keys") < 0 && reader.open && !view.epubLoading
                                                 && !view.panelOpen && !narration.active
     readonly property var firstBookTipsModel: view.pdf
@@ -343,9 +345,9 @@ FocusScope {
             }
             return
         }
-        runWebJs("clothbound.goTo(" + JSON.stringify(target) + ")"
-                 + ".then(() => clothbound.found(" + JSON.stringify(hits) + ","
-                 + JSON.stringify(currentHit) + "))")
+        runWebJs("clothbound.goToAndFound(" + JSON.stringify(target) + ","
+                 + JSON.stringify(hits) + "," + JSON.stringify(currentHit) + ","
+                 + Number(reader.manifest.session || 0) + ")")
     }
     function surfaceMarks(highlights) {
         if (pdf) {
@@ -355,13 +357,15 @@ FocusScope {
         }
         runWebJs("clothbound.marks(" + JSON.stringify(highlights) + ")")
     }
-    function surfaceSpeak(start, end, follow) {
+    function surfaceSpeak(start, end, follow, chapter) {
         if (pdf) {
             if (pdfSurface)
                 pdfSurface.speak(start, end, !!follow)
             return
         }
-        runWebJs("clothbound.speak(" + Number(start) + "," + Number(end) + "," + (!!follow) + ")")
+        const ch = chapter !== undefined && chapter !== null ? Number(chapter) : Number(reader.chapter)
+        runWebJs("clothbound.speak(" + Number(start) + "," + Number(end) + "," + (!!follow)
+                 + "," + ch + "," + Number(reader.manifest.session || 0) + ")")
     }
     function surfaceGoToAndSpeak(target, start, end, follow) {
         if (pdf) {
@@ -371,8 +375,10 @@ FocusScope {
             }
             return
         }
-        runWebJs("clothbound.goTo(" + JSON.stringify(target) + ")"
-                 + ".then(() => clothbound.speak(" + Number(start) + "," + Number(end) + "," + (!!follow) + "))")
+        const ch = target && target.chapter !== undefined ? Number(target.chapter) : Number(reader.chapter)
+        runWebJs("clothbound.goToAndSpeak(" + JSON.stringify(target) + "," + ch + ","
+                 + Number(start) + "," + Number(end) + "," + (!!follow) + ","
+                 + Number(reader.manifest.session || 0) + ")")
     }
     function surfaceHighlight(name, spans) {
         if (pdf) {
@@ -498,7 +504,7 @@ FocusScope {
         }
     }
     function closeWebSurface() {
-        if (!epubSurfaceOpen && !(surfaceReady && web && !pdf))
+        if (!epubSurfaceOpen)
             return
         epubSurfaceOpen = false
         if (surfaceReady && web) {
@@ -511,12 +517,29 @@ FocusScope {
             })
         }
     }
+    function confirmExternalLink() {
+        const url = pendingExternalUrl
+        if (url === "")
+            return
+        pendingExternalUrl = ""
+        toast.show(qsTr("Opening %1 in your browser").arg(url.replace(/^https?:\/\//, "").split("/")[0]))
+        Qt.openUrlExternally(url)
+        focusPage()
+    }
+    function cancelExternalLink() {
+        if (pendingExternalUrl === "")
+            return
+        pendingExternalUrl = ""
+        focusPage()
+    }
     function openBook() {
         if (!reader.open)
             return
         clearSurfaceNudge()
         surfaceWatcher.resetSurfaceNudgeCooldown()
         pendingStartListening = false
+        pendingExternalUrl = ""
+        lastFoundKey = ""
         listenOffer.close()
         menus.closeAll()
         selectionBar.visible = false
@@ -549,6 +572,8 @@ FocusScope {
         refreshTimer.stop()
         refreshLater.stop()
         pendingStartListening = false
+        pendingExternalUrl = ""
+        lastFoundKey = ""
         listenOffer.close()
         menus.closeAll()
         closePanels()
@@ -570,6 +595,7 @@ FocusScope {
     // Dismiss transient reader overlays when stepping back to the Library while
     // audio continues playing, keeping the book and WebEngine surface alive.
     function leaveForLibrary() {
+        pendingExternalUrl = ""
         listenOffer.close()
         menus.closeAll()
         closePanels()
@@ -688,6 +714,10 @@ FocusScope {
         }
     }
     function dismiss() {
+        if (pendingExternalUrl !== "") {
+            cancelExternalLink()
+            return
+        }
         if (lightbox.open) {
             lightbox.close()
             focusPage()
@@ -755,6 +785,10 @@ FocusScope {
         }
     }
     function resize(step) {
+        if (pendingExternalUrl !== "") {
+            cancelExternalLink()
+            return
+        }
         if (lightbox.open) {
             lightbox.setZoom(step === 0 ? 1.0 : lightbox.zoom * (step > 0 ? 1.25 : 1 / 1.25))
             return
@@ -790,25 +824,38 @@ FocusScope {
     // Search hits on the page: all of them in the chapter shown, and the one
     // gone to.
     property int foundChapter: -1
-    function markFound() {
+    function foundKeyFor(chapter, hits, current) {
+        const len = hits ? hits.length : 0
+        const span = len > 0 ? (hits[0].start + ":" + hits[len - 1].end) : ""
+        const cur = current ? (current.chapter + ":" + current.start + ":" + current.end) : ""
+        return chapter + "|" + len + "|" + span + "|" + cur
+    }
+    function markFound(force) {
         if ((!surfaceReady && !pdf) || !reader.open)
             return
-        foundChapter = reader.chapter
+        const chapter = reader.chapter
+        const hits = bookSearch.inChapter(chapter)
         const hit = bookSearch.current >= 0 ? bookSearch.results[bookSearch.current] : null
-        const current = hit && (hit.chapter === reader.chapter || pdf)
+        const current = hit && (hit.chapter === chapter || pdf)
                         ? { chapter: hit.chapter, start: hit.start, end: hit.end } : null
-        surfaceFound(bookSearch.inChapter(reader.chapter), current)
+        const key = foundKeyFor(chapter, hits, current)
+        if (!force && key === lastFoundKey)
+            return
+        lastFoundKey = key
+        foundChapter = chapter
+        surfaceFound(hits, current)
     }
     function showFound(hit) {
         leaveVoice()
-        surfaceGoToAndFound({ chapter: hit.chapter, offset: hit.start, instant: true },
-                            bookSearch.inChapter(hit.chapter),
-                            { chapter: hit.chapter, start: hit.start, end: hit.end })
+        const hits = bookSearch.inChapter(hit.chapter)
+        const cur = { chapter: hit.chapter, start: hit.start, end: hit.end }
+        surfaceGoToAndFound({ chapter: hit.chapter, offset: hit.start, instant: true }, hits, cur)
         foundChapter = hit.chapter
+        lastFoundKey = foundKeyFor(hit.chapter, hits, cur)
     }
     Connections {
         target: bookSearch
-        function onChanged() { view.markFound() }
+        function onChanged() { view.markFound(false) }
     }
     // Highlights and search hits are drawn on each chapter as it's shown.
     property int decoratedChapter: -1
@@ -832,10 +879,10 @@ FocusScope {
                 view.decoratedChapter = reader.chapter
                 view.decorate()
                 if (bookSearch.count > 0 || view.foundChapter >= 0)
-                    view.markFound()
+                    view.markFound(true)
                 // Back in the chapter being read aloud: its sentence at once.
                 if (narration.active && narration.chapter === reader.chapter && narration.sentenceStart >= 0)
-                    view.surfaceSpeak(narration.sentenceStart, narration.sentenceEnd, false)
+                    view.surfaceSpeak(narration.sentenceStart, narration.sentenceEnd, false, narration.chapter)
             }
         }
         function onBookChanged() { view.decoratedChapter = -1 }
@@ -1000,7 +1047,7 @@ FocusScope {
         function onSpeaking(chapter, start, end) {
             // A PDF shows two pages at once and finds its own way to the page.
             if (chapter === reader.chapter || view.pdf)
-                view.surfaceSpeak(start, end, narration.following)
+                view.surfaceSpeak(start, end, narration.following, chapter)
             else if (narration.following)
                 view.surfaceGoToAndSpeak({ chapter: chapter, offset: start, instant: true, quiet: true, automated: true },
                                          start, end, true)
@@ -1008,7 +1055,7 @@ FocusScope {
         function onStateChanged() {
             if (narration.active) {
                 view.chromeShown = false
-                win.tip("listen", qsTr(", and . skip a paragraph, < and > change the speed. Close the window and the reading goes on."))
+                win.tip("listen", qsTr(", and . skip a paragraph, < and > change the speed. Hide to the tray from the listening bar to keep listening in the background."))
             }
             if (narration.active !== view.listening) {
                 view.listening = narration.active
@@ -1157,8 +1204,7 @@ FocusScope {
                 view.chromeShown ? (view.chromeShown = false) : view.showChrome()
         }
         function onExternalLink(url) {
-            toast.show(qsTr("Opening %1 in your browser").arg(url.replace(/^https?:\/\//, "").split("/")[0]))
-            Qt.openUrlExternally(url)
+            view.pendingExternalUrl = url
         }
         function onKey(key, modifiers) { view.pageKey(key, modifiers) }
     }
@@ -1587,13 +1633,42 @@ FocusScope {
                 toast.show(qsTr("Highlight removed"), qsTr("Undo"), () => marks.undo())
             }
         }
+
+        // Inline confirmation bar showing the full external URL before launching.
+        Rectangle {
+            id: externalLinkBar
+            visible: view.pendingExternalUrl !== ""
+            z: 12; anchors.horizontalCenter: parent.horizontalCenter; anchors.bottom: parent.bottom
+            anchors.bottomMargin: Math.max(24, listenBar.height + 24)
+            width: Math.min(parent.width - 32, 620); height: externalLinkCol.implicitHeight + 20
+            radius: Ui.radius(12, theme.radius); color: view.look.popover; border.width: 1; border.color: view.look.line
+            Accessible.role: Accessible.Dialog; Accessible.name: view.pendingExternalUrl
+            Column {
+                id: externalLinkCol
+                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 12 }
+                spacing: 8
+                Label {
+                    width: parent.width; text: view.pendingExternalUrl; textFormat: Text.PlainText
+                    color: view.look.fg; font.pixelSize: 12; wrapMode: Text.WrapAnywhere; maximumLineCount: 3; elide: Text.ElideMiddle
+                }
+                Row {
+                    anchors.right: parent.right; spacing: 8
+                    TextButton { size: "compact"; ghost: true; look: view.look; text: qsTr("Cancel"); onClicked: view.cancelExternalLink() }
+                    TextButton {
+                        size: "compact"; look: view.look; text: qsTr("Copy")
+                        onClicked: { reader.copyText(view.pendingExternalUrl); view.cancelExternalLink(); toast.show(qsTr("Copied")) }
+                    }
+                    TextButton { size: "compact"; primary: true; look: view.look; text: qsTr("Open"); onClicked: view.confirmExternalLink() }
+                }
+            }
+        }
     }
 
     Component {
         id: webComponent
         WebEngineView {
             id: webItem
-            profile: typeof webProfileProvider !== "undefined" ? webProfileProvider.ensure() : readerProfile
+            profile: typeof webProfileProvider !== "undefined" ? webProfileProvider.ensure() : WebEngine.defaultProfile
             visible: win.visible && win.visibility !== Window.Minimized
             backgroundColor: view.look.bg
             function updateLifecycleState() {
@@ -1637,6 +1712,10 @@ FocusScope {
             settings.javascriptCanOpenWindows: false
             settings.localContentCanAccessRemoteUrls: false
             settings.localContentCanAccessFileUrls: false
+            settings.localStorageEnabled: false
+            settings.dnsPrefetchEnabled: false
+            settings.hyperlinkAuditingEnabled: false
+            settings.allowRunningInsecureContent: false
             settings.pluginsEnabled: false
             settings.pdfViewerEnabled: false
             settings.focusOnNavigationEnabled: false
@@ -1648,9 +1727,14 @@ FocusScope {
             // and the selection's highlight, note and copy.
             onContextMenuRequested: (request) => {
                 request.accepted = true
+                if (!reader.open || view.pdf || !view.surfaceReady)
+                    return
                 const at = Qt.point(request.position.x, request.position.y)
                 view.runWebJs("JSON.stringify(clothbound.placeAt(" + at.x + "," + at.y + "))", function(result) {
-                    const place = JSON.parse(result || "null")
+                    if (!reader.open || view.pdf)
+                        return
+                    let place = null
+                    try { place = JSON.parse(result || "null") } catch (e) { return }
                     if (!place)
                         return
                     pageMenu.place = place
@@ -1660,9 +1744,16 @@ FocusScope {
             onNewWindowRequested: (request) => {}
             onNavigationRequested: (request) => {
                 const u = request.url.toString()
-                if (u.startsWith("clothbound://"))
+                if (request.navigationType === WebEngineNavigationRequest.LinkClickedNavigation
+                    || request.navigationType === WebEngineNavigationRequest.FormSubmittedNavigation) { request.reject(); return }
+                if (request.isMainFrame) {
+                    if (u !== "clothbound://local/app/reader.html")
+                        request.reject()
                     return
+                }
                 if (!request.isMainFrame && (u === "about:blank" || u === "about:srcdoc"))
+                    return
+                if (u.startsWith("clothbound://local/book/"))
                     return
                 request.reject()
             }
@@ -1685,7 +1776,7 @@ FocusScope {
 
     WebChannel {
         id: channel
-        Component.onCompleted: registerObjects({ bridge: reader })
+        Component.onCompleted: registerObjects({ bridge: reader.surfaceBridge })
     }
 
     // While a modal panel or dialog is open the page underneath is left alone:

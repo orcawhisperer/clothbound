@@ -88,6 +88,16 @@ BookScheme::~BookScheme() {
     m_shuttingDown.store(true, std::memory_order_release);
     m_pool.clear();
     m_pool.waitForDone();
+    QHash<quint64, PendingCallback> leftover;
+    {
+        std::lock_guard<std::mutex> lock(m_deliveryMutex);
+        m_pendingDeliveries.clear();
+        leftover.swap(m_callbacks);
+    }
+    for (auto &cb : leftover) {
+        if (cb.destroyConn && !cb.cancelled->load(std::memory_order_acquire))
+            QObject::disconnect(cb.destroyConn);
+    }
 }
 
 QString BookScheme::add(const std::shared_ptr<EpubBook> &book) {
@@ -259,24 +269,32 @@ BookScheme::ResolvedResource BookScheme::resolveRequest(const QUrl &url, const Q
 
 void BookScheme::resolveRequestAsync(const QUrl &url, const QByteArray &referer, QObject *context,
                                      std::function<void(ResolvedResource)> callback) {
-    if (!callback)
+    if (!callback || m_shuttingDown.load(std::memory_order_acquire))
         return;
 
+    const quint64 reqId = m_nextRequestId.fetch_add(1, std::memory_order_relaxed) + 1;
     const bool hasContext = (context != nullptr);
     QPointer<QObject> guard(context);
     auto cancelled = std::make_shared<std::atomic_bool>(false);
+    QMetaObject::Connection destroyConn;
     if (context) {
-        QObject::connect(
+        destroyConn = QObject::connect(
             context, &QObject::destroyed, this,
-            [cancelled] { cancelled->store(true, std::memory_order_relaxed); }, Qt::DirectConnection);
+            [cancelled] { cancelled->store(true, std::memory_order_release); }, Qt::DirectConnection);
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_deliveryMutex);
+        m_callbacks.insert(reqId, PendingCallback{guard, hasContext, cancelled, destroyConn, std::move(callback)});
     }
 
-    auto deliver = [this, guard, hasContext, cancelled, callback = std::move(callback)](ResolvedResource res) mutable {
-        if (cancelled->load(std::memory_order_relaxed) || m_shuttingDown.load(std::memory_order_acquire))
+    // Queue delivery back onto BookScheme's thread so `callback` is NEVER moved to
+    // or destroyed on a worker pool thread, and `destroyConn` is always disconnected.
+    auto enqueueDelivery = [this, reqId](ResolvedResource res) {
+        if (m_shuttingDown.load(std::memory_order_acquire))
             return;
         {
             std::lock_guard<std::mutex> lock(m_deliveryMutex);
-            m_pendingDeliveries.push_back({guard, hasContext, std::move(cancelled), std::move(callback), std::move(res)});
+            m_pendingDeliveries.push_back({reqId, std::move(res)});
         }
         QMetaObject::invokeMethod(this, &BookScheme::drainDeliveries, Qt::QueuedConnection);
     };
@@ -284,13 +302,13 @@ void BookScheme::resolveRequestAsync(const QUrl &url, const QByteArray &referer,
     if (url.host() != QStringLiteral("local")) {
         ResolvedResource invalid;
         invalid.invalidUrl = true;
-        deliver(std::move(invalid));
+        enqueueDelivery(std::move(invalid));
         return;
     }
 
     const QString path = url.path(QUrl::FullyDecoded);
     if (path.startsWith(QStringLiteral("/app/"))) {
-        deliver(resolveAppRequest(path));
+        enqueueDelivery(resolveAppRequest(path));
         return;
     }
 
@@ -305,7 +323,7 @@ void BookScheme::resolveRequestAsync(const QUrl &url, const QByteArray &referer,
         entry = EpubBook::resolve(QString(), path.mid(1));
     }
     if (token.isEmpty() || entry.isEmpty()) {
-        deliver(ResolvedResource{});
+        enqueueDelivery(ResolvedResource{});
         return;
     }
 
@@ -315,32 +333,46 @@ void BookScheme::resolveRequestAsync(const QUrl &url, const QByteArray &referer,
         book = m_books.value(token);
     }
     if (!book) {
-        deliver(ResolvedResource{});
+        enqueueDelivery(ResolvedResource{});
         return;
     }
 
     Clothbound::startPoolTask(
         &m_pool,
-        [this, book = std::move(book), token = std::move(token), entry = std::move(entry), cancelled,
-         deliver = std::move(deliver)]() mutable {
-            if (cancelled->load(std::memory_order_relaxed) || m_shuttingDown.load(std::memory_order_acquire))
+        [this, reqId, book = std::move(book), token = std::move(token), entry = std::move(entry), cancelled,
+         enqueueDelivery]() mutable {
+            if (m_shuttingDown.load(std::memory_order_acquire))
                 return;
-            ResolvedResource resolved = resolveBookResource(book, token, std::move(entry), cancelled.get());
-            deliver(std::move(resolved));
+            ResolvedResource resolved;
+            if (!cancelled->load(std::memory_order_acquire))
+                resolved = resolveBookResource(book, token, std::move(entry), cancelled.get());
+            enqueueDelivery(std::move(resolved));
         });
 }
 
 void BookScheme::drainDeliveries() {
-    std::vector<PendingDelivery> batch;
+    std::vector<QPair<PendingCallback, ResolvedResource>> ready;
     {
         std::lock_guard<std::mutex> lock(m_deliveryMutex);
+        std::vector<PendingDelivery> batch;
         batch.swap(m_pendingDeliveries);
+        ready.reserve(batch.size());
+        for (auto &item : batch) {
+            const auto it = m_callbacks.find(item.id);
+            if (it == m_callbacks.end())
+                continue;
+            ready.push_back({std::move(it.value()), std::move(item.result)});
+            m_callbacks.erase(it);
+        }
     }
-    for (auto &item : batch) {
-        if (item.cancelled->load(std::memory_order_relaxed) || (item.hasContext && !item.guard) ||
-            m_shuttingDown.load(std::memory_order_acquire))
+    for (auto &[cb, res] : ready) {
+        const bool isCancelled = cb.cancelled->load(std::memory_order_acquire);
+        if (cb.destroyConn && !isCancelled)
+            QObject::disconnect(cb.destroyConn);
+        if (isCancelled || (cb.hasContext && !cb.guard) || m_shuttingDown.load(std::memory_order_acquire))
             continue;
-        item.callback(std::move(item.result));
+        if (cb.callback)
+            cb.callback(std::move(res));
     }
 }
 
@@ -399,11 +431,20 @@ QQuickWebEngineProfile *LazyWebProfile::ensure() {
     if (!m_profile) {
         m_profile = QQuickWebEngineProfile::defaultProfile();
         if (m_profile) {
+            if (!m_profile->isOffTheRecord())
+                m_profile->setOffTheRecord(true);
+            if (m_profile->httpCacheType() != QQuickWebEngineProfile::MemoryHttpCache)
+                m_profile->setHttpCacheType(QQuickWebEngineProfile::MemoryHttpCache);
+            if (m_profile->persistentCookiesPolicy() != QQuickWebEngineProfile::NoPersistentCookies)
+                m_profile->setPersistentCookiesPolicy(QQuickWebEngineProfile::NoPersistentCookies);
+            Q_ASSERT(m_profile->isOffTheRecord());
+            Q_ASSERT(m_profile->httpCacheType() == QQuickWebEngineProfile::MemoryHttpCache);
+            Q_ASSERT(m_profile->persistentCookiesPolicy() == QQuickWebEngineProfile::NoPersistentCookies);
             if (m_scheme)
                 m_profile->installUrlSchemeHandler("clothbound", m_scheme);
             if (m_interceptor)
                 m_profile->setUrlRequestInterceptor(m_interceptor);
         }
     }
-    return m_profile;
+    return m_profile.data();
 }

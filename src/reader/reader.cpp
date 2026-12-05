@@ -6,6 +6,7 @@
 #include "formats/pdfpages.h"
 #include "library/library.h"
 #include "reader/readerimageprovider.h"
+#include "reader/surfacebridge.h"
 
 #include <QAudioDevice>
 #include <QAudioFormat>
@@ -86,6 +87,51 @@ QString imageExtensionForMime(const QString &mime) {
     if (lower == QLatin1String("image/tiff"))
         return QStringLiteral(".tiff");
     return QStringLiteral(".img");
+}
+
+bool parseImageDataUri(const QString &uri, QString *mimeOut, QByteArray *bytesOut) {
+    constexpr qsizetype kMaxDataUrlChars = 28 * 1024 * 1024;
+    if (uri.size() > kMaxDataUrlChars || !uri.startsWith(QLatin1String("data:image/"), Qt::CaseInsensitive))
+        return false;
+    const qsizetype comma = uri.indexOf(QLatin1Char(','));
+    if (comma <= 5 || comma + 1 >= uri.size())
+        return false;
+    const QString header = uri.mid(5, comma - 5);
+    const QStringList parts = header.split(QLatin1Char(';'), Qt::SkipEmptyParts);
+    if (parts.isEmpty())
+        return false;
+    const QString mime = parts.first().trimmed().toLower();
+    static const QRegularExpression mimeRe(QStringLiteral(R"(^image/[a-z0-9][a-z0-9.+-]{0,31}$)"));
+    if (!mimeRe.match(mime).hasMatch())
+        return false;
+    bool isBase64 = false;
+    for (qsizetype i = 1; i < parts.size(); ++i) {
+        if (parts[i].trimmed().compare(QLatin1String("base64"), Qt::CaseInsensitive) == 0)
+            isBase64 = true;
+    }
+    const QByteArray payload = uri.mid(comma + 1).toUtf8();
+    QByteArray decoded = isBase64 ? QByteArray::fromBase64(payload) : QByteArray::fromPercentEncoding(payload);
+    if (decoded.isEmpty() || decoded.size() > ReaderImageProvider::kMaxResourceBytes)
+        return false;
+    if (mimeOut)
+        *mimeOut = mime;
+    if (bytesOut)
+        *bytesOut = std::move(decoded);
+    return true;
+}
+
+bool sessionMatchesIfPresent(const QVariantMap &payload, qint64 activeSession) {
+    const auto it = payload.constFind(QStringLiteral("session"));
+    if (it == payload.constEnd())
+        return true;
+    const QVariant &v = it.value();
+    bool ok = false;
+    if (v.typeId() == QMetaType::Double || v.typeId() == QMetaType::Float) {
+        const double d = v.toDouble(&ok);
+        return ok && std::isfinite(d) && std::trunc(d) == d && qint64(d) == activeSession;
+    }
+    const qint64 s = v.toLongLong(&ok);
+    return ok && s == activeSession;
 }
 
 QVariantMap buildPeekDestinationMap(const PdfBook &pdf, const QRectF &pdfCrop, int destPage, double destY) {
@@ -443,11 +489,12 @@ private:
 };
 
 Reader::Reader(Library *library, BookScheme *scheme, QObject *parent)
-    : QObject(parent), m_library(library), m_scheme(scheme) {
+    : QObject(parent), m_library(library), m_scheme(scheme), m_surfaceBridge(new SurfaceBridge(this, this)) {
     QSettings settings(typographySettingsPath(), QSettings::IniFormat);
     settings.beginGroup(QStringLiteral("typography"));
     m_fontWeight = qBound(300, settings.value(QStringLiteral("fontWeight"), 400).toInt(), 700);
-    m_paragraphSpacing = qBound(0.0, settings.value(QStringLiteral("paragraphSpacing"), 0.0).toDouble(), 1.2);
+    const double savedSpacing = settings.value(QStringLiteral("paragraphSpacing"), 0.0).toDouble();
+    m_paragraphSpacing = std::isfinite(savedSpacing) ? qBound(0.0, savedSpacing, 1.2) : 0.0;
     settings.endGroup();
 
     // Positions are saved shortly after the reader settles on a page, so a
@@ -460,6 +507,8 @@ Reader::Reader(Library *library, BookScheme *scheme, QObject *parent)
 }
 
 Reader::~Reader() { close(); }
+
+QObject *Reader::surfaceBridge() const { return m_surfaceBridge; }
 
 bool Reader::openBook(int bookId) {
     Q_ASSERT(QThread::currentThread() == thread());
@@ -857,8 +906,101 @@ void Reader::setFontWeight(int weight) {
     emit appearanceChanged();
 }
 
+QString Reader::sanitizeFontFamily(const QString &font) {
+    const QString trimmed = font.trimmed();
+    if (trimmed.isEmpty() || trimmed.size() > 80)
+        return {};
+    static const QRegularExpression safeFontRe(QStringLiteral(R"(\A[\p{L}\p{N} ._-]{1,80}\z)"),
+                                               QRegularExpression::UseUnicodePropertiesOption);
+    if (!safeFontRe.match(trimmed).hasMatch())
+        return {};
+    return trimmed;
+}
+
+QVariantMap Reader::sanitizeBookAppearance(const QVariantMap &appearance) {
+    static const QSet<QString> allowedThemes = {
+        QStringLiteral("omarchy"), QStringLiteral("paper"), QStringLiteral("sepia"),
+        QStringLiteral("dusk"),    QStringLiteral("night"),
+    };
+    static const QSet<QString> allowedMargins = {
+        QStringLiteral("narrow"), QStringLiteral("normal"), QStringLiteral("wide"),
+    };
+    static const QSet<QString> allowedLayouts = {
+        QStringLiteral("auto"), QStringLiteral("single"), QStringLiteral("double"), QStringLiteral("scroll"),
+    };
+    static const QSet<QString> allowedPdfFits = {
+        QStringLiteral("page"), QStringLiteral("width"), QStringLiteral("actual"),
+    };
+
+    QVariantMap cleaned;
+    auto insertBool = [&](const QString &key) {
+        if (appearance.contains(key))
+            cleaned.insert(key, appearance.value(key).toBool());
+    };
+
+    if (appearance.contains(QStringLiteral("theme"))) {
+        const QString t = appearance.value(QStringLiteral("theme")).toString().trimmed().toLower();
+        if (allowedThemes.contains(t))
+            cleaned.insert(QStringLiteral("theme"), t);
+    }
+    if (appearance.contains(QStringLiteral("font"))) {
+        const QString f = sanitizeFontFamily(appearance.value(QStringLiteral("font")).toString());
+        if (!f.isEmpty())
+            cleaned.insert(QStringLiteral("font"), f);
+    }
+    if (appearance.contains(QStringLiteral("fontScale"))) {
+        bool ok = false;
+        const double scale = appearance.value(QStringLiteral("fontScale")).toDouble(&ok);
+        if (ok && std::isfinite(scale))
+            cleaned.insert(QStringLiteral("fontScale"), std::round(qBound(0.5, scale, 2.5) * 100.0) / 100.0);
+    }
+    if (appearance.contains(QStringLiteral("fontWeight"))) {
+        bool ok = false;
+        const int weight = appearance.value(QStringLiteral("fontWeight")).toInt(&ok);
+        if (ok)
+            cleaned.insert(QStringLiteral("fontWeight"), qBound(300, weight, 700));
+    }
+    if (appearance.contains(QStringLiteral("lineHeight"))) {
+        bool ok = false;
+        const double lh = appearance.value(QStringLiteral("lineHeight")).toDouble(&ok);
+        if (ok && std::isfinite(lh))
+            cleaned.insert(QStringLiteral("lineHeight"), std::round(qBound(1.0, lh, 2.5) * 100.0) / 100.0);
+    }
+    if (appearance.contains(QStringLiteral("paragraphSpacing"))) {
+        bool ok = false;
+        const double sp = appearance.value(QStringLiteral("paragraphSpacing")).toDouble(&ok);
+        if (ok && std::isfinite(sp))
+            cleaned.insert(QStringLiteral("paragraphSpacing"), std::round(qBound(0.0, sp, 1.2) * 100.0) / 100.0);
+    }
+    if (appearance.contains(QStringLiteral("margins"))) {
+        const QString m = appearance.value(QStringLiteral("margins")).toString().trimmed().toLower();
+        if (allowedMargins.contains(m))
+            cleaned.insert(QStringLiteral("margins"), m);
+    }
+    insertBool(QStringLiteral("justify"));
+    insertBool(QStringLiteral("hyphenate"));
+    insertBool(QStringLiteral("dropCap"));
+    if (appearance.contains(QStringLiteral("layout"))) {
+        const QString l = appearance.value(QStringLiteral("layout")).toString().trimmed().toLower();
+        if (allowedLayouts.contains(l))
+            cleaned.insert(QStringLiteral("layout"), l);
+    }
+    insertBool(QStringLiteral("animate"));
+    insertBool(QStringLiteral("publisher"));
+    insertBool(QStringLiteral("pdfCrop"));
+    insertBool(QStringLiteral("pdfOriginalColors"));
+    if (appearance.contains(QStringLiteral("pdfFit"))) {
+        const QString fit = appearance.value(QStringLiteral("pdfFit")).toString().trimmed().toLower();
+        if (allowedPdfFits.contains(fit))
+            cleaned.insert(QStringLiteral("pdfFit"), fit);
+    }
+    return cleaned;
+}
+
 void Reader::setParagraphSpacing(double spacing) {
     Q_ASSERT(QThread::currentThread() == thread());
+    if (!std::isfinite(spacing))
+        return;
     spacing = std::round(qBound(0.0, spacing, 1.2) * 100.0) / 100.0;
     if (qFuzzyCompare(spacing + 1.0, m_paragraphSpacing + 1.0))
         return;
@@ -881,7 +1023,7 @@ void Reader::loadBookAppearance(int bookId) {
     const QJsonDocument doc = QJsonDocument::fromJson(raw.toUtf8());
     if (!doc.isObject())
         return;
-    const QVariantMap map = doc.object().toVariantMap();
+    const QVariantMap map = sanitizeBookAppearance(doc.object().toVariantMap());
     if (map.isEmpty())
         return;
     m_bookAppearance = map;
@@ -908,12 +1050,9 @@ void Reader::saveBookAppearance(const QVariantMap &appearance) {
     Q_ASSERT(QThread::currentThread() == thread());
     if (!m_bookId || !m_library)
         return;
-    QVariantMap cleaned = appearance;
-    if (cleaned.contains(QStringLiteral("fontWeight")))
-        cleaned[QStringLiteral("fontWeight")] = qBound(300, cleaned.value(QStringLiteral("fontWeight")).toInt(), 700);
-    if (cleaned.contains(QStringLiteral("paragraphSpacing")))
-        cleaned[QStringLiteral("paragraphSpacing")] =
-            std::round(qBound(0.0, cleaned.value(QStringLiteral("paragraphSpacing")).toDouble(), 1.2) * 100.0) / 100.0;
+    const QVariantMap cleaned = sanitizeBookAppearance(appearance);
+    if (cleaned.isEmpty())
+        return;
     m_bookAppearance = cleaned;
     m_bookAppearanceOverride = true;
     const QString json = QString::fromUtf8(QJsonDocument(QJsonObject::fromVariantMap(cleaned)).toJson(QJsonDocument::Compact));
@@ -948,19 +1087,23 @@ void Reader::relocated(const QVariantMap &location) {
     Q_ASSERT(QThread::currentThread() == thread());
     if (!m_bookId)
         return;
-    if (location.contains(QStringLiteral("session")) && location.value(QStringLiteral("session")).toLongLong() != m_session)
+    if (!sessionMatchesIfPresent(location, m_session))
         return;
-    m_chapter = location.value("chapter").toInt();
+    const int maxChapter = qMax(0, chapterCount() - 1);
+    m_chapter = qBound(0, location.value("chapter").toInt(), maxChapter);
     m_offset = qMax<qint64>(0, location.value("offset").toLongLong());
-    m_snippet = location.value("snippet").toString();
+    m_snippet = location.value("snippet").toString().left(256);
     m_pageEnd = qMax(m_offset, location.value("end", m_offset).toLongLong());
-    m_page = location.value("page").toInt();
     m_pages = qMax(1, location.value("pages").toInt());
+    m_page = qBound(0, location.value("page").toInt(), m_pages - 1);
     m_visibleColumns = qBound(1, location.value(QStringLiteral("columns"), m_visibleColumns).toInt(), 2);
-    m_visiblePageEnd = location.contains(QStringLiteral("visiblePageEnd"))
-                           ? location.value(QStringLiteral("visiblePageEnd")).toInt()
-                           : -1;
-    m_pageLabel = location.value("pageLabel").toString();
+    if (location.contains(QStringLiteral("visiblePageEnd"))) {
+        const int rawVisibleEnd = location.value(QStringLiteral("visiblePageEnd")).toInt();
+        m_visiblePageEnd = rawVisibleEnd >= 0 ? qBound(m_chapter, rawVisibleEnd, maxChapter) : -1;
+    } else {
+        m_visiblePageEnd = -1;
+    }
+    m_pageLabel = location.value("pageLabel").toString().left(64);
     if (location.contains(QStringLiteral("rtl")))
         m_rtl = location.value(QStringLiteral("rtl")).toBool();
     if (location.contains(QStringLiteral("canGoBack")))
@@ -968,8 +1111,9 @@ void Reader::relocated(const QVariantMap &location) {
     if (location.contains(QStringLiteral("canGoForward")))
         m_canGoForward = location.value(QStringLiteral("canGoForward")).toBool();
     if (m_canGoBack && location.contains(QStringLiteral("backChapter"))) {
-        m_backLabel = formatBackLabel(location.value(QStringLiteral("backChapter")).toInt(),
-                                      location.value(QStringLiteral("backPageLabel")).toString());
+        const int rawBack = location.value(QStringLiteral("backChapter")).toInt();
+        const int clampedBack = rawBack >= 0 ? qBound(0, rawBack, maxChapter) : -1;
+        m_backLabel = formatBackLabel(clampedBack, location.value(QStringLiteral("backPageLabel")).toString().left(64));
     } else if (!m_canGoBack) {
         m_backLabel.clear();
     }
@@ -1026,10 +1170,26 @@ void Reader::surfaceLoaded() { emit surfaceReady(); }
 void Reader::tapped(const QString &zone) { emit tap(zone); }
 
 void Reader::openExternal(const QString &url) {
-    const QUrl link(url);
-    if (link.scheme() == QStringLiteral("http") || link.scheme() == QStringLiteral("https") ||
-        link.scheme() == QStringLiteral("mailto"))
-        emit externalLink(url);
+    const QString trimmed = url.trimmed();
+    if (trimmed.isEmpty() || trimmed.size() > 4096)
+        return;
+    for (const QChar ch : trimmed) {
+        if (ch.unicode() < 0x20 || ch.unicode() == 0x7F)
+            return;
+    }
+    const QUrl link(trimmed, QUrl::StrictMode);
+    if (!link.isValid())
+        return;
+    const QString scheme = link.scheme().toLower();
+    if (scheme == QLatin1String("http") || scheme == QLatin1String("https")) {
+        if (link.host().trimmed().isEmpty())
+            return;
+        emit externalLink(link.toString(QUrl::FullyEncoded));
+    } else if (scheme == QLatin1String("mailto")) {
+        if (link.path().trimmed().isEmpty())
+            return;
+        emit externalLink(link.toString(QUrl::FullyEncoded));
+    }
 }
 
 void Reader::keyPressed(const QString &key, int modifiers) { emit this->key(key, modifiers); }
@@ -1057,13 +1217,13 @@ void Reader::speakableReadyFor(qint64 session, int chapter, const QString &block
 }
 
 void Reader::selectionChanged(const QVariantMap &selection) {
-    if (selection.contains(QStringLiteral("session")) && selection.value(QStringLiteral("session")).toLongLong() != m_session)
+    if (!sessionMatchesIfPresent(selection, m_session))
         return;
     emit selected(selection);
 }
 
 void Reader::markClicked(int id, const QVariantMap &rect) {
-    if (rect.contains(QStringLiteral("session")) && rect.value(QStringLiteral("session")).toLongLong() != m_session)
+    if (!sessionMatchesIfPresent(rect, m_session))
         return;
     emit markChosen(id, rect);
 }
@@ -1072,18 +1232,57 @@ void Reader::imageClicked(const QVariantMap &info) {
     Q_ASSERT(QThread::currentThread() == thread());
     if (!m_bookId)
         return;
-    if (info.contains(QStringLiteral("session")) && info.value(QStringLiteral("session")).toLongLong() != m_session)
+    if (!sessionMatchesIfPresent(info, m_session))
         return;
     const QString caption = info.value(QStringLiteral("caption")).toString().trimmed();
     const QString dataUrl = info.value(QStringLiteral("dataUrl")).toString();
-    constexpr qsizetype maxDataUrlChars = 28 * 1024 * 1024;
-    if (dataUrl.startsWith(QLatin1String("data:image/"), Qt::CaseInsensitive) && dataUrl.size() <= maxDataUrlChars) {
-        emit imageChosen(dataUrl, caption);
-        return;
-    }
     const QString urlString = info.value(QStringLiteral("url")).toString();
-    if (urlString.startsWith(QLatin1String("data:image/"), Qt::CaseInsensitive) && urlString.size() <= maxDataUrlChars) {
-        emit imageChosen(urlString, caption);
+    const QString inlineUri = dataUrl.startsWith(QLatin1String("data:image/"), Qt::CaseInsensitive)
+                                  ? dataUrl
+                                  : (urlString.startsWith(QLatin1String("data:image/"), Qt::CaseInsensitive) ? urlString
+                                                                                                             : QString());
+    if (!inlineUri.isEmpty()) {
+        QString mime;
+        QByteArray rawBytes;
+        if (!parseImageDataUri(inlineUri, &mime, &rawBytes))
+            return;
+        if (ReaderImageProvider::isRegistered() && !m_token.isEmpty()) {
+            const QString providerUrl = ReaderImageProvider::addInline(m_token, rawBytes, mime);
+            if (!providerUrl.isEmpty())
+                emit imageChosen(providerUrl, caption);
+            return;
+        }
+        // Bounded off-GUI-thread decode + SVG sanitization fallback when provider isn't registered.
+        if (!m_lightboxDir || !m_lightboxDir->isValid())
+            m_lightboxDir = std::make_unique<QTemporaryDir>();
+        const QString tempDirPath = (m_lightboxDir && m_lightboxDir->isValid()) ? m_lightboxDir->path() : QString();
+        const qint64 imgSeq = ++m_lightboxSeq;
+        const qint64 session = m_session;
+        auto activeSession = m_activeSession;
+
+        auto *watcher = new QFutureWatcher<QString>(this);
+        connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, session, caption] {
+            Q_ASSERT(QThread::currentThread() == thread());
+            watcher->deleteLater();
+            const QString source = watcher->result();
+            if (source.isEmpty() || session != m_session || !m_bookId)
+                return;
+            emit imageChosen(source, caption);
+        });
+        watcher->setFuture(QtConcurrent::run(
+            [rawBytes = std::move(rawBytes), mime, activeSession, session, tempDirPath, imgSeq]() mutable -> QString {
+                if (activeSession->load(std::memory_order_relaxed) != session)
+                    return {};
+                const QImage decoded = ReaderImageProvider::decodeImageBytes(std::move(rawBytes), mime, QSize(2048, 2048));
+                if (decoded.isNull() || activeSession->load(std::memory_order_relaxed) != session)
+                    return {};
+                if (!tempDirPath.isEmpty()) {
+                    const QString outPath = tempDirPath + QStringLiteral("/inline-%1.png").arg(imgSeq);
+                    if (decoded.save(outPath, "PNG"))
+                        return QUrl::fromLocalFile(outPath).toString();
+                }
+                return {};
+            }));
         return;
     }
     if (!m_book)
@@ -1152,6 +1351,11 @@ void Reader::imageClicked(const QVariantMap &info) {
             mime = EpubBook::mediaTypeForPath(resolvedEntry);
         if (!mime.startsWith(QLatin1String("image/"), Qt::CaseInsensitive))
             return {};
+        if (mime.compare(QLatin1String("image/svg+xml"), Qt::CaseInsensitive) == 0) {
+            bytes = ReaderImageProvider::sanitizeSvgBytes(bytes);
+            if (bytes.isEmpty())
+                return {};
+        }
 
         if (!tempDirPath.isEmpty()) {
             const QString outPath = tempDirPath + QStringLiteral("/img-%1%2").arg(imgSeq).arg(imageExtensionForMime(mime));
@@ -1161,7 +1365,7 @@ void Reader::imageClicked(const QVariantMap &info) {
                 return QUrl::fromLocalFile(outPath).toString();
             }
         }
-        return QStringLiteral("data:%1;base64,%2").arg(mime, QString::fromLatin1(bytes.toBase64()));
+        return {};
     }));
 }
 
@@ -1293,9 +1497,9 @@ bool Reader::openPdf(int bookId) {
         }
     }
     const bool needCrop = !cropCached;
-    // Run margin detection and page-length measurement in ONE background task
-    // reusing the already-open `book` (`m_pdf`, mutex-guarded) instead of
-    // opening two redundant concurrent `PdfBook` handles on initial load.
+    // Open a dedicated worker-owned PdfBook inside the background task so
+    // margin detection (bookCrop) and full-book pageText measurement NEVER
+    // contend on m_pdf->m_mutex with GUI-thread pdfPageSize/pdfLinks/pdfRects/pdfSelect.
     if (needCrop || needLengths) {
         struct PdfInitChunk {
             enum class Kind { Crop, Lengths } kind = Kind::Crop;
@@ -1329,29 +1533,36 @@ bool Reader::openPdf(int bookId) {
             }
         });
         connect(watcher, &QFutureWatcher<PdfInitChunk>::finished, watcher, &QObject::deleteLater);
+        const QString pdfPath = record.path;
         auto activeSession = m_activeSession;
         watcher->setFuture(QtConcurrent::run(
-            [book, activeSession, session, needCrop, needLengths, pages](QPromise<PdfInitChunk> &promise) mutable {
-                // Ensure the shared QPdfDocument is always destroyed on its affine UI thread.
-                MainThreadPdfRelease releaseGuard{std::move(book)};
-
+            [pdfPath, activeSession, session, needCrop, needLengths, pages](QPromise<PdfInitChunk> &promise) mutable {
                 auto cancelled = [&]() {
                     return promise.isCanceled() || activeSession->load(std::memory_order_relaxed) != session;
                 };
+                if (cancelled())
+                    return;
+                // Strictly worker-affine PdfBook: constructed, used, and destroyed
+                // on this worker thread without touching GUI-owned m_pdf.
+                PdfBook workerBook(pdfPath);
+                if (!workerBook.open() || cancelled())
+                    return;
                 if (needCrop && !cancelled()) {
                     PdfInitChunk chunk;
                     chunk.kind = PdfInitChunk::Kind::Crop;
-                    chunk.crop = PdfPages::bookCrop(*releaseGuard.handle);
+                    chunk.crop = PdfPages::bookCrop(workerBook);
                     if (!cancelled())
                         promise.addResult(std::move(chunk));
                 }
                 if (needLengths && !cancelled()) {
                     QList<int> lengths;
                     lengths.reserve(pages);
+                    const int workerPages = workerBook.pageCount();
                     for (int page = 0; page < pages; ++page) {
                         if (cancelled())
                             return;
-                        lengths.append(qMax(1, int(releaseGuard.handle->pageText(page).size())));
+                        const int len = page < workerPages ? int(workerBook.pageText(page).size()) : 1;
+                        lengths.append(qMax(1, len));
                     }
                     if (!cancelled()) {
                         PdfInitChunk chunk;

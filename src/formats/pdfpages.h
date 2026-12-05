@@ -88,7 +88,7 @@ private:
     static QImage cachedTile(const QString &key);
     static void storeTile(const QString &token, const QString &key, const QImage &image);
     static QImage cachedRaw(const QString &rawKey);
-    static void storeRaw(const QString &token, const QString &rawKey, const QImage &image);
+    static bool storeRaw(const QString &token, const QString &rawKey, const QImage &image);
 
     QThreadPool m_pool;
     std::shared_ptr<WorkerState> m_worker;

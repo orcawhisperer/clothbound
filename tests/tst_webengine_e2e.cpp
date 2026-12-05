@@ -27,6 +27,9 @@
 #include "fakeserver.h"
 #include "formats/bookscheme.h"
 #include "formats/epubbook.h"
+#include "library/library.h"
+#include "reader/reader.h"
+#include "reader/surfacebridge.h"
 #include "testbooks.h"
 
 namespace {
@@ -61,6 +64,9 @@ QByteArray buildAdversarialEpub(const QString &localBeaconUrl, const QByteArray 
     ch1Body += "<p id=\"note-para\">The observatory kept careful records of every tide and lantern signal "
                "<a id=\"fn-ref-1\" epub:type=\"noteref\" href=\"ch2.xhtml#note1\">1</a> "
                "along the northern breakwater.</p>";
+    // External link for double-click interception & navigation-hijack tests
+    ch1Body += "<p id=\"ext-link-para\">Reference link: "
+               "<a id=\"ext-link\" href=\"https://example.invalid/hijack\">External Reference</a>.</p>";
     // Enough literary paragraphs to reliably span multiple pages in CSS columns
     for (int i = 1; i <= 26; ++i) {
         ch1Body += QByteArrayLiteral("<p id=\"p") + QByteArray::number(i) + QByteArrayLiteral("\">Paragraph ") +
@@ -77,7 +83,11 @@ QByteArray buildAdversarialEpub(const QString &localBeaconUrl, const QByteArray 
         "<p id=\"target-anchor\">Anchor paragraph in chapter two reached via fragment navigation.</p>\n"
         "<aside epub:type=\"footnote\" id=\"note1\">"
         "<p>Cross-chapter footnote content rendered inside sandboxed srcdoc.</p>"
-        "<script>window.__note_xss = 1;</script></aside>";
+        "<script>window.__note_xss = 1;</script>"
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\"><circle r=\"5\"/></svg>"
+        "<audio src=\"x.mp3\"></audio>"
+        "<meta http-equiv=\"refresh\" content=\"5;url=https://evil.invalid/\"/>"
+        "</aside>";
 
     const QByteArray opf =
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
@@ -108,11 +118,19 @@ QByteArray buildAdversarialEpub(const QString &localBeaconUrl, const QByteArray 
         "  <li><a href=\"text/ch2.xhtml\">Chapter Two</a></li>\n"
         "</ol></nav></body></html>";
 
+    const QByteArray ch1Xhtml =
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+        "<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\">\n"
+        "<head><title>Chapter One</title>"
+        "<meta http-equiv=\"refresh\" content=\"5;url=https://evil.invalid/refresh\"/>"
+        "</head>\n<body>\n" +
+        ch1Body + "\n</body></html>";
+
     return TestBooks::epub({
         {QStringLiteral("OEBPS/content.opf"), opf},
         {QStringLiteral("OEBPS/nav.xhtml"), nav},
         {QStringLiteral("OEBPS/images/cover.png"), coverPng},
-        {QStringLiteral("OEBPS/text/ch1.xhtml"), TestBooks::chapter("Chapter One", ch1Body)},
+        {QStringLiteral("OEBPS/text/ch1.xhtml"), ch1Xhtml},
         {QStringLiteral("OEBPS/text/ch2.xhtml"), TestBooks::chapter("Chapter Two", ch2Body)},
     });
 }
@@ -201,18 +219,10 @@ public:
         Q_UNUSED(rect);
     }
     Q_INVOKABLE void imageClicked(const QVariantMap &info) { Q_UNUSED(info); }
-    Q_INVOKABLE void speakableReady(int chapter, const QString &blocks) {
-        Q_UNUSED(chapter);
-        Q_UNUSED(blocks);
-    }
     Q_INVOKABLE void speakableReadyFor(qint64 session, int chapter, const QString &blocks) {
         Q_UNUSED(session);
         Q_UNUSED(chapter);
         Q_UNUSED(blocks);
-    }
-    Q_INVOKABLE void listenFrom(int chapter, qint64 offset) {
-        Q_UNUSED(chapter);
-        Q_UNUSED(offset);
     }
     Q_INVOKABLE void listenFromSession(qint64 session, int chapter, qint64 offset) {
         Q_UNUSED(session);
@@ -230,6 +240,7 @@ public:
     const QList<QVariantMap> &relocations() const { return m_relocations; }
     const QStringList &logs() const { return m_logs; }
     const QStringList &taps() const { return m_taps; }
+    const QStringList &externalLinks() const { return m_externalLinks; }
     const QList<int> &pageTurns() const { return m_pageTurns; }
 
     bool takeAsyncResult(int token, QVariant *out) {
@@ -384,11 +395,15 @@ protected:
             QStringLiteral("[%1] %2:%3: %4").arg(int(level)).arg(sourceID).arg(lineNumber).arg(message));
     }
 
-    // Mirrors EpubReader.qml's onNavigationRequested policy verbatim.
+    // Mirrors EpubReader.qml's tightened onNavigationRequested policy verbatim.
     bool acceptNavigationRequest(const QUrl &url, NavigationType type, bool isMainFrame) override {
-        Q_UNUSED(type);
         const QString u = url.toString();
-        if (u.startsWith(QLatin1String("clothbound://")))
+        if (type == NavigationTypeLinkClicked || type == NavigationTypeFormSubmitted)
+            return false;
+        if (isMainFrame)
+            return u == QLatin1String("clothbound://local/app/reader.html") ||
+                   u.startsWith(QLatin1String("clothbound://local/app/reader.html?"));
+        if (u.startsWith(QLatin1String("clothbound://local/book/")))
             return true;
         if (!isMainFrame && (u == QLatin1String("about:blank") || u == QLatin1String("about:srcdoc")))
             return true;
@@ -714,6 +729,7 @@ private slots:
                         "  if (!note) return { present: false };"
                         "  var ifr = note.querySelector('iframe');"
                         "  if (!ifr || !ifr.contentDocument || !ifr.contentDocument.body) return { present: true, ready: false };"
+                        "  var cspMeta = ifr.contentDocument.head ? ifr.contentDocument.head.querySelector('meta[http-equiv=\"Content-Security-Policy\"]') : null;"
                         "  return {"
                         "    present: true,"
                         "    ready: ifr.contentDocument.readyState === 'complete' && ifr.contentDocument.body.textContent.trim().length > 0,"
@@ -721,7 +737,11 @@ private slots:
                         "    url: ifr.contentDocument.URL || '',"
                         "    text: ifr.contentDocument.body.textContent.trim(),"
                         "    noteXss: typeof ifr.contentWindow.__note_xss,"
-                        "    scriptCount: ifr.contentDocument.querySelectorAll('script').length"
+                        "    scriptCount: ifr.contentDocument.querySelectorAll('script').length,"
+                        "    csp: cspMeta ? (cspMeta.getAttribute('content') || '') : '',"
+                        "    svgCount: ifr.contentDocument.body.querySelectorAll('svg').length,"
+                        "    audioCount: ifr.contentDocument.body.querySelectorAll('audio').length,"
+                        "    bodyMetaCount: ifr.contentDocument.body.querySelectorAll('meta').length"
                         "  };"
                         "})()"),
                     5000, &ok);
@@ -738,6 +758,14 @@ private slots:
                  qPrintable(noteState.value(QStringLiteral("text")).toString()));
         QCOMPARE(noteState.value(QStringLiteral("noteXss")).toString(), QStringLiteral("undefined"));
         QCOMPARE(noteState.value(QStringLiteral("scriptCount")).toInt(), 0);
+        const QString noteCsp = noteState.value(QStringLiteral("csp")).toString();
+        QVERIFY2(noteCsp.contains(QStringLiteral("script-src 'none'")), qPrintable(noteCsp));
+        QVERIFY2(noteCsp.contains(QStringLiteral("frame-src 'none'")), qPrintable(noteCsp));
+        QVERIFY2(noteCsp.contains(QStringLiteral("object-src 'none'")), qPrintable(noteCsp));
+        QVERIFY2(noteCsp.contains(QStringLiteral("form-action 'none'")), qPrintable(noteCsp));
+        QCOMPARE(noteState.value(QStringLiteral("svgCount")).toInt(), 0);
+        QCOMPARE(noteState.value(QStringLiteral("audioCount")).toInt(), 0);
+        QCOMPARE(noteState.value(QStringLiteral("bodyMetaCount")).toInt(), 0);
 
         // clothbound.escape() must dismiss the note cleanly and return true.
         bool escOk = false;
@@ -922,6 +950,235 @@ private slots:
         QCOMPARE(newTaps.size(), 4);
         for (const QString &zone : newTaps)
             QCOMPARE(zone, QStringLiteral("center"));
+    }
+
+    void testLinkDoubleClickInterceptionAndMetaRefreshStripped() {
+        bool ok = false;
+        const QVariant prep = m_page->awaitPromise(
+            m_bridge.get(),
+            QStringLiteral("clothbound.goTo({chapter: 0, offset: 0, instant: true}).then(() => JSON.parse(clothbound.debug()))"),
+            10000, &ok);
+        QVERIFY(ok);
+        QCOMPARE(prep.toMap().value(QStringLiteral("chapter")).toInt(), 0);
+
+        const int extBefore = m_bridge->externalLinks().size();
+        const QString checkExpr = QStringLiteral(
+            "(async function() {"
+            "  var active = document.querySelector('iframe.book-frame.shown') || document.getElementById('book');"
+            "  var doc = active.contentDocument;"
+            "  var win = active.contentWindow;"
+            "  var metaRefreshCount = doc.querySelectorAll('meta[http-equiv=\"refresh\" i]').length;"
+            "  var a = doc.getElementById('ext-link');"
+            "  var dbl = new win.MouseEvent('click', { bubbles: true, cancelable: true, detail: 2 });"
+            "  a.dispatchEvent(dbl);"
+            "  var dblPrevented = dbl.defaultPrevented;"
+            "  await new Promise(r => setTimeout(r, 80));"
+            "  var urlAfterDbl = active.contentDocument ? active.contentDocument.URL : '';"
+            "  return { metaRefreshCount: metaRefreshCount, dblPrevented: dblPrevented, urlAfterDbl: urlAfterDbl };"
+            "})()");
+        const QVariant dblVar = m_page->awaitPromise(m_bridge.get(), checkExpr, 10000, &ok);
+        QVERIFY2(ok, "Link double-click check timed out");
+        const QVariantMap dbl = dblVar.toMap();
+        QVERIFY2(!dbl.contains(QStringLiteral("__error")), qPrintable(dbl.value(QStringLiteral("__error")).toString()));
+        QCOMPARE(dbl.value(QStringLiteral("metaRefreshCount")).toInt(), 0);
+        QCOMPARE(dbl.value(QStringLiteral("dblPrevented")).toBool(), true);
+        QVERIFY2(dbl.value(QStringLiteral("urlAfterDbl")).toString().endsWith(QStringLiteral("ch1.xhtml")),
+                 qPrintable(dbl.value(QStringLiteral("urlAfterDbl")).toString()));
+        QCOMPARE(m_bridge->externalLinks().size(), extBefore);
+
+        // Single click still calls preventDefault(), stays on ch1.xhtml, and forwards to bridge.openExternal().
+        const QString singleExpr = QStringLiteral(
+            "(async function() {"
+            "  var active = document.querySelector('iframe.book-frame.shown') || document.getElementById('book');"
+            "  var doc = active.contentDocument;"
+            "  var a = doc.getElementById('ext-link');"
+            "  var ev = new active.contentWindow.MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 });"
+            "  a.dispatchEvent(ev);"
+            "  await new Promise(r => setTimeout(r, 80));"
+            "  return { prevented: ev.defaultPrevented, url: active.contentDocument ? active.contentDocument.URL : '' };"
+            "})()");
+        const QVariant singleVar = m_page->awaitPromise(m_bridge.get(), singleExpr, 10000, &ok);
+        QVERIFY(ok);
+        const QVariantMap single = singleVar.toMap();
+        QCOMPARE(single.value(QStringLiteral("prevented")).toBool(), true);
+        QVERIFY(single.value(QStringLiteral("url")).toString().endsWith(QStringLiteral("ch1.xhtml")));
+        QTRY_COMPARE_WITH_TIMEOUT(m_bridge->externalLinks().size(), extBefore + 1, 5000);
+        QCOMPARE(m_bridge->externalLinks().last(), QStringLiteral("https://example.invalid/hijack"));
+    }
+
+    void testGoToAndSpeakCancellationAndDarkToLightRestore() {
+        bool ok = false;
+        // 1. Atomic goToAndSpeak applies cb-speaking cleanly on chapter 1.
+        const QString speakOkExpr = QStringLiteral(
+            "(async function() {"
+            "  var applied = await clothbound.goToAndSpeak({ chapter: 1, offset: 0, instant: true }, 1, 0, 20, false, 1);"
+            "  var f = document.querySelector('iframe.book-frame.shown') || document.getElementById('book');"
+            "  var hl = f.contentWindow.CSS.highlights;"
+            "  return { applied: applied, chapter: JSON.parse(clothbound.debug()).chapter, hasSpeaking: hl.has('cb-speaking') };"
+            "})()");
+        const QVariant speakRes = m_page->awaitPromise(m_bridge.get(), speakOkExpr, 10000, &ok);
+        QVERIFY(ok);
+        const QVariantMap sm = speakRes.toMap();
+        QCOMPARE(sm.value(QStringLiteral("applied")).toBool(), true);
+        QCOMPARE(sm.value(QStringLiteral("chapter")).toInt(), 1);
+        QCOMPARE(sm.value(QStringLiteral("hasSpeaking")).toBool(), true);
+
+        // 2. Cancelling narration while goToAndSpeak is queued leaves ZERO stale cb-speaking highlights.
+        const QString cancelExpr = QStringLiteral(
+            "(async function() {"
+            "  var p = clothbound.goToAndSpeak({ chapter: 0, offset: 0, instant: true }, 0, 0, 25, false, 1);"
+            "  clothbound.highlight('cb-speaking', []);"
+            "  var applied = await p;"
+            "  var f = document.querySelector('iframe.book-frame.shown') || document.getElementById('book');"
+            "  var hl = f.contentWindow.CSS.highlights;"
+            "  return { applied: applied, hasSpeaking: hl.has('cb-speaking') };"
+            "})()");
+        const QVariant cancelRes = m_page->awaitPromise(m_bridge.get(), cancelExpr, 10000, &ok);
+        QVERIFY(ok);
+        const QVariantMap cm = cancelRes.toMap();
+        QCOMPARE(cm.value(QStringLiteral("applied")).toBool(), false);
+        QCOMPARE(cm.value(QStringLiteral("hasSpeaking")).toBool(), false);
+
+        // 3. Dark -> Publisher Light inline style restoration in real Blink.
+        const QString restoreExpr = QStringLiteral(
+            "(async function() {"
+            "  await clothbound.goTo({ chapter: 0, offset: 0, instant: true });"
+            "  var f = document.querySelector('iframe.book-frame.shown') || document.getElementById('book');"
+            "  var doc = f.contentDocument;"
+            "  var p = doc.createElement('p');"
+            "  p.id = 'inline-restore';"
+            "  p.setAttribute('style', 'color: rgb(180, 20, 20); opacity: 0.4;');"
+            "  p.textContent = 'Inline contrast restore check.';"
+            "  doc.body.appendChild(p);"
+            "  var darkStyle = {"
+            "    theme: { bg: '#1E1D1B', fg: '#DCD5C8', muted: '#958D80', link: '#9DB8F2', accentInk: '#9DB8F2',"
+            "             selection: 'rgba(157,184,242,0.34)', speaking: 'rgba(157,184,242,0.30)',"
+            "             markYellow: '#5E4E22', markGreen: 'rgba(134,195,138,0.30)',"
+            "             markBlue: 'rgba(127,168,232,0.30)', markPink: 'rgba(227,154,182,0.32)', dark: true },"
+            "    font: 'Literata', fontScale: 1.0, fontWeight: 400, lineHeight: 1.5, paragraphSpacing: 0.0,"
+            "    margin: 0.08, measure: 32, justify: false, hyphenate: false, dropCap: false,"
+            "    layout: 'single', singleColumn: true, animate: false, reducedMotion: true, publisher: false,"
+            "    marginTop: 48, marginBottom: 48, radius: 6, listening: false"
+            "  };"
+            "  await clothbound.setStyle(darkStyle);"
+            "  var darkColor = doc.defaultView.getComputedStyle(p).color;"
+            "  var darkOpacity = parseFloat(doc.defaultView.getComputedStyle(p).opacity);"
+            "  var pubLight = Object.assign({}, darkStyle, {"
+            "    publisher: true,"
+            "    theme: Object.assign({}, darkStyle.theme, { bg: '#F6F1E7', fg: '#26221D', dark: false })"
+            "  });"
+            "  await clothbound.setStyle(pubLight);"
+            "  return {"
+            "    darkColor: darkColor,"
+            "    darkOpacity: darkOpacity,"
+            "    restoredColor: doc.defaultView.getComputedStyle(p).color,"
+            "    restoredOpacity: parseFloat(doc.defaultView.getComputedStyle(p).opacity)"
+            "  };"
+            "})()");
+        const QVariant restVar = m_page->awaitPromise(m_bridge.get(), restoreExpr, 10000, &ok);
+        QVERIFY(ok);
+        const QVariantMap rm = restVar.toMap();
+        QVERIFY2(!rm.contains(QStringLiteral("__error")), qPrintable(rm.value(QStringLiteral("__error")).toString()));
+        QCOMPARE(rm.value(QStringLiteral("darkColor")).toString(), QStringLiteral("rgb(220, 213, 200)"));
+        QVERIFY(rm.value(QStringLiteral("darkOpacity")).toDouble() >= 0.8);
+        QCOMPARE(rm.value(QStringLiteral("restoredColor")).toString(), QStringLiteral("rgb(180, 20, 20)"));
+        QVERIFY(qAbs(rm.value(QStringLiteral("restoredOpacity")).toDouble() - 0.4) < 0.05);
+    }
+
+    void testRealSurfaceBridgeSecurityAndSessionEnforcement() {
+        QTemporaryDir subDir;
+        QVERIFY(subDir.isValid());
+        Library lib(subDir.filePath(QStringLiteral("data")), subDir.filePath(QStringLiteral("cache")));
+        QVERIFY(lib.open());
+        const int id = lib.addBookFile(m_tempDir.filePath(QStringLiteral("adversarial.epub")));
+        QVERIFY(id > 0);
+        Reader realReader(&lib, m_scheme.get());
+        QVERIFY2(realReader.openBook(id), qPrintable(realReader.errorString()));
+        const qint64 sid = realReader.session();
+        QVERIFY(sid > 0);
+        QCOMPARE(realReader.chapter(), 0);
+
+        auto realChannel = std::make_unique<QWebChannel>();
+        realChannel->registerObject(QStringLiteral("bridge"), realReader.surfaceBridge());
+        auto realPage = std::make_unique<HeadlessReaderPage>(m_profile.get());
+        realPage->setWebChannel(realChannel.get());
+        realPage->setVisible(true);
+
+        QSignalSpy readySpy(&realReader, &Reader::surfaceReady);
+        realPage->load(QUrl(QStringLiteral("clothbound://local/app/reader.html")));
+        QTRY_VERIFY_WITH_TIMEOUT(readySpy.count() >= 1, 15000);
+
+        // Bind QWebChannel in Chromium and inspect the REAL SurfaceBridge object.
+        bool ok = false;
+        realPage->evalJs(
+            QStringLiteral(
+                "window.__sbInspect = null;"
+                "new QWebChannel(qt.webChannelTransport, function(ch) {"
+                "  var b = ch.objects.bridge;"
+                "  window.__sbRef = b;"
+                "  window.__sbInspect = {"
+                "    openBook: typeof b.openBook,"
+                "    formatBookCitation: typeof b.formatBookCitation,"
+                "    passageFrom: typeof b.passageFrom,"
+                "    copyText: typeof b.copyText,"
+                "    saveBookAppearance: typeof b.saveBookAppearance,"
+                "    speakableReady: typeof b.speakableReady,"
+                "    listenFrom: typeof b.listenFrom,"
+                "    relocated: typeof b.relocated,"
+                "    speakableReadyFor: typeof b.speakableReadyFor,"
+                "    listenFromSession: typeof b.listenFromSession"
+                "  };"
+                "});"),
+            10000, &ok);
+        QVERIFY(ok);
+
+        QVariantMap inspect;
+        QTRY_VERIFY_WITH_TIMEOUT(
+            [&]() {
+                bool evalOk = false;
+                const QVariant v = realPage->evalJs(QStringLiteral("window.__sbInspect"), 5000, &evalOk);
+                if (!evalOk || !v.isValid() || v.isNull())
+                    return false;
+                inspect = v.toMap();
+                return !inspect.isEmpty();
+            }(),
+            10000);
+
+        QCOMPARE(inspect.value(QStringLiteral("openBook")).toString(), QStringLiteral("undefined"));
+        QCOMPARE(inspect.value(QStringLiteral("formatBookCitation")).toString(), QStringLiteral("undefined"));
+        QCOMPARE(inspect.value(QStringLiteral("passageFrom")).toString(), QStringLiteral("undefined"));
+        QCOMPARE(inspect.value(QStringLiteral("copyText")).toString(), QStringLiteral("undefined"));
+        QCOMPARE(inspect.value(QStringLiteral("saveBookAppearance")).toString(), QStringLiteral("undefined"));
+        QCOMPARE(inspect.value(QStringLiteral("speakableReady")).toString(), QStringLiteral("undefined"));
+        QCOMPARE(inspect.value(QStringLiteral("listenFrom")).toString(), QStringLiteral("undefined"));
+        QCOMPARE(inspect.value(QStringLiteral("relocated")).toString(), QStringLiteral("function"));
+        QCOMPARE(inspect.value(QStringLiteral("speakableReadyFor")).toString(), QStringLiteral("function"));
+        QCOMPARE(inspect.value(QStringLiteral("listenFromSession")).toString(), QStringLiteral("function"));
+
+        // Sessionless & stale-session relocated calls over real QWebChannel MUST be dropped.
+        realPage->evalJs(
+            QStringLiteral(
+                "window.__sbRef.relocated({ chapter: 1, page: 0, pages: 1, offset: 5 });"
+                "window.__sbRef.relocated({ session: %1, chapter: 1, page: 0, pages: 1, offset: 5 });")
+                .arg(sid + 77),
+            5000, &ok);
+        QVERIFY(ok);
+        QTest::qWait(120);
+        QCOMPARE(realReader.chapter(), 0);
+
+        // Valid session with out-of-range chapter/page/offset MUST be accepted and clamped.
+        realPage->evalJs(
+            QStringLiteral("window.__sbRef.relocated({ session: %1, chapter: 999, page: 999, pages: 2, offset: -5 });")
+                .arg(sid),
+            5000, &ok);
+        QVERIFY(ok);
+        QTRY_COMPARE_WITH_TIMEOUT(realReader.chapter(), 1, 5000);
+        QCOMPARE(realReader.page(), 1);
+        QCOMPARE(realReader.pageStart(), 0);
+
+        realPage.reset();
+        realChannel.reset();
+        realReader.close();
     }
 
     void testCleanCloseTeardown() {

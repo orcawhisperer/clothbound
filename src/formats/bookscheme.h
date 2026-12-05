@@ -60,11 +60,15 @@ public:
     static const QMultiMap<QByteArray, QByteArray> &bookHeaders();
 
 private:
-    struct PendingDelivery {
+    struct PendingCallback {
         QPointer<QObject> guard;
         bool hasContext = false;
         std::shared_ptr<std::atomic_bool> cancelled;
+        QMetaObject::Connection destroyConn;
         std::function<void(ResolvedResource)> callback;
+    };
+    struct PendingDelivery {
+        quint64 id = 0;
         ResolvedResource result;
     };
 
@@ -78,7 +82,9 @@ private:
     QHash<QString, bool> m_wellFormed;
     QThreadPool m_pool;
     std::atomic_bool m_shuttingDown{false};
+    std::atomic<quint64> m_nextRequestId{0};
     std::mutex m_deliveryMutex;
+    QHash<quint64, PendingCallback> m_callbacks;
     std::vector<PendingDelivery> m_pendingDeliveries;
 };
 
@@ -107,5 +113,5 @@ public:
 private:
     BookScheme *m_scheme = nullptr;
     OfflineInterceptor *m_interceptor = nullptr;
-    QQuickWebEngineProfile *m_profile = nullptr;
+    QPointer<QQuickWebEngineProfile> m_profile;
 };
