@@ -1405,7 +1405,7 @@ bool setBookIntColumn(QSqlDatabase &db, int bookId, const char *column, qint64 v
 bool updateBookPosition(QSqlDatabase &db, int bookId, const QString &position, double progress, QString *errorOut) {
     QSqlQuery query(db);
     query.prepare(QStringLiteral("UPDATE books SET position = ?, progress = ? WHERE id = ?"));
-    query.addBindValue(position);
+    query.addBindValue(position.isNull() ? QStringLiteral("") : position);
     query.addBindValue(progress);
     query.addBindValue(bookId);
     return execChecked(query, errorOut);
