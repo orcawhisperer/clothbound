@@ -95,6 +95,7 @@ public:
     QString libraryDatabasePath() const;
     QString resolvedIndexPath() const;
     bool hasPassageVectors() const;
+    int readOnlyIndexOpenCount() const { return m_roIndexOpenCount; }
 
     // Book and collection accessors.
     QList<BookRecord> visibleRecords() const;
@@ -162,6 +163,13 @@ private:
         QHash<int, QString> titles;
     };
 
+    bool ensureReadOnlyIndexOpen(QSqlDatabase *dbOut) const;
+    void closeReadOnlyIndex() const;
+    QHash<int, QPair<qint64, QString>> readIndexedMapReadOnly() const;
+    QVariantList searchFtsReadOnly(const QString &query, int limit, int bookId) const;
+    QString readPassageFromIndexReadOnly(int bookId, int chapter, qint64 start, qint64 end) const;
+    QString readChapterBodyFromIndexReadOnly(int bookId, int chapter) const;
+
     QJsonObject listMarksReadOnly(int bookId, const QString &query, int limit, QString *errorOut) const;
 
     Library *m_library = nullptr;
@@ -181,6 +189,15 @@ private:
     mutable QList<ReadOnlyCollection> m_roCollections;
     mutable QHash<int, QString> m_roCollectionNames;
     mutable QHash<int, QSet<int>> m_roBookCollections;
+
+    // Persistent strictly read-only SQLite connection for index.sqlite (reused across
+    // FTS5 searches and passage extracts; auto-reopened if path or inode changes).
+    mutable QString m_roIndexConn;
+    mutable QString m_roIndexPath;
+    mutable bool m_roIndexOpen = false;
+    mutable quint64 m_roIndexDev = 0;
+    mutable quint64 m_roIndexIno = 0;
+    mutable int m_roIndexOpenCount = 0;
 
     mutable QHash<int, CachedChapterTitles> m_chapterTitleCache;
 };

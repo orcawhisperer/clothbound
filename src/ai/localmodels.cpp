@@ -11,8 +11,11 @@
 #include <QPointer>
 #include <QRegularExpression>
 #include <QSet>
+#include <memory>
 
 namespace {
+
+constexpr qsizetype kMaxProbeBodyBytes = 1024 * 1024;
 
 QString role(const Ai::Message &message) { return message.fromUser ? QStringLiteral("user") : QStringLiteral("assistant"); }
 
@@ -162,8 +165,8 @@ private:
                 m_reply->abort();
                 finish({Ai::Error::Server, QStringLiteral("The model server stream exceeded the frame size limit.")});
             }
-        } else if (type.contains("ndjson") || (m_kind == LocalModels::Ollama && !m_hasImage && m_requestStream)) {
-            // Ollama native /api/chat streams a JSON object per line.
+        } else if (type.contains("ndjson") || (m_kind == LocalModels::Ollama && m_requestStream)) {
+            // Ollama native /api/chat streams a JSON object per line (both text and vision).
             m_streamingNdjson = true;
             if (!appendBodyBounded(chunk))
                 return;
@@ -196,6 +199,9 @@ private:
         } else {
             const QJsonArray choices = json.value(QStringLiteral("choices")).toArray();
             const QJsonObject choice = choices.at(0).toObject();
+            const QJsonValue finishReason = choice.value(QStringLiteral("finish_reason"));
+            if (finishReason.isString() && !finishReason.toString().isEmpty())
+                m_streamDone = true;
             const QJsonObject part = choice.contains(QStringLiteral("delta")) ? choice.value(QStringLiteral("delta")).toObject()
                                                                                : choice.value(QStringLiteral("message")).toObject();
             delta = part.value(QStringLiteral("content")).toString();
@@ -293,7 +299,7 @@ private:
             const bool isSse = m_streamingSse || type.contains("event-stream");
             const bool isNdjson =
                 !isSse && (m_streamingNdjson || type.contains("ndjson") ||
-                           (m_kind == LocalModels::Ollama && !m_hasImage && m_requestStream));
+                           (m_kind == LocalModels::Ollama && m_requestStream));
             if (isSse) {
                 if (!tail.isEmpty()) {
                     for (const SseParser::Event &event : m_sse.feed(tail))
@@ -525,10 +531,12 @@ int LocalModels::parseContextWindow(Kind kind, const QJsonObject &json) {
             if (match.hasMatch())
                 paramCtx = match.captured(1).toInt();
         }
-        if (modelCtx > 0)
-            return modelCtx;
+        // Prefer explicit runtime `num_ctx` parameter over architectural max
+        // `model_info.*.context_length` so budgeting reflects Ollama's active limit.
         if (paramCtx > 0)
             return paramCtx;
+        if (modelCtx > 0)
+            return modelCtx;
         return json.value(QStringLiteral("context_length")).toInt();
     }
     if (kind == LlamaCpp) {
@@ -596,16 +604,34 @@ void LocalModels::queryContextWindow() {
     reply->setParent(this);
     m_contextReply = reply;
     const int generation = m_contextGeneration;
-    connect(reply, &QNetworkReply::finished, this, [this, reply, kind, generation] {
+    auto body = std::make_shared<QByteArray>();
+    auto overflowed = std::make_shared<bool>(false);
+    connect(reply, &QNetworkReply::readyRead, this, [this, reply, generation, body, overflowed] {
+        if (generation != m_contextGeneration || *overflowed)
+            return;
+        const QByteArray chunk = reply->readAll();
+        if (chunk.size() > kMaxProbeBodyBytes || body->size() > kMaxProbeBodyBytes - chunk.size()) {
+            *overflowed = true;
+            body->clear();
+            reply->abort();
+            return;
+        }
+        body->append(chunk);
+    });
+    connect(reply, &QNetworkReply::finished, this, [this, reply, kind, generation, body, overflowed] {
         reply->deleteLater();
         if (reply == m_contextReply)
             m_contextReply.clear();
-        if (generation != m_contextGeneration)
+        if (generation != m_contextGeneration || *overflowed)
             return;
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         if (reply->error() != QNetworkReply::NoError || status < 200 || status >= 300)
             return;
-        const int ctx = parseContextWindow(kind, QJsonDocument::fromJson(reply->readAll()).object());
+        const QByteArray tail = reply->readAll();
+        if (tail.size() > kMaxProbeBodyBytes || body->size() > kMaxProbeBodyBytes - tail.size())
+            return;
+        body->append(tail);
+        const int ctx = parseContextWindow(kind, QJsonDocument::fromJson(*body).object());
         if (ctx > 0)
             setContextWindow(ctx);
     });
@@ -627,8 +653,6 @@ QString LocalModels::kindName(Kind kind) {
         return QStringLiteral("llama.cpp");
     case LmStudio:
         return QStringLiteral("LM Studio");
-    case Mlx:
-        return QStringLiteral("MLX");
     case Vllm:
         return QStringLiteral("vLLM");
     case Generic:
@@ -638,11 +662,13 @@ QString LocalModels::kindName(Kind kind) {
 }
 
 QString LocalModels::kindId(Kind kind) {
-    static const char *ids[] = {"ollama", "llamacpp", "lmstudio", "mlx", "vllm", "generic"};
-    return QString::fromLatin1(ids[kind]);
+    static const char *ids[] = {"ollama", "llamacpp", "lmstudio", "vllm", "generic"};
+    const int idx = int(kind);
+    return (idx >= Ollama && idx <= Generic) ? QString::fromLatin1(ids[idx]) : QStringLiteral("generic");
 }
 
 LocalModels::Kind LocalModels::kindFromId(const QString &id) {
+    // Legacy/unknown IDs (including removed "mlx") map safely to Generic.
     for (int kind = Ollama; kind <= Generic; ++kind)
         if (kindId(Kind(kind)) == id)
             return Kind(kind);
@@ -687,12 +713,9 @@ QString LocalModels::visionUnsupportedMessage() {
 
 QJsonObject LocalModels::chatBody(Kind kind, const Ai::TextRequest &request, const QString &model, int contextLimit) {
     QJsonArray messages;
-    QString system = request.system;
+    const QString system = request.system;
     const bool schema = !request.schema.isEmpty();
     const bool hasImage = !request.imagePng.isEmpty();
-    if (schema && kind == Mlx)
-        system += QStringLiteral("\n\nAnswer with JSON only, matching this JSON schema:\n") +
-                  QString::fromUtf8(QJsonDocument(request.schema).toJson(QJsonDocument::Compact));
     if (!system.trimmed().isEmpty())
         messages.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("system")}, {QStringLiteral("content"), system.trimmed()}});
 
@@ -702,6 +725,36 @@ QJsonObject LocalModels::chatBody(Kind kind, const Ai::TextRequest &request, con
             if (request.messages[i].fromUser)
                 lastUserIdx = i;
     }
+
+    if (kind == Ollama) {
+        // Native Ollama /api/chat supports both text and multimodal vision (`images`: [base64])
+        // while honoring `options.num_ctx` (unlike /v1/chat/completions, which silently defaults to 4K).
+        const QString base64Image = hasImage ? QString::fromLatin1(request.imagePng.toBase64()) : QString();
+        for (qsizetype i = 0; i < request.messages.size(); ++i) {
+            const Ai::Message &message = request.messages[i];
+            QJsonObject msg{{QStringLiteral("role"), role(message)}, {QStringLiteral("content"), message.text}};
+            if (hasImage && i == lastUserIdx)
+                msg.insert(QStringLiteral("images"), QJsonArray{base64Image});
+            messages.append(msg);
+        }
+        if (hasImage && lastUserIdx < 0) {
+            messages.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
+                                        {QStringLiteral("content"), QString()},
+                                        {QStringLiteral("images"), QJsonArray{base64Image}}});
+        }
+        QJsonObject body{{QStringLiteral("model"), model}, {QStringLiteral("messages"), messages}, {QStringLiteral("stream"), request.stream}};
+        if (supportsOllamaThinking(model))
+            body.insert(QStringLiteral("think"), false);
+        body.insert(QStringLiteral("keep_alive"), QStringLiteral("15m"));
+        int numCtx = request.fast ? 8192 : 32768;
+        if (contextLimit > 0)
+            numCtx = qMin(numCtx, contextLimit);
+        body.insert(QStringLiteral("options"), QJsonObject{{QStringLiteral("num_ctx"), numCtx}});
+        if (schema)
+            body.insert(QStringLiteral("format"), request.schema);
+        return body;
+    }
+
     const auto imageUrlPart = [&request] {
         const QString mime = request.imageMimeType.trimmed().isEmpty()
                                  ? QStringLiteral("image/png")
@@ -731,27 +784,12 @@ QJsonObject LocalModels::chatBody(Kind kind, const Ai::TextRequest &request, con
     }
 
     QJsonObject body{{QStringLiteral("model"), model}, {QStringLiteral("messages"), messages}, {QStringLiteral("stream"), request.stream}};
-    if (kind == Ollama && !hasImage) {
-        // Ollama's own API: its OpenAI one can't set the context, which is
-        // 4K by default, too short for a chapter. Clamp to the model's reported
-        // context window when known so Ollama never silently truncates or OOMs.
-        if (supportsOllamaThinking(model))
-            body.insert(QStringLiteral("think"), false);
-        body.insert(QStringLiteral("keep_alive"), QStringLiteral("15m"));
-        int numCtx = request.fast ? 8192 : 32768;
-        if (contextLimit > 0)
-            numCtx = qMin(numCtx, contextLimit);
-        body.insert(QStringLiteral("options"), QJsonObject{{QStringLiteral("num_ctx"), numCtx}});
-        if (schema)
-            body.insert(QStringLiteral("format"), request.schema);
-        return body;
-    }
     if (request.stream)
         body.insert(QStringLiteral("stream_options"), QJsonObject{{QStringLiteral("include_usage"), true}});
     if (kind == LlamaCpp || kind == Vllm)
         // Answers, not thinking aloud first, for reasoning models (Qwen3).
         body.insert(QStringLiteral("chat_template_kwargs"), QJsonObject{{QStringLiteral("enable_thinking"), false}});
-    if (schema && kind != Mlx)
+    if (schema)
         body.insert(QStringLiteral("response_format"),
                     QJsonObject{{QStringLiteral("type"), QStringLiteral("json_schema")},
                                 {QStringLiteral("json_schema"), QJsonObject{{QStringLiteral("name"), QStringLiteral("answer")},
@@ -790,15 +828,29 @@ QString LocalModels::queryText(const QString &model, const QString &text) {
         return QStringLiteral("task: search result | query: ") + text;
     if (name.contains(QLatin1String("nomic")))
         return QStringLiteral("search_query: ") + text;
+    if (name.contains(QLatin1String("e5-")) || name.startsWith(QLatin1String("e5")))
+        return QStringLiteral("query: ") + text;
+    return text;
+}
+
+QString LocalModels::documentText(const QString &model, const QString &text) {
+    const QString name = model.toLower();
+    if (name.contains(QLatin1String("embeddinggemma")))
+        return QStringLiteral("title: none | text: ") + text;
+    if (name.contains(QLatin1String("nomic")))
+        return QStringLiteral("search_document: ") + text;
+    if (name.contains(QLatin1String("e5-")) || name.startsWith(QLatin1String("e5")))
+        return QStringLiteral("passage: ") + text;
+    // Qwen3-Embedding and symmetric models take raw passage text without a document prefix.
     return text;
 }
 
 Ai::Reply *LocalModels::generate(const Ai::TextRequest &request) {
     const bool hasImage = !request.imagePng.isEmpty();
-    // Use OpenAI-compatible /v1/chat/completions for multimodal image_url payloads
-    // (supported by Ollama vision models, LM Studio, llama.cpp, vLLM, and MLX).
+    // Ollama uses native /api/chat for both text and vision so `options.num_ctx`
+    // is always respected; other servers use OpenAI-compatible /v1/chat/completions.
     const QString path =
-        (m_server.kind == Ollama && !hasImage) ? QStringLiteral("/api/chat") : QStringLiteral("/v1/chat/completions");
+        (m_server.kind == Ollama) ? QStringLiteral("/api/chat") : QStringLiteral("/v1/chat/completions");
     return new ServerReply(send("POST", path, chatBody(m_server.kind, request, m_textModel, m_contextWindow)),
                            ServerReply::Chat, m_server.kind, m_textModel, request.feature, !request.schema.isEmpty(),
                            this, hasImage, request.stream);
@@ -807,7 +859,7 @@ Ai::Reply *LocalModels::generate(const Ai::TextRequest &request) {
 Ai::Reply *LocalModels::embed(const QStringList &texts, bool query) {
     QJsonArray input;
     for (const QString &text : texts)
-        input.append(query ? queryText(m_embeddingModel, text) : text);
+        input.append(query ? queryText(m_embeddingModel, text) : documentText(m_embeddingModel, text));
     const bool ollama = m_server.kind == Ollama;
     QJsonObject body{{QStringLiteral("model"), m_embeddingModel}, {QStringLiteral("input"), input}};
     if (ollama)
@@ -839,9 +891,11 @@ Ai::Reply *LocalModels::listVoices(const QString &language) {
 
 QList<QUrl> ServerFinder::usualPlaces() {
     QList<QUrl> places;
-    // Ollama, LM Studio, llama-server and MLX, vLLM, Kokoro-FastAPI.
-    for (int port : {11434, 1234, 8080, 8000, 8880})
+    // Ollama, LM Studio, llama-server, vLLM, Kokoro-FastAPI — probe IPv4 and IPv6 loopback.
+    for (int port : {11434, 1234, 8080, 8000, 8880}) {
         places.append(QUrl(QStringLiteral("http://127.0.0.1:%1").arg(port)));
+        places.append(QUrl(QStringLiteral("http://[::1]:%1").arg(port)));
+    }
     return places;
 }
 
@@ -874,8 +928,9 @@ void ServerFinder::cancel() {
 void ServerFinder::find(const QList<QUrl> &extra) {
     cancel();
     m_found.clear();
+    m_extraUrls.clear();
     // Deduplicate loopback aliases (localhost vs 127.0.0.1 on the same port/path)
-    // while preferring an explicit extra URL so it matches a saved localUrl.
+    // while keeping IPv6 [::1] distinct during probing so IPv6-only servers are found.
     auto endpointKey = [](const QUrl &u) {
         QString host = u.host().toLower();
         if (host == QLatin1String("localhost") || host == QLatin1String("localhost."))
@@ -894,6 +949,7 @@ void ServerFinder::find(const QList<QUrl> &extra) {
         if (!seen.contains(key)) {
             seen.insert(key);
             places.append(origin);
+            m_extraUrls.append(origin);
         }
     }
     for (const QUrl &origin : usualPlaces()) {
@@ -925,11 +981,35 @@ void ServerFinder::probe(const QUrl &origin, int generation) {
         request.setTransferTimeout(1500);
         QNetworkReply *reply = m_network.get(request);
         m_replies.append(reply);
-        connect(reply, &QNetworkReply::finished, this, [this, reply, then, generation] {
+        auto body = std::make_shared<QByteArray>();
+        auto overflowed = std::make_shared<bool>(false);
+        connect(reply, &QNetworkReply::readyRead, this, [this, reply, generation, body, overflowed] {
+            if (generation != m_generation || *overflowed)
+                return;
+            const QByteArray chunk = reply->readAll();
+            if (chunk.size() > kMaxProbeBodyBytes || body->size() > kMaxProbeBodyBytes - chunk.size()) {
+                *overflowed = true;
+                body->clear();
+                reply->abort();
+                return;
+            }
+            body->append(chunk);
+        });
+        connect(reply, &QNetworkReply::finished, this, [this, reply, then, generation, body, overflowed] {
             reply->deleteLater();
             if (generation != m_generation)
                 return;
-            then(reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt(), QJsonDocument::fromJson(reply->readAll()));
+            if (*overflowed) {
+                then(0, QJsonDocument{});
+                return;
+            }
+            const QByteArray tail = reply->readAll();
+            if (tail.size() > kMaxProbeBodyBytes || body->size() > kMaxProbeBodyBytes - tail.size()) {
+                then(0, QJsonDocument{});
+                return;
+            }
+            body->append(tail);
+            then(reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt(), QJsonDocument::fromJson(*body));
         });
     };
     const auto found = [this, origin, generation](LocalModels::Kind kind, const QStringList &models, int contextWindow = 0) {
@@ -991,19 +1071,11 @@ void ServerFinder::probe(const QUrl &origin, int generation) {
                     const QJsonArray data = models.object().value(QStringLiteral("data")).toArray();
                     const QJsonObject first = data.at(0).toObject();
                     const QString owner = first.value(QStringLiteral("owned_by")).toString();
-                    const QString firstId = first.value(QStringLiteral("id")).toString();
                     LocalModels::Kind kind = LocalModels::Generic;
                     if (llama || owner == QLatin1String("llamacpp"))
                         kind = LocalModels::LlamaCpp;
                     else if (owner == QLatin1String("vllm"))
                         kind = LocalModels::Vllm;
-                    else if (firstId.contains(QLatin1String("mlx"), Qt::CaseInsensitive) ||
-                             owner.contains(QLatin1String("mlx"), Qt::CaseInsensitive))
-                        kind = LocalModels::Mlx;
-#ifdef Q_OS_MACOS
-                    else if (origin.port() == 8080 && owner.isEmpty())
-                        kind = LocalModels::Mlx;
-#endif
                     found(kind, ids(models), llamaCtx);
                 });
             });
@@ -1016,6 +1088,42 @@ void ServerFinder::done(int generation) {
         return;
     if (--m_pending == 0) {
         m_replies.clear();
+        // If a dual-stack loopback server answered on both 127.0.0.1 and [::1] on the same
+        // port/path/kind, collapse duplicates (preferring explicitly requested URLs, then IPv4).
+        auto isExplicit = [this](const QUrl &u) { return m_extraUrls.contains(u); };
+        auto loopbackKey = [](const LocalModels::Server &s) -> QString {
+            if (!LocalModels::isLoopbackUrl(s.url))
+                return {};
+            const int port = s.url.port(s.url.scheme().toLower() == QLatin1String("https") ? 443 : 80);
+            return QStringLiteral("%1|%2|%3|%4")
+                .arg(int(s.kind))
+                .arg(s.url.scheme().toLower())
+                .arg(port)
+                .arg(s.url.path());
+        };
+        QHash<QString, qsizetype> seenLoopback;
+        QList<LocalModels::Server> deduped;
+        deduped.reserve(m_found.size());
+        for (const LocalModels::Server &s : std::as_const(m_found)) {
+            const QString key = loopbackKey(s);
+            if (key.isEmpty()) {
+                deduped.append(s);
+                continue;
+            }
+            const auto it = seenLoopback.constFind(key);
+            if (it == seenLoopback.cend()) {
+                seenLoopback.insert(key, deduped.size());
+                deduped.append(s);
+            } else {
+                const LocalModels::Server &prev = deduped[*it];
+                const bool sWins = (isExplicit(s.url) && !isExplicit(prev.url)) ||
+                                   (!isExplicit(prev.url) && s.url.host() == QLatin1String("127.0.0.1") &&
+                                    prev.url.host() != QLatin1String("127.0.0.1"));
+                if (sWins)
+                    deduped[*it] = s;
+            }
+        }
+        m_found = std::move(deduped);
         // The usual order of preference: Ollama, then the others as found.
         std::stable_sort(m_found.begin(), m_found.end(), [](const LocalModels::Server &a, const LocalModels::Server &b) {
             return int(a.kind) < int(b.kind);

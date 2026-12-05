@@ -170,7 +170,7 @@ Companion::Companion(AiServices *ai, Reader *reader, const QString &databaseConn
     });
 }
 
-Companion::~Companion() { stop(); }
+Companion::~Companion() { stopInternal(true); }
 
 void Companion::resetPeopleState() {
     m_people.clear();
@@ -547,7 +547,7 @@ QString Companion::placeTitle(int chapter) const {
     const QString title = m_reader->titleOfChapter(chapter);
     if (!title.isEmpty())
         return title;
-    if (m_reader->format() == QLatin1String("pdf")) {
+    if (m_reader->format().compare(QLatin1String("pdf"), Qt::CaseInsensitive) == 0) {
         const QString lbl = m_reader->pdfPageLabel(chapter);
         return tr("Page %1").arg(lbl.isEmpty() ? QString::number(chapter + 1) : lbl);
     }
@@ -677,7 +677,8 @@ qint64 Companion::wholeBookCharsEstimate() const {
         total += m_reader->charactersIn(i);
     if (total <= 0)
         total = qMax<qint64>(soFarCharsEstimate(),
-                             qint64(qMax(1, count)) * (m_reader->format() == QLatin1String("pdf") ? 2800 : 12000));
+                             qint64(qMax(1, count)) *
+                                 (m_reader->format().compare(QLatin1String("pdf"), Qt::CaseInsensitive) == 0 ? 2800 : 12000));
     return qMin<qint64>(cloudLimit, qMax<qint64>(0, total));
 }
 
@@ -742,6 +743,7 @@ void Companion::fail(const QString &problem, bool isConfig) {
     Q_ASSERT(QThread::currentThread() == thread());
     flushStreamedAnswer();
     rollbackPendingTurn();
+    m_asyncPostProcessing = false;
     m_problem = problem;
     m_problemIsConfig = isConfig;
     m_busy = false;
@@ -797,12 +799,15 @@ void Companion::resumePendingSetup() {
     executeAction(action);
 }
 
-void Companion::stop() {
+void Companion::stop() { stopInternal(false); }
+
+void Companion::stopInternal(bool silent) {
     Q_ASSERT(QThread::currentThread() == thread());
     ++m_generation;
     m_streamFlush.stop();
     m_streamDirty = false;
     m_streamNotifiedFirst = false;
+    m_asyncPostProcessing = false;
     m_requestChapter = -1;
     m_requestStart = -1;
     m_requestOffset = -1;
@@ -816,14 +821,34 @@ void Companion::stop() {
     if (m_reply) {
         QPointer<Ai::Reply> active = m_reply;
         m_reply.clear();
-        if (active)
+        if (active) {
+            if (silent)
+                active->disconnect(this);
             active->abort();
+        }
+    }
+    if (silent) {
+        // Never write SQLite or emit signals during ~Companion().
+        m_pendingUserTurn = false;
+        m_busy = false;
+        return;
     }
     rollbackPendingTurn();
     if (m_busy) {
         m_busy = false;
         emit changed();
     }
+}
+
+void Companion::finishRunSuccess() {
+    if (!m_problem.isEmpty())
+        return;
+    m_busy = false;
+    m_requestChapter = -1;
+    m_requestStart = -1;
+    m_requestOffset = -1;
+    emit answerChanged();
+    emit changed();
 }
 
 void Companion::commitAssistantTurn(int bookId, const QList<Citation> &sources, int turnChapter, qint64 turnOffset) {
@@ -953,15 +978,11 @@ void Companion::run(const QString &feature, const Ai::TextRequest &request, std:
             m_selectionWhereLocal = m_whereLocal;
             emit selectionChanged();
         }
+        m_asyncPostProcessing = false;
         if (done)
             done(reply);
-        if (m_problem.isEmpty()) {
-            m_busy = false;
-            m_requestChapter = -1;
-            m_requestOffset = -1;
-            emit answerChanged();
-            emit changed();
-        }
+        if (m_problem.isEmpty() && !m_asyncPostProcessing)
+            finishRunSuccess();
     });
 }
 
@@ -987,7 +1008,8 @@ void Companion::define(const QString &word, int chapter, qint64 offset) {
             end = selectionEnd + 400;
         } else if (m_reader && chapter == m_reader->chapter() && m_reader->pageEnd() > 0) {
             end = qMin<qint64>(selectionEnd + 400, qMax<qint64>(m_reader->pageEnd(), selectionEnd));
-        } else if (m_reader && m_reader->format() == QLatin1String("pdf") && chapter <= m_reader->chapter()) {
+        } else if (m_reader && m_reader->format().compare(QLatin1String("pdf"), Qt::CaseInsensitive) == 0 &&
+                   chapter <= m_reader->chapter()) {
             end = -1;
         }
         readSoFar(chapter, end, 2000, [this, wanted, generation](const QList<Chapter> &chapters) {
@@ -1131,11 +1153,15 @@ QVariantMap Companion::askEstimate() const {
     const double characters = double(contextChars) + historyChars + (hasPendingSnip() ? 4800.0 : 0.0);
     double cost = 0;
     if (cloud) {
-        if (Ai::TextModel *model = m_ai->textFor(QStringLiteral("ask"))) {
+        Ai::Provider *provider = m_ai->textProviderFor(QStringLiteral("ask"));
+        Ai::TextModel *model = provider ? provider->text() : nullptr;
+        if (provider && model) {
             Ai::Usage usage;
-            usage.inputTokens = qMax<qint64>(1, qint64(characters / 4));
+            usage.inputTokens = qMax<qint64>(1, qint64(characters) / 4);
             usage.outputTokens = 400;
-            cost = AiUsageLedger::cost(model->textModelName(false), usage, QDate::currentDate(), false);
+            usage.thoughtTokens = 400;
+            cost = AiUsageLedger::costForProvider(provider->id(), model->textModelName(false), usage,
+                                                  QDate::currentDate(), false);
         }
     }
     return {{QStringLiteral("where"), m_ai->whereFor(QStringLiteral("ask"))},
@@ -1416,10 +1442,31 @@ void Companion::ask(const QString &question) {
                         fail(tr("The model returned an empty answer. Try again."));
                         return;
                     }
-                    QList<Citation> finalSources = m_currentSources;
-                    if (finalSources.isEmpty())
-                        finalSources = BookContextReader::citationsForAnswer(chapters, format, m_answer, 3);
-                    commitAssistantTurn(bookId, finalSources, turnChapter, turnOffset);
+                    if (!m_currentSources.isEmpty()) {
+                        commitAssistantTurn(bookId, m_currentSources, turnChapter, turnOffset);
+                        return;
+                    }
+                    // Offload BM25/regex citation matching over whole-book chapters off the GUI thread.
+                    m_asyncPostProcessing = true;
+                    const QString answerCopy = m_answer;
+                    QPointer<Companion> self(this);
+                    (void)QtConcurrent::run(
+                        [self, bookId, format, chapters, answerCopy, turnChapter, turnOffset, generation] {
+                            const QList<Citation> finalSources =
+                                BookContextReader::citationsForAnswer(chapters, format, answerCopy, 3);
+                            if (QCoreApplication *app = QCoreApplication::instance()) {
+                                QMetaObject::invokeMethod(
+                                    app,
+                                    [self, bookId, finalSources, turnChapter, turnOffset, generation] {
+                                        if (!self || self->m_generation != generation)
+                                            return;
+                                        self->m_asyncPostProcessing = false;
+                                        self->commitAssistantTurn(bookId, finalSources, turnChapter, turnOffset);
+                                        self->finishRunSuccess();
+                                    },
+                                    Qt::QueuedConnection);
+                            }
+                        });
                 });
         };
         if (isCloud) {
@@ -1450,39 +1497,60 @@ void Companion::ask(const QString &question) {
             });
             return;
         }
-        // On this computer: the passages closest to the question, and the
-        // pages around the reader's place, budgeted to the local model's actual context window.
-        QList<PassageIndex::Passage> passages;
-        for (const Chapter &chapter : chapters)
-            passages += PassageIndex::split(chapter.index, chapter.text);
+        // On this computer: split chapters into passages off the GUI thread, then find the
+        // passages closest to the question and budget them to the local model's context window.
         QPointer<Companion> self(this);
-        const auto answer = [self, send, chapters, format, wholeBook, currentChapter,
-                             generation](const QList<PassageIndex::Hit> &hits, bool) {
-            if (!self || self->m_generation != generation)
+        auto cancel = std::make_shared<std::atomic_bool>(false);
+        m_readCancel = cancel;
+        (void)QtConcurrent::run([self, send, bookId, chapters, asked, format, wholeBook, currentChapter, cancel,
+                                 generation] {
+            QList<PassageIndex::Passage> passages;
+            for (const Chapter &chapter : chapters) {
+                if (cancel->load())
+                    return;
+                passages += PassageIndex::split(chapter.index, chapter.text);
+            }
+            if (cancel->load())
                 return;
-            const qint64 localBudget = self->localCharBudget(QStringLiteral("ask"), false, localLimit);
-            const auto built =
-                BookContextReader::buildLocalAskContext(hits, chapters, format, wholeBook, currentChapter, localBudget);
-            send(built.context, built.how, built.sources);
-        };
-        if (m_ai->embedder()) {
-            m_index.build(
-                bookId, passages,
-                [self, generation](double share) {
-                    if (self && self->m_generation == generation)
-                        self->setStatus(share > 0.0
-                                            ? tr("Getting to know the book… %1%").arg(qRound(share * 100))
-                                            : tr("Getting to know the book…"));
-                },
-                [self, bookId, passages, asked, answer, generation](const QString &) {
-                    if (!self || self->m_generation != generation)
-                        return;
-                    self->setStatus(tr("Finding the passages that matter…"));
-                    self->m_index.search(bookId, passages, asked, 8, answer);
-                });
-            return;
-        }
-        m_index.search(bookId, passages, asked, 8, answer);
+            if (QCoreApplication *app = QCoreApplication::instance()) {
+                QMetaObject::invokeMethod(
+                    app,
+                    [self, send, bookId, chapters, passages = std::move(passages), asked, format, wholeBook,
+                     currentChapter, generation] {
+                        if (!self || self->m_generation != generation)
+                            return;
+                        const auto answer = [self, send, chapters, format, wholeBook, currentChapter,
+                                             generation](const QList<PassageIndex::Hit> &hits, bool) {
+                            if (!self || self->m_generation != generation)
+                                return;
+                            const qint64 localBudget = self->localCharBudget(QStringLiteral("ask"), false, localLimit);
+                            const auto built = BookContextReader::buildLocalAskContext(
+                                hits, chapters, format, wholeBook, currentChapter, localBudget);
+                            send(built.context, built.how, built.sources);
+                        };
+                        if (self->m_ai->embedder()) {
+                            self->m_index.build(
+                                bookId, passages,
+                                [self, generation](double share) {
+                                    if (self && self->m_generation == generation)
+                                        self->setStatus(share > 0.0
+                                                            ? tr("Getting to know the book… %1%").arg(qRound(share * 100))
+                                                            : tr("Getting to know the book…"));
+                                },
+                                [self, bookId, passages, asked, answer, generation](const QString &) {
+                                    if (!self || self->m_generation != generation)
+                                        return;
+                                    self->setStatus(tr("Finding the passages that matter…"));
+                                    self->m_index.search(bookId, passages, asked, 8, answer);
+                                },
+                                /*pruneOtherChapters=*/wholeBook);
+                            return;
+                        }
+                        self->m_index.search(bookId, passages, asked, 8, answer);
+                    },
+                    Qt::QueuedConnection);
+            }
+        });
     };
 
     if (wholeBook)
@@ -1801,16 +1869,46 @@ void Companion::runWhosWho(bool forceRefresh) {
                                  : tr("Who's who couldn't be read from the model's answer. Try again."));
                     return;
                 }
-                m_people = BookContextReader::parseWhosWhoEntries(entriesVal.toArray(), chapters, format, isStudy);
-                m_peopleLoaded = true;
-                m_peopleChapter = cacheChapter;
-                m_peopleOffset = cacheOffset;
-                m_peopleKey = key;
-                m_peopleWhere = m_where;
-                m_peopleWhereLocal = m_whereLocal;
-                m_answer.clear();
-                m_store.saveWhosWhoSnapshot(bookId, m_readingMode, cacheChapter, cacheOffset,
-                                            wholeStudy ? 0 : pageStart, m_where, m_whereLocal, m_people);
+                // Offload first-appearance chapter/offset scanning across all chapters off the GUI thread.
+                m_asyncPostProcessing = true;
+                const QJsonArray entriesArr = entriesVal.toArray();
+                const QString whereSnap = m_where;
+                const bool whereLocalSnap = m_whereLocal;
+                const QString modeSnap = m_readingMode;
+                QPointer<Companion> self(this);
+                (void)QtConcurrent::run([self, bookId, chapter, pageEnd, pageStart, cacheChapter, cacheOffset, isStudy,
+                                         wholeStudy, format, chapters, key, entriesArr, whereSnap, whereLocalSnap,
+                                         modeSnap, generation] {
+                    const QVariantList people =
+                        BookContextReader::parseWhosWhoEntries(entriesArr, chapters, format, isStudy);
+                    if (QCoreApplication *app = QCoreApplication::instance()) {
+                        QMetaObject::invokeMethod(
+                            app,
+                            [self, bookId, chapter, pageEnd, pageStart, cacheChapter, cacheOffset, wholeStudy, key,
+                             people, whereSnap, whereLocalSnap, modeSnap, generation] {
+                                if (!self || self->m_generation != generation)
+                                    return;
+                                self->m_asyncPostProcessing = false;
+                                if (!wholeStudy && self->isAheadOfReader(chapter, pageEnd)) {
+                                    self->finishRunSuccess();
+                                    return;
+                                }
+                                self->m_people = people;
+                                self->m_peopleLoaded = true;
+                                self->m_peopleChapter = cacheChapter;
+                                self->m_peopleOffset = cacheOffset;
+                                self->m_peopleKey = key;
+                                self->m_peopleWhere = whereSnap;
+                                self->m_peopleWhereLocal = whereLocalSnap;
+                                self->m_answer.clear();
+                                self->m_store.saveWhosWhoSnapshot(bookId, modeSnap, cacheChapter, cacheOffset,
+                                                                  wholeStudy ? 0 : pageStart, whereSnap, whereLocalSnap,
+                                                                  self->m_people);
+                                self->finishRunSuccess();
+                            },
+                            Qt::QueuedConnection);
+                    }
+                });
             });
     };
 

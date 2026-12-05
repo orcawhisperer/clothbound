@@ -26,6 +26,7 @@ public:
     void setKey(const QString &key) override { m_key = key.trimmed(); }
     bool hasKey() const override { return !m_key.isEmpty(); }
     Ai::Reply *check() override;
+    Ai::Reply *checkKey(const QString &candidateKey) override;
 
     Ai::TextModel *text() override { return this; }
     Ai::SpeechSynthesizer *speech() override { return this; }
@@ -71,7 +72,8 @@ public:
     static QByteArray pcmFromWav(const QByteArray &wav, int *sampleRate = nullptr, bool strict = false);
 
 private:
-    QNetworkReply *send(const QByteArray &method, const QString &path, const QJsonObject &body = {});
+    QNetworkReply *send(const QByteArray &method, const QString &path, const QJsonObject &body = {},
+                        const QString &keyOverride = {});
 
     QNetworkAccessManager m_network;
     QString m_endpoint;

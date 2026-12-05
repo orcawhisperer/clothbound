@@ -1,7 +1,7 @@
 #include "ai/booksearch.h"
 
 #include "ai/aiservices.h"
-#include "ai/companion.h"
+#include "ai/bookcontextreader.h"
 #include "ai/passageindex.h"
 #include "formats/epubbook.h"
 #include "formats/pdfbook.h"
@@ -19,6 +19,8 @@
 #include <QStandardPaths>
 #include <QThread>
 #include <QThreadPool>
+#include <cstdint>
+#include <limits>
 
 namespace {
 QSettings searchSettings() {
@@ -42,29 +44,131 @@ bool isAbbreviationBeforeDot(const QString &text, qsizetype dotPos) {
     return abbrevs.contains(word);
 }
 
+inline bool isCjkUnspaced(QChar c) {
+    const QChar::Script s = c.script();
+    return s == QChar::Script_Han || s == QChar::Script_Hiragana || s == QChar::Script_Katakana;
+}
+
+inline QChar foldCanonicalBase(QChar c) {
+    // Korean Hangul syllables decompose canonically into Jamo (L+V+T), not
+    // base + diacritic; never strip vowels/codas from Hangul.
+    if (c.script() == QChar::Script_Hangul)
+        return c;
+    while (c.decompositionTag() == QChar::Canonical) {
+        const QString dec = c.decomposition();
+        if (dec.isEmpty())
+            break;
+        bool trailingMarksOnly = true;
+        for (qsizetype k = 1; k < dec.size(); ++k) {
+            if (dec[k].category() != QChar::Mark_NonSpacing) {
+                trailingMarksOnly = false;
+                break;
+            }
+        }
+        if (!trailingMarksOnly)
+            break;
+        c = dec.front();
+    }
+    return c;
+}
+
 QStringList queryTokens(const QString &query) {
-    static const QRegularExpression rx(QStringLiteral("[\\p{L}\\p{N}']{3,}"));
     static const QSet<QString> stops = {
-        QStringLiteral("the"), QStringLiteral("and"), QStringLiteral("that"), QStringLiteral("was"),
-        QStringLiteral("for"), QStringLiteral("with"), QStringLiteral("his"), QStringLiteral("her"),
-        QStringLiteral("had"), QStringLiteral("but"), QStringLiteral("not"), QStringLiteral("you"),
-        QStringLiteral("what"), QStringLiteral("who"), QStringLiteral("why"), QStringLiteral("how"),
-        QStringLiteral("this"), QStringLiteral("from"), QStringLiteral("they"), QStringLiteral("there"),
+        QStringLiteral("am"),   QStringLiteral("an"),   QStringLiteral("as"),    QStringLiteral("at"),
+        QStringLiteral("be"),   QStringLiteral("by"),   QStringLiteral("do"),    QStringLiteral("go"),
+        QStringLiteral("he"),   QStringLiteral("if"),   QStringLiteral("in"),    QStringLiteral("is"),
+        QStringLiteral("it"),   QStringLiteral("me"),   QStringLiteral("my"),    QStringLiteral("no"),
+        QStringLiteral("of"),   QStringLiteral("on"),   QStringLiteral("or"),    QStringLiteral("so"),
+        QStringLiteral("to"),   QStringLiteral("up"),   QStringLiteral("us"),    QStringLiteral("we"),
+        QStringLiteral("the"),  QStringLiteral("and"),  QStringLiteral("that"),  QStringLiteral("was"),
+        QStringLiteral("for"),  QStringLiteral("with"), QStringLiteral("his"),   QStringLiteral("her"),
+        QStringLiteral("had"),  QStringLiteral("but"),  QStringLiteral("not"),   QStringLiteral("you"),
+        QStringLiteral("what"), QStringLiteral("who"),  QStringLiteral("why"),   QStringLiteral("how"),
+        QStringLiteral("this"), QStringLiteral("from"), QStringLiteral("they"),  QStringLiteral("there"),
         QStringLiteral("were"), QStringLiteral("have"), QStringLiteral("about"), QStringLiteral("where"),
     };
+    const QString folded = BookSearch::fold(query);
     QStringList out;
-    auto it = rx.globalMatch(query.toLower());
-    while (it.hasNext()) {
-        const QString token = it.next().captured();
-        if (!stops.contains(token) && !out.contains(token))
-            out.append(token);
+    QString current;
+    QString cjkRun;
+    auto addTok = [&](const QString &tok, bool allowSingle) {
+        if (tok.isEmpty())
+            return;
+        if (!allowSingle && tok.size() < 2)
+            return;
+        if (!stops.contains(tok) && !out.contains(tok))
+            out.append(tok);
+    };
+    auto flushWord = [&] {
+        while (!current.isEmpty() && current.front() == QLatin1Char('\''))
+            current.remove(0, 1);
+        while (!current.isEmpty() && current.back() == QLatin1Char('\''))
+            current.chop(1);
+        if (!current.isEmpty()) {
+            const bool singleHangul = (current.size() == 1 && current.front().script() == QChar::Script_Hangul);
+            addTok(current, singleHangul);
+        }
+        current.clear();
+    };
+    auto flushCjk = [&] {
+        if (cjkRun.isEmpty())
+            return;
+        if (cjkRun.size() == 1) {
+            addTok(cjkRun, true);
+        } else {
+            addTok(cjkRun, true);
+            for (qsizetype j = 0; j + 1 < cjkRun.size(); ++j)
+                addTok(cjkRun.mid(j, 2), true);
+            for (qsizetype j = 0; j < cjkRun.size(); ++j)
+                addTok(cjkRun.mid(j, 1), true);
+        }
+        cjkRun.clear();
+    };
+    for (qsizetype i = 0; i < folded.size(); ++i) {
+        const QChar c = folded[i];
+        if (c.category() == QChar::Mark_NonSpacing)
+            continue;
+        if (isCjkUnspaced(c)) {
+            flushWord();
+            cjkRun.append(c);
+            continue;
+        }
+        flushCjk();
+        if (c.isLetterOrNumber() || c == QLatin1Char('\''))
+            current.append(c);
+        else
+            flushWord();
     }
+    flushWord();
+    flushCjk();
     return out;
 }
+
+bool containsWordMatch(const QString &foldedSlice, const QString &token) {
+    if (token.isEmpty() || foldedSlice.isEmpty())
+        return false;
+    // Unspaced CJK (Han/Hiragana/Katakana) matches anywhere in the sentence.
+    if (isCjkUnspaced(token.front()))
+        return foldedSlice.contains(token);
+    const bool isHangul = (token.front().script() == QChar::Script_Hangul);
+    auto isWordChar = [](QChar c) { return c.isLetterOrNumber(); };
+    qsizetype pos = foldedSlice.indexOf(token);
+    while (pos >= 0) {
+        const bool leftOk = (pos == 0 || !isWordChar(foldedSlice[pos - 1]));
+        const qsizetype end = pos + token.size();
+        // Hangul attaches postpositional particles directly to nouns, so require left boundary.
+        const bool rightOk = isHangul || (end >= foldedSlice.size() || !isWordChar(foldedSlice[end]));
+        if (leftOk && rightOk)
+            return true;
+        pos = foldedSlice.indexOf(token, pos + 1);
+    }
+    return false;
+}
+
 struct Normalized {
     QString text;
-    QList<qint64> starts;
-    QList<qint64> ends;
+    QList<uint32_t> starts;
+    QList<uint32_t> ends;
 };
 
 // Normalizes chapter or query text for matching while keeping exact UTF-16
@@ -77,10 +181,13 @@ Normalized normalizeText(const QString &raw) {
     out.text.reserve(raw.size());
     out.starts.reserve(raw.size());
     out.ends.reserve(raw.size());
-    auto emitChar = [&](QChar ch, qint64 start, qint64 end) {
+    auto clampU32 = [](qsizetype v) -> uint32_t {
+        return uint32_t(qBound<qsizetype>(0, v, qsizetype(std::numeric_limits<uint32_t>::max())));
+    };
+    auto emitChar = [&](QChar ch, qsizetype start, qsizetype end) {
         out.text.append(ch);
-        out.starts.append(start);
-        out.ends.append(end);
+        out.starts.append(clampU32(start));
+        out.ends.append(clampU32(end));
     };
     const qsizetype n = raw.size();
     for (qsizetype i = 0; i < n; ++i) {
@@ -97,14 +204,14 @@ Normalized normalizeText(const QString &raw) {
             continue;
         if (c.category() == QChar::Mark_NonSpacing) {
             if (!out.ends.isEmpty())
-                out.ends.back() = i + 1;
+                out.ends.back() = clampU32(i + 1);
             continue;
         }
         if (c.isSpace()) {
             if (out.text.isEmpty() || out.text.back() != QLatin1Char(' '))
                 emitChar(QLatin1Char(' '), i, i + 1);
             else
-                out.ends.back() = i + 1;
+                out.ends.back() = clampU32(i + 1);
             continue;
         }
         switch (c.unicode()) {
@@ -116,8 +223,7 @@ Normalized normalizeText(const QString &raw) {
         case 0x00DF: emitChar('s', i, i + 1); emitChar('s', i, i + 1); continue;
         default: break;
         }
-        while (c.decompositionTag() == QChar::Canonical && !c.decomposition().isEmpty())
-            c = c.decomposition().front();
+        c = foldCanonicalBase(c);
         switch (c.unicode()) {
         case 0x2018: case 0x2019: case 0x201B: case 0x2032:
             c = '\'';
@@ -144,8 +250,8 @@ QList<QPair<qint64, qint64>> matchNormalized(const Normalized &haystack, const Q
         return found;
     qsizetype at = haystack.text.indexOf(needle);
     while (at >= 0 && found.size() < limit) {
-        const qint64 start = haystack.starts[at];
-        const qint64 end = haystack.ends[at + needle.size() - 1];
+        const qint64 start = qint64(haystack.starts[at]);
+        const qint64 end = qint64(haystack.ends[at + needle.size() - 1]);
         found.append({start, end});
         at = haystack.text.indexOf(needle, at + needle.size());
     }
@@ -251,10 +357,8 @@ QString BookSearch::fold(const QString &text) {
             folded[i] = ' ';
             continue;
         }
-        // "é" is "e" and a mark: the letter alone (and again, for letters
-        // with more than one mark).
-        while (c.decompositionTag() == QChar::Canonical && !c.decomposition().isEmpty())
-            c = c.decomposition().front();
+        // "é" is "e" and a mark: the letter alone (skipping Korean Hangul syllables).
+        c = foldCanonicalBase(c);
         switch (c.unicode()) {
         case 0x2018: case 0x2019: case 0x201B: case 0x2032:
             c = '\'';
@@ -375,7 +479,7 @@ void BookSearch::find(const QString &query) {
 
     auto cancel = std::make_shared<std::atomic_bool>(false);
     m_cancel = cancel;
-    const bool pdf = readerFormat() == QStringLiteral("pdf");
+    const bool pdf = readerFormat().compare(QLatin1String("pdf"), Qt::CaseInsensitive) == 0;
     if (!m_cache || m_cache->path != path || m_cache->pdf != pdf) {
         m_cache = std::make_shared<BookCache>();
         m_cache->path = path;
@@ -583,10 +687,11 @@ QPair<qint64, qint64> BookSearch::sentenceSpan(const QString &chapterText, qint6
     int bestMatches = 0;
     if (!tokens.isEmpty()) {
         for (qsizetype i = 0; i < sentences.size(); ++i) {
-            const QString slice = chapterText.mid(sentences[i].first, sentences[i].second - sentences[i].first).toLower();
+            const QString slice =
+                BookSearch::fold(chapterText.mid(sentences[i].first, sentences[i].second - sentences[i].first));
             int hits = 0;
             for (const QString &tok : tokens)
-                if (slice.contains(tok))
+                if (containsWordMatch(slice, tok))
                     ++hits;
             if (hits > bestMatches) {
                 bestMatches = hits;
@@ -726,17 +831,18 @@ void BookSearch::findByMeaning(const QString &query) {
     auto cancel = std::make_shared<std::atomic_bool>(false);
     m_cancel = cancel;
     QPointer<BookSearch> self(this);
-    QThreadPool::globalInstance()->start([self, cancel, path, format, run, wanted, bookId, limitChapter, limitOffset] {
+    QThreadPool::globalInstance()->start(
+        [self, cancel, path, format, run, wanted, bookId, spoilerFree, limitChapter, limitOffset] {
         if (*cancel)
             return;
         // Either the whole book, or strictly up to the reader's current place when spoiler shield is on.
-        const QList<Companion::Chapter> chapters =
-            Companion::textUpTo(path, format, limitChapter, limitOffset, -1, cancel);
+        const QList<BookContextReader::Chapter> chapters =
+            BookContextReader::textUpTo(path, format, limitChapter, limitOffset, -1, cancel);
         if (*cancel)
             return;
         QList<PassageIndex::Passage> passages;
         QHash<int, QString> texts;
-        for (const Companion::Chapter &chapter : chapters) {
+        for (const BookContextReader::Chapter &chapter : chapters) {
             passages += PassageIndex::split(chapter.index, chapter.text);
             texts.insert(chapter.index, chapter.text);
         }
@@ -744,7 +850,7 @@ void BookSearch::findByMeaning(const QString &query) {
             return;
         QMetaObject::invokeMethod(
             qApp,
-            [self, cancel, passages, texts, run, wanted, bookId] {
+            [self, cancel, passages, texts, run, wanted, bookId, spoilerFree] {
                 if (!self || *cancel || run != self->m_meaningRun)
                     return;
                 const auto search = [self, cancel, run, wanted, bookId, passages, texts] {
@@ -772,7 +878,7 @@ void BookSearch::findByMeaning(const QString &query) {
                             emit self->currentChanged();
                         });
                 };
-                if (self->m_index->indexed(bookId) >= passages.size()) {
+                if (self->m_index->hasAllPassages(bookId, passages)) {
                     search();
                     return;
                 }
@@ -796,7 +902,8 @@ void BookSearch::findByMeaning(const QString &query) {
                             return;
                         }
                         search();
-                    });
+                    },
+                    !spoilerFree);
             },
             Qt::QueuedConnection);
     });

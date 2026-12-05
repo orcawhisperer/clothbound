@@ -17,18 +17,20 @@ public:
 
     // The events completed by this chunk; partial ones wait for the next.
     QList<Event> feed(const QByteArray &chunk);
-    // Whatever is left when the stream ends.
+    // Finalizes stream state at EOF: per WHATWG HTML §9.2.6, unterminated
+    // trailing frames without a blank line are discarded rather than dispatched.
     QList<Event> finish();
     bool overflowed() const { return m_overflowed; }
 
 private:
     void appendNormalized(const QByteArray &bytes);
-    QList<Event> takeEvents(bool all);
+    QList<Event> takeEvents();
 
     QByteArray m_buffer;
     QByteArray m_bomPending;
     qsizetype m_pos = 0;
+    qsizetype m_scanPos = 0;
     bool m_bomChecked = false;
-    bool m_pendingCr = false;
+    bool m_skipNextLf = false;
     bool m_overflowed = false;
 };

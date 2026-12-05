@@ -44,6 +44,7 @@ class AiServices : public QObject {
     Q_PROPERTY(QString preset READ preset WRITE setPreset NOTIFY routingChanged)
     Q_PROPERTY(bool hasLocal READ hasLocal NOTIFY routingChanged)
     Q_PROPERTY(bool localIsLoopback READ localIsLoopback NOTIFY routingChanged)
+    Q_PROPERTY(bool localAllowLan READ localAllowLan WRITE setLocalAllowLan NOTIFY routingChanged)
     Q_PROPERTY(QString localName READ localName NOTIFY routingChanged)
     Q_PROPERTY(QString localUrl READ localUrl NOTIFY routingChanged)
     Q_PROPERTY(QString localTextModel READ localTextModel NOTIFY routingChanged)
@@ -61,6 +62,7 @@ class AiServices : public QObject {
 public:
     // The key is read from `keys` before this returns, as commands need it.
     AiServices(Ai::Provider *provider, KeyStore *keys, const QString &databaseConnection, QObject *parent = nullptr);
+    ~AiServices() override;
 
     // The window's way: the key arrives from `keys` when they answer, which
     // a keyring starting up (or waiting to be unlocked) can take a while to.
@@ -113,6 +115,8 @@ public:
     void setPreset(const QString &preset);
     bool hasLocal() const;
     bool localIsLoopback() const;
+    bool localAllowLan() const { return m_localAllowLan; }
+    void setLocalAllowLan(bool allow);
     QString localName() const;
     QString localUrl() const;
     QString localTextModel() const;
@@ -204,6 +208,8 @@ private:
     bool m_fromEnvironment = false;
     // The key as the keyring has it, to go back to when a new one fails.
     QString m_savedKey;
+    // The currently verified active key (kept in sync even when keyring storage fails).
+    QString m_activeKey;
     // A key typed or forgotten here outranks a lookup still under way.
     bool m_keyChangedHere = false;
     int m_keyGeneration = 0;
@@ -219,5 +225,7 @@ private:
     mutable qint64 m_spentDataVersion = -1;
     mutable qint64 m_spentLocalVersion = -1;
     QString m_preset;
+    bool m_localAllowLan = false;
     QHash<QString, QString> m_overrides;
+    bool localAllowedInStrictLocalMode() const;
 };

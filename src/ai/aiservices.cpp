@@ -25,6 +25,7 @@ AiServices::AiServices(Ai::Provider *provider, KeyStore *keys, const QString &da
     Q_ASSERT(m_budget >= 0.0 && std::isfinite(m_budget));
     m_unlimitedBudget = s.value(QStringLiteral("ai/unlimitedBudget"), false).toBool();
     m_preset = s.value(QStringLiteral("ai/preset")).toString();
+    m_localAllowLan = s.value(QStringLiteral("local/allowLan"), false).toBool();
     s.beginGroup(QStringLiteral("ai/route"));
     for (const QString &feature : s.childKeys()) {
         const QString route = s.value(feature).toString();
@@ -35,13 +36,34 @@ AiServices::AiServices(Ai::Provider *provider, KeyStore *keys, const QString &da
     // A key in the environment wins, so scripts and agents can bring their own.
     const QByteArray environment = qgetenv("GEMINI_API_KEY");
     if (provider->id() == QStringLiteral("gemini") && !environment.trimmed().isEmpty()) {
-        provider->setKey(QString::fromUtf8(environment));
+        m_activeKey = QString::fromUtf8(environment).trimmed();
+        provider->setKey(m_activeKey);
         m_fromEnvironment = true;
     } else if (keys) {
-        m_savedKey = keys->load(provider->id());
+        m_savedKey = keys->load(provider->id()).trimmed();
+        m_activeKey = m_savedKey;
         provider->setKey(m_savedKey);
     }
     m_status = provider->hasKey() ? tr("Ready") : tr("No key yet");
+}
+
+AiServices::~AiServices() {
+    ++m_keyGeneration;
+    ++m_localTestGen;
+    if (m_keyCheckReply) {
+        m_keyCheckReply->disconnect(this);
+        m_keyCheckReply->abort();
+        m_keyCheckReply->deleteLater();
+        m_keyCheckReply.clear();
+    }
+    if (m_localTestReply) {
+        m_localTestReply->disconnect(this);
+        m_localTestReply->abort();
+        m_localTestReply->deleteLater();
+        m_localTestReply.clear();
+    }
+    if (m_finder)
+        m_finder->disconnect(this);
 }
 
 void AiServices::lookUpKeyIn(KeyStore *keys) {
@@ -55,7 +77,8 @@ void AiServices::lookUpKeyIn(KeyStore *keys) {
         watcher->deleteLater();
         if (m_keyChangedHere)
             return;
-        m_savedKey = watcher->result();
+        m_savedKey = watcher->result().trimmed();
+        m_activeKey = m_savedKey;
         m_provider->setKey(m_savedKey);
         m_status = m_provider->hasKey() ? tr("Ready") : tr("No key yet");
         emit changed();
@@ -72,7 +95,8 @@ QString AiServices::keyLocation() const {
 QString AiServices::maskedKey() const {
     if (!hasKey())
         return {};
-    const QString key = m_fromEnvironment ? QString::fromUtf8(qgetenv("GEMINI_API_KEY")).trimmed() : m_savedKey.trimmed();
+    const QString key = m_fromEnvironment ? QString::fromUtf8(qgetenv("GEMINI_API_KEY")).trimmed()
+                                          : (!m_activeKey.isEmpty() ? m_activeKey.trimmed() : m_savedKey.trimmed());
     if (key.size() < 12)
         return QStringLiteral("••••••••");
     return key.left(4) + QStringLiteral("••••") + key.right(4);
@@ -154,27 +178,33 @@ void AiServices::setKey(const QString &key) {
     const QString trimmed = key.trimmed();
     if (trimmed.isEmpty())
         return;
-    if (m_keyCheckReply)
-        m_keyCheckReply->abort();
+    // Bump generation BEFORE aborting any previous check reply so synchronous
+    // abort->finished callbacks see the stale generation and exit immediately.
     const int generation = ++m_keyGeneration;
-    m_provider->setKey(trimmed);
+    if (m_keyCheckReply) {
+        QPointer<Ai::Reply> oldReply = m_keyCheckReply;
+        m_keyCheckReply.clear();
+        oldReply->abort();
+    }
     m_keyChangedHere = true;
     m_checking = true;
     m_checkFailed = false;
     m_status = tr("Checking the key…");
     emit changed();
-    Ai::Reply *reply = m_provider->check();
+    // Stage the candidate key via checkKey() without mutating m_provider's active key
+    // until validation succeeds, so concurrent requests keep using the verified key.
+    Ai::Reply *reply = m_provider->checkKey(trimmed);
     m_keyCheckReply = reply;
     connect(reply, &Ai::Reply::finished, this, [this, reply, trimmed, generation] {
         reply->deleteLater();
         if (generation != m_keyGeneration)
             return;
+        m_keyCheckReply.clear();
         if (reply->error()) {
             m_checking = false;
             m_checkFailed = true;
-            // A key that doesn't work isn't kept, and the one before stays.
-            m_provider->setKey(m_fromEnvironment ? QString::fromUtf8(qgetenv("GEMINI_API_KEY")) : m_savedKey);
-            m_connected = false;
+            if (!m_provider->hasKey())
+                m_connected = false;
             m_status = describe(reply->error().kind, reply->error().message);
             emit changed();
             emit keyChecked(false, m_status);
@@ -183,6 +213,8 @@ void AiServices::setKey(const QString &key) {
         auto finish = [this, trimmed](bool saved, const QString &problem) {
             m_checking = false;
             m_checkFailed = false;
+            m_activeKey = trimmed;
+            m_provider->setKey(trimmed);
             if (saved)
                 m_savedKey = trimmed;
             m_fromEnvironment = false;
@@ -210,13 +242,17 @@ void AiServices::setKey(const QString &key) {
 void AiServices::forgetKey() {
     Q_ASSERT(QThread::currentThread() == thread());
     ++m_keyGeneration;
-    if (m_keyCheckReply)
-        m_keyCheckReply->abort();
+    if (m_keyCheckReply) {
+        QPointer<Ai::Reply> oldReply = m_keyCheckReply;
+        m_keyCheckReply.clear();
+        oldReply->abort();
+    }
     m_checking = false;
     m_checkFailed = false;
     if (m_keys)
         (void)m_keys->removeLater(m_provider->id());
     m_savedKey.clear();
+    m_activeKey.clear();
     m_keyChangedHere = true;
     m_provider->setKey({});
     m_fromEnvironment = false;
@@ -455,6 +491,17 @@ void AiServices::setOverride(const QString &feature, const QString &route) {
 
 bool AiServices::hasLocal() const { return m_localModels && m_localModels->text(); }
 bool AiServices::localIsLoopback() const { return m_localModels && m_localModels->isLocal(); }
+bool AiServices::localAllowedInStrictLocalMode() const { return localIsLoopback() || m_localAllowLan; }
+
+void AiServices::setLocalAllowLan(bool allow) {
+    Q_ASSERT(QThread::currentThread() == thread());
+    if (allow == m_localAllowLan)
+        return;
+    m_localAllowLan = allow;
+    settings().setValue(QStringLiteral("local/allowLan"), allow);
+    emit routingChanged();
+    emit changed();
+}
 QString AiServices::localName() const { return m_localModels && m_localModels->isConfigured() ? m_localModels->name() : QString(); }
 QString AiServices::localUrl() const {
     return m_localModels && m_localModels->isConfigured() ? m_localModels->server().url.toString() : QString();
@@ -522,9 +569,10 @@ QString AiServices::routeFor(const QString &feature) const {
     }
     const bool cloud = m_provider->hasKey() && m_provider->text();
     const bool local = hasLocal();
+    const bool strictLocalPreset = (mode == QLatin1String("local"));
     QString wanted = overrideRoute;
     if (wanted.isEmpty()) {
-        if (mode == QLatin1String("local"))
+        if (strictLocalPreset)
             wanted = QStringLiteral("local");
         else if (mode == QLatin1String("hybrid"))
             wanted = isCareful(feature) ? QStringLiteral("cloud") : QStringLiteral("local");
@@ -532,8 +580,14 @@ QString AiServices::routeFor(const QString &feature) const {
             wanted = QStringLiteral("cloud");
     }
     // An explicit "local" choice (preset or per-feature override) never falls back to the cloud.
-    if (wanted == QLatin1String("local") && (overrideRoute == QLatin1String("local") || mode == QLatin1String("local")))
-        return local ? wanted : QString();
+    // Strict "local" ("This computer") preset also enforces loopback unless local/allowLan is enabled.
+    if (wanted == QLatin1String("local") && (overrideRoute == QLatin1String("local") || strictLocalPreset)) {
+        if (!local)
+            return {};
+        if (strictLocalPreset && !localAllowedInStrictLocalMode())
+            return {};
+        return wanted;
+    }
     if (wanted == QLatin1String("local"))
         return local ? wanted : (cloud ? QStringLiteral("cloud") : QString());
     return cloud ? wanted : (local ? QStringLiteral("local") : QString());
@@ -556,9 +610,16 @@ Ai::Provider *AiServices::embedderProvider() const {
     const bool cloud = m_provider->hasKey() && m_provider->embedder();
     const QString overrideRoute = overrideFor(QStringLiteral("search"));
     const QString mode = preset();
+    const bool strictLocalPreset = (mode == QLatin1String("local"));
     // Explicit "local" (preset or override) never sends book text to the cloud.
-    if (overrideRoute == QLatin1String("local") || (mode == QLatin1String("local") && overrideRoute.isEmpty()))
-        return local ? m_localModels : nullptr;
+    // Strict "local" preset enforces loopback unless local/allowLan is explicitly opted in.
+    if (overrideRoute == QLatin1String("local") || (strictLocalPreset && overrideRoute.isEmpty())) {
+        if (!local)
+            return nullptr;
+        if (strictLocalPreset && !localAllowedInStrictLocalMode())
+            return nullptr;
+        return m_localModels;
+    }
     if (overrideRoute == QLatin1String("cloud"))
         return cloud ? m_provider : (local ? m_localModels : nullptr);
     if (local && (mode == QLatin1String("hybrid") || !cloud))
@@ -579,8 +640,13 @@ QString AiServices::whereFor(const QString &feature) const {
         return tr("Sent to %1").arg(m_provider->name());
     }
     Ai::Provider *provider = feature == QLatin1String("search") ? embedderProvider() : textProviderFor(feature);
-    if (!provider)
+    if (!provider) {
+        if (preset() == QLatin1String("local") && m_localModels && m_localModels->isConfigured() &&
+            !localAllowedInStrictLocalMode()) {
+            return tr("Blocked in This computer mode (%1 is not on this computer).").arg(m_localModels->server().url.host());
+        }
         return tr("Not available: add a Gemini key or a local model.");
+    }
     if (provider->isLocal())
         return tr("On this computer, with %1").arg(provider->name());
     if (provider == m_localModels)
@@ -661,9 +727,14 @@ void AiServices::testLocal() {
     Q_ASSERT(QThread::currentThread() == thread());
     if (!m_localModels || !m_localModels->isConfigured())
         return;
-    if (m_localTestReply)
-        m_localTestReply->abort();
+    // Increment generation BEFORE aborting any previous check reply so a synchronous
+    // finished callback cannot clobber the new test state.
     const int gen = ++m_localTestGen;
+    if (m_localTestReply) {
+        QPointer<Ai::Reply> oldReply = m_localTestReply;
+        m_localTestReply.clear();
+        oldReply->abort();
+    }
     m_testingLocal = true;
     m_localError.clear();
     m_localTestResult.clear();
@@ -760,7 +831,12 @@ Ai::Provider *AiServices::providerFor(const QString &voice) const {
 Ai::SpeechSynthesizer *AiServices::speechFor(const QString &voice) const {
     if (isBuiltinVoice(voice))
         return m_local ? m_local->speech() : nullptr;
-    if (isStudioVoice(voice))
-        return m_localModels ? m_localModels->speech() : nullptr;
+    if (isStudioVoice(voice)) {
+        if (!m_localModels)
+            return nullptr;
+        if (preset() == QLatin1String("local") && !localAllowedInStrictLocalMode())
+            return nullptr;
+        return m_localModels->speech();
+    }
     return speech();
 }

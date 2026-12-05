@@ -8,6 +8,7 @@
 
 #include <QByteArray>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -28,6 +29,7 @@
 #include <limits>
 #include <random>
 #include <sys/stat.h>
+#include <vector>
 
 namespace {
 
@@ -291,9 +293,12 @@ private slots:
                                     .arg(q8ByBook.value(r + 1), 0, 'f', 6)
                                     .arg(err, 0, 'f', 6)));
         }
-        // Self-match exact 1.0, antipodal exact -1.0.
-        QVERIFY2(std::abs(q8ByBook.value(1) - 1.0) < 1e-6, qPrintable(QString::number(q8ByBook.value(1))));
-        QVERIFY2(std::abs(q8ByBook.value(2) + 1.0) < 1e-6, qPrintable(QString::number(q8ByBook.value(2))));
+        // int8 x int16 scores against the dequantized Q8 target with < 5e-4 error vs exact ±1.0.
+        const double selfExpected = exactDoubleCosine(query, PassageIndex::dequantize(PassageIndex::quantize(query)));
+        QVERIFY2(std::abs(q8ByBook.value(1) - 1.0) < 5e-4, qPrintable(QString::number(q8ByBook.value(1))));
+        QVERIFY2(std::abs(q8ByBook.value(1) - selfExpected) < 1e-4, qPrintable(QString::number(q8ByBook.value(1))));
+        QVERIFY2(std::abs(q8ByBook.value(2) + 1.0) < 5e-4, qPrintable(QString::number(q8ByBook.value(2))));
+        QVERIFY2(std::abs(q8ByBook.value(2) + selfExpected) < 1e-4, qPrintable(QString::number(q8ByBook.value(2))));
 
         // Top-12 ranking agreement (bounded min-heap path with default minSemanticScore = 0.25).
         const auto topFp = PassageIndex::rankLibrary(fp32Path, QStringLiteral("m"), query, 12, 0.25);
@@ -649,7 +654,7 @@ private slots:
         QCOMPARE(edgeHits.size(), 1);
         QCOMPARE(edgeHits[0].bookId, 99);
         QVERIFY(std::isfinite(edgeHits[0].score));
-        QVERIFY(std::abs(edgeHits[0].score - 1.0) < 1e-5);
+        QVERIFY(std::abs(edgeHits[0].score - 1.0) < 5e-4);
 
         // Querying with zero / near-zero / NaN / Inf query vectors must return empty cleanly.
         QVERIFY(PassageIndex::rankLibrary(edgeDb, QStringLiteral("m"), zeroVec, 10, -1.0).isEmpty());
@@ -677,7 +682,341 @@ private slots:
         QSqlDatabase::removeDatabase(hugeConn);
         const auto hugeHits = PassageIndex::rankLibrary(hugeDb, QStringLiteral("m"), hugeVec, 5, 0.25);
         QCOMPARE(hugeHits.size(), 1);
-        QVERIFY(std::abs(hugeHits[0].score - 1.0) < 1e-5);
+        QVERIFY(std::abs(hugeHits[0].score - 1.0) < 5e-4);
+    }
+
+    // (e) Zero-UB fuseHybrid strict total order, NaN/Inf sanitization, BM25 floor, and multilingual BM25.
+    void fuseHybridDeterminismNanSafetyAndBm25() {
+        QList<PassageIndex::Passage> passages;
+        for (int i = 0; i < 60; ++i) {
+            passages.append({0, i * 100, i * 100 + 80,
+                             QStringLiteral("Passage %1 discusses optics, lasers, and wave interference.").arg(i)});
+        }
+        QList<double> sem(passages.size(), 0.5);
+        // Inject NaN, +Inf, -Inf, and exact ties — must never trigger std::sort UB!
+        sem[0] = std::numeric_limits<double>::quiet_NaN();
+        sem[1] = std::numeric_limits<double>::infinity();
+        sem[2] = -std::numeric_limits<double>::infinity();
+        sem[3] = std::numeric_limits<double>::quiet_NaN();
+        sem[10] = 0.88;
+        sem[11] = 0.88;
+
+        const QString q = QStringLiteral("optics lasers interference");
+        const auto run1 = PassageIndex::fuseHybrid(passages, sem, q, 20);
+        const auto run2 = PassageIndex::fuseHybrid(passages, sem, q, 20);
+        QCOMPARE(run1.size(), 20);
+        QCOMPARE(run2.size(), 20);
+        for (int i = 0; i < run1.size(); ++i) {
+            QVERIFY(std::isfinite(run1[i].score));
+            QVERIFY(std::isfinite(run1[i].semantic));
+            QVERIFY(std::isfinite(run1[i].lexical));
+            QCOMPARE(run1[i].passage.start, run2[i].passage.start);
+        }
+        // Deterministic index tie-break: passage 10 precedes passage 11.
+        QCOMPARE(run1[0].passage.start, qint64(1000));
+        QCOMPARE(run1[1].passage.start, qint64(1100));
+
+        // BM25 floor suppresses noisy residual lexical hits when semantic scores are zero.
+        QList<PassageIndex::Passage> floorPassages;
+        floorPassages.append({0, 0, 80, QStringLiteral("Quantum entanglement governs Bell inequalities and qubits.")});
+        for (int i = 1; i <= 10; ++i)
+            floorPassages.append({0, i * 100, i * 100 + 80,
+                                  QStringLiteral("Background chapter %1 on classical thermodynamics and heat.").arg(i)});
+        QList<double> floorSem(floorPassages.size(), 0.0);
+        floorSem[0] = 0.80;
+        const auto floored = PassageIndex::fuseHybrid(floorPassages, floorSem, QStringLiteral("entanglement"), 5);
+        QCOMPARE(floored.size(), 1);
+        QCOMPARE(floored[0].passage.start, qint64(0));
+        QCOMPARE(floored[0].matchKind, QStringLiteral("hybrid"));
+
+        // Multilingual BM25 via byWords(): diacritic folding, Korean Hangul, CJK unigrams/bigrams, and single-char math symbols.
+        const QList<PassageIndex::Passage> multi{
+            {0, 0, 60, QStringLiteral("Naïve résumé at the café discussed variable x and π.")},
+            {0, 70, 130, QStringLiteral("인공지능과 자연어 처리 기술의 발전.")},
+            {0, 140, 200, QStringLiteral("量子力学における波動関数の収縮について。")},
+            {0, 210, 260, QStringLiteral("Unrelated gardening notes about tomatoes.")},
+        };
+        const auto sCafe = PassageIndex::byWords(multi, QStringLiteral("naive resume cafe"), 4);
+        QCOMPARE(sCafe.size(), 1);
+        QCOMPARE(sCafe[0].passage.start, qint64(0));
+        const auto sHangul = PassageIndex::byWords(multi, QStringLiteral("자연어 처리"), 4);
+        QCOMPARE(sHangul.size(), 1);
+        QCOMPARE(sHangul[0].passage.start, qint64(70));
+        const auto sCjk = PassageIndex::byWords(multi, QStringLiteral("波動関数"), 4);
+        QCOMPARE(sCjk.size(), 1);
+        QCOMPARE(sCjk[0].passage.start, qint64(140));
+        const auto sSingle = PassageIndex::byWords(multi, QStringLiteral("π"), 4);
+        QCOMPARE(sSingle.size(), 1);
+        QCOMPARE(sSingle[0].passage.start, qint64(0));
+    }
+
+    // (f) PassageIndex::split() blank-line end offsets, UTF-16 surrogate pair safety, and CJK terminators.
+    void splitBlankLineOffsetsSurrogatesAndCjk() {
+        const QString blankHeavy =
+            QStringLiteral("First paragraph about stars.\n\n\n\nSecond paragraph about planets.\n\n\nThird paragraph.");
+        const auto parts = PassageIndex::split(0, blankHeavy, 500);
+        QCOMPARE(parts.size(), 1);
+        QCOMPARE(parts[0].start, qint64(0));
+        QCOMPARE(parts[0].end, qint64(blankHeavy.size()));
+        QCOMPARE(blankHeavy.mid(parts[0].start, parts[0].end - parts[0].start), blankHeavy);
+
+        // Multi-chunk with heavy blank lines: every chunk's [start, end) slice matches its text accurately.
+        QString multiPara;
+        for (int i = 0; i < 6; ++i) {
+            if (i > 0)
+                multiPara += QStringLiteral("\n\n\n\n");
+            multiPara += QStringLiteral("Paragraph %1 contains enough words to test blank line span accuracy cleanly.").arg(i);
+        }
+        const auto chunks = PassageIndex::split(1, multiPara, 180);
+        QVERIFY(chunks.size() >= 3);
+        for (const auto &p : chunks) {
+            QVERIFY(p.start >= 0 && p.end > p.start && p.end <= multiPara.size());
+            const QString slice = multiPara.mid(p.start, p.end - p.start);
+            QVERIFY(slice.startsWith(p.text.left(12)));
+            QVERIFY(slice.endsWith(p.text.right(12)));
+        }
+
+        // UTF-16 surrogate pairs (U+1D434 mathematical A) are never split in half across chunks.
+        QString mathSurrogates = QStringLiteral("a");  // odd prefix forces split boundaries onto low surrogates
+        const QString sym = QString::fromUtf8("\xF0\x9D\x90\xB4");  // U+1D434 (2 UTF-16 code units)
+        for (int i = 0; i < 160; ++i)
+            mathSurrogates += sym;
+        const auto surChunks = PassageIndex::split(0, mathSurrogates, 65);
+        QVERIFY(surChunks.size() >= 4);
+        for (const auto &p : surChunks) {
+            QVERIFY(!p.text.isEmpty());
+            QVERIFY(!p.text.front().isLowSurrogate());
+            QVERIFY(!p.text.back().isHighSurrogate());
+        }
+
+        // CJK sentence terminators (。？！) guide splits inside long CJK paragraphs.
+        QString cjk;
+        for (int i = 0; i < 15; ++i)
+            cjk += QStringLiteral("これは日本語の長い文章テストです。次の文へ進みますか？はい進みます！");
+        const auto cjkParts = PassageIndex::split(0, cjk, 120);
+        QVERIFY(cjkParts.size() >= 3);
+        QVERIFY(cjkParts[0].text.endsWith(QChar(0x3002)) || cjkParts[0].text.endsWith(QChar(0xFF1F)) ||
+                cjkParts[0].text.endsWith(QChar(0xFF01)));
+    }
+
+    // (g) Exact missing-key detection, stale row pruning on passage changes, and slab cache invalidation.
+    void staleKeyPruningAndSlabInvalidation() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        Library lib(dir.filePath(QStringLiteral("data")), dir.filePath(QStringLiteral("cache")));
+        QVERIFY(lib.open());
+        {
+            QSqlQuery insBook(lib.database());
+            QVERIFY(insBook.exec(QStringLiteral(
+                "INSERT INTO books (id, path, format, size, mtime, title, sort_title, author, sort_author, "
+                "publisher, year, language, series, series_index, work_key, chapters, pages, length, cover, "
+                "added_at, opened_at, finished_at, progress, position, seconds_read, missing, hidden, loose, want_at, listened_at) "
+                "VALUES (55, '/fake/prune.epub', 'epub', 100, 1, 'Prune', 'prune', 'A', 'a', '', 2025, 'en', '', 0, 'w55', "
+                "1, 0, 100, '', 1, 0, 0, 0, '', 0, 0, 0, 0, 0, 0)")));
+        }
+
+        FakeServer srv;
+        StubCloudProvider stubCloud;
+        MemoryKeyStore keys;
+        AiServices ai(&stubCloud, &keys, lib.database().connectionName());
+        LocalModels lm;
+        LocalModels::Server scfg;
+        scfg.kind = LocalModels::Ollama;
+        scfg.url = QUrl(srv.origin());
+        lm.configure(scfg, QStringLiteral("qwen3.5:4b"), QStringLiteral("nomic-embed-text"));
+        ai.setLocalModels(&lm);
+        ai.setPreset(QStringLiteral("local"));
+
+        PassageIndex pi(&ai, lib.database().connectionName());
+        std::mt19937 rng(0x57A1E01u);
+        const QList<float> v1 = randomGaussianUnit(rng, 128);
+        const QList<float> v2 = randomGaussianUnit(rng, 128);
+        const QList<float> v2Updated = randomGaussianUnit(rng, 128);
+
+        const QList<PassageIndex::Passage> initial{
+            {0, 0, 40, QStringLiteral("Original first passage text.")},
+            {0, 45, 90, QStringLiteral("Original second passage text.")},
+        };
+        srv.responses.append({200, "application/json", embedJsonResponse({v1, v2})});
+        QString err = QStringLiteral("unset");
+        pi.build(55, initial, nullptr, [&](const QString &e) { err = e; });
+        QTRY_COMPARE_WITH_TIMEOUT(err, QString(), 5000);
+        QCOMPARE(pi.indexed(55), 2);
+        QVERIFY(pi.hasAllPassages(55, initial));
+
+        // Same passage count (2), but passage 1's text changed -> hasAllPassages MUST be false!
+        const QList<PassageIndex::Passage> updated{
+            {0, 0, 40, QStringLiteral("Original first passage text.")},
+            {0, 45, 90, QStringLiteral("Revised second passage text.")},
+        };
+        QCOMPARE(pi.indexed(55), 2);
+        QVERIFY(!pi.hasAllPassages(55, updated));
+
+        // Rebuilding embeds ONLY the 1 changed passage and prunes the 1 stale row -> still 2 rows total!
+        srv.responses.append({200, "application/json", embedJsonResponse({v2Updated})});
+        err = QStringLiteral("unset");
+        pi.build(55, updated, nullptr, [&](const QString &e) { err = e; }, /*pruneOtherChapters=*/true);
+        QTRY_COMPARE_WITH_TIMEOUT(err, QString(), 5000);
+        QCOMPARE(pi.indexed(55), 2);
+        QVERIFY(pi.hasAllPassages(55, updated));
+        QVERIFY(!pi.hasAllPassages(55, initial));
+
+        // Slab cache invalidation: query rankLibrary, then update vector in-place in SQLite, re-query.
+        const QString slabDb = dir.filePath(QStringLiteral("slab_inv.sqlite"));
+        const QString slabConn = QStringLiteral("w8-slab-inv");
+        const QList<float> targetQ = randomGaussianUnit(rng, 128);
+        const QList<float> lowV = randomUniformUnit(rng, 128);
+        const QList<float> highV = mixUnitVectors(targetQ, randomGaussianUnit(rng, 128), 0.96f);
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), slabConn);
+            db.setDatabaseName(slabDb);
+            QVERIFY(db.open());
+            PassageIndex init(nullptr, slabConn);
+            Q_UNUSED(init);
+            QSqlQuery ins(db);
+            ins.prepare(QStringLiteral("INSERT INTO passage_vectors VALUES (1, 'm', '0:0:50:k1', ?)"));
+            ins.addBindValue(PassageIndex::quantize(lowV));
+            QVERIFY(ins.exec());
+            db.close();
+        }
+        QSqlDatabase::removeDatabase(slabConn);
+
+        const auto beforeUpdate = PassageIndex::rankLibrary(slabDb, QStringLiteral("m"), targetQ, 5, 0.5);
+        QVERIFY(beforeUpdate.isEmpty());
+
+        // In-place UPDATE (same row count, same max rowid, potentially same ms mtime) -> change counter invalidates slab!
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), slabConn);
+            db.setDatabaseName(slabDb);
+            QVERIFY(db.open());
+            QSqlQuery upd(db);
+            upd.prepare(QStringLiteral("UPDATE passage_vectors SET vector = ? WHERE book_id = 1 AND model = 'm'"));
+            upd.addBindValue(PassageIndex::quantize(highV));
+            QVERIFY(upd.exec());
+            db.close();
+        }
+        QSqlDatabase::removeDatabase(slabConn);
+
+        const auto afterUpdate = PassageIndex::rankLibrary(slabDb, QStringLiteral("m"), targetQ, 5, 0.5);
+        QCOMPARE(afterUpdate.size(), 1);
+        QCOMPARE(afterUpdate[0].bookId, 1);
+        QVERIFY(afterUpdate[0].score > 0.90);
+    }
+
+    // (h) IVF-Q8 scaling & recall@10 (>97%) above kIvfThreshold (16,384 passages) + fast warm query latency.
+    void ivfQ8RecallAt10AndScalingLatency() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        constexpr int kDim = 256;
+        constexpr int kTopics = 80;
+        constexpr int kBooks = 600;
+        constexpr int kChaptersPerBook = 30;
+        constexpr int kTotalRows = kBooks * kChaptersPerBook;  // 18,000 > kIvfThreshold (16,384)
+        static_assert(kTotalRows > PassageIndex::kIvfThreshold);
+
+        std::mt19937 rng(0x1F082026u);
+        QList<QList<float>> topics;
+        topics.reserve(kTopics);
+        for (int t = 0; t < kTopics; ++t)
+            topics.append(randomGaussianUnit(rng, kDim));
+
+        const QString ivfDb = dir.filePath(QStringLiteral("ivf18k.sqlite"));
+        const QString ivfConn = QStringLiteral("w8-ivf-18k");
+
+        struct GroundRow {
+            int bookId = 0;
+            int chapter = 0;
+            QList<float> vec;
+        };
+        std::vector<GroundRow> ground;
+        ground.reserve(kTotalRows);
+
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), ivfConn);
+            db.setDatabaseName(ivfDb);
+            QVERIFY(db.open());
+            PassageIndex init(nullptr, ivfConn);
+            Q_UNUSED(init);
+
+            QVERIFY(db.transaction());
+            QSqlQuery ins(db);
+            ins.prepare(QStringLiteral("INSERT INTO passage_vectors VALUES (?, 'ivf-m', ?, ?)"));
+            std::uniform_real_distribution<float> mixDist(0.42f, 0.88f);
+            for (int b = 1; b <= kBooks; ++b) {
+                const int baseTopic = (b - 1) % kTopics;
+                for (int ch = 0; ch < kChaptersPerBook; ++ch) {
+                    const int topic = (ch % 5 == 0) ? ((baseTopic + ch) % kTopics) : baseTopic;
+                    const QList<float> v = mixUnitVectors(topics[topic], randomGaussianUnit(rng, kDim), mixDist(rng));
+                    const QByteArray q8 = PassageIndex::quantize(v);
+                    ins.addBindValue(b);
+                    ins.addBindValue(QStringLiteral("%1:0:100:p%2").arg(ch).arg(b));
+                    ins.addBindValue(q8);
+                    QVERIFY(ins.exec());
+                    ground.push_back({b, ch, PassageIndex::dequantize(q8)});
+                }
+            }
+            QVERIFY(db.commit());
+            db.close();
+        }
+        QSqlDatabase::removeDatabase(ivfConn);
+
+        PassageIndex::clearLibrarySlabCache();
+        constexpr int kQueries = 12;
+        constexpr int kTopK = 10;
+        int totalHits = 0;
+        QList<double> warmMs;
+        warmMs.reserve(kQueries);
+
+        for (int qi = 0; qi < kQueries; ++qi) {
+            const QList<float> q = mixUnitVectors(topics[(qi * 7) % kTopics], randomGaussianUnit(rng, kDim), 0.90f);
+
+            // Compute exact ground-truth top-10 over all 18,000 dequantized rows.
+            std::vector<std::pair<double, QPair<int, int>>> exact;
+            exact.reserve(ground.size());
+            for (const GroundRow &g : ground)
+                exact.emplace_back(exactDoubleCosine(q, g.vec), QPair<int, int>{g.bookId, g.chapter});
+            std::partial_sort(exact.begin(), exact.begin() + kTopK, exact.end(),
+                              [](const auto &a, const auto &b) {
+                                  if (a.first != b.first)
+                                      return a.first > b.first;
+                                  return a.second < b.second;
+                              });
+            QSet<QPair<int, int>> truth;
+            for (int k = 0; k < kTopK; ++k)
+                truth.insert(exact[size_t(k)].second);
+
+            // First query builds & caches the IVF-Q8 slab; subsequent queries measure warm latency.
+            QElapsedTimer timer;
+            timer.start();
+            const auto ivfHits = PassageIndex::rankLibrary(ivfDb, QStringLiteral("ivf-m"), q, kTopK, 0.25);
+            const double elapsedMs = double(timer.nsecsElapsed()) / 1e6;
+            if (qi > 0)
+                warmMs.append(elapsedMs);
+
+            QCOMPARE(ivfHits.size(), kTopK);
+            for (const auto &h : ivfHits) {
+                if (truth.contains({h.bookId, h.chapter}))
+                    ++totalHits;
+            }
+        }
+
+        const double recallAt10 = double(totalHits) / double(kQueries * kTopK);
+        std::sort(warmMs.begin(), warmMs.end());
+        const double medianMs = warmMs.isEmpty() ? 0.0 : warmMs[warmMs.size() / 2];
+        qInfo("IVF-Q8 18k rows (dim=%d): recall@10=%.4f median_warm=%.2fms", kDim, recallAt10, medianMs);
+        QVERIFY2(recallAt10 >= 0.97,
+                 qPrintable(QStringLiteral("IVF-Q8 recall@10 too low: %1").arg(recallAt10, 0, 'f', 4)));
+        QVERIFY2(medianMs < 150.0,
+                 qPrintable(QStringLiteral("IVF-Q8 warm median latency too high: %1 ms").arg(medianMs, 0, 'f', 2)));
+
+        // Shelf-scoped subset query on the same 18k IVF slab performs exact SIMD scan on allowed books.
+        const QSet<int> shelf{1, 2, 3, 4, 5};
+        const auto shelfHits = PassageIndex::rankLibrary(ivfDb, QStringLiteral("ivf-m"), topics[0], 10, 0.25, shelf);
+        QVERIFY(!shelfHits.isEmpty());
+        for (const auto &h : shelfHits)
+            QVERIFY(shelf.contains(h.bookId));
+
+        PassageIndex::clearLibrarySlabCache();
     }
 };
 

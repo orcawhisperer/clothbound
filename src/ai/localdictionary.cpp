@@ -1,5 +1,6 @@
 #include "ai/localdictionary.h"
 
+#include <QCoreApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -114,12 +115,33 @@ bool LocalDictionary::lookupAsync(const QString &word, std::function<void(const 
 void LocalDictionary::cancel() {
     Q_ASSERT(QThread::currentThread() == thread());
     ++m_generation;
-    if (m_process) {
-        if (m_process->state() != QProcess::NotRunning) {
-            m_process->kill();
-            m_process->waitForFinished(500);
-        }
-        m_process->deleteLater();
-        m_process.clear();
+    if (!m_process)
+        return;
+    QProcess *proc = m_process;
+    m_process.clear();
+    proc->disconnect(this);
+    if (proc->state() == QProcess::NotRunning) {
+        proc->deleteLater();
+        return;
     }
+    // Non-blocking teardown: send SIGTERM immediately and escalate to SIGKILL
+    // via a child timer if the subprocess doesn't exit promptly, avoiding any
+    // blocking waitForFinished() stall on the GUI thread.
+    QCoreApplication *app = QCoreApplication::instance();
+    proc->setParent((app && app->thread() == proc->thread()) ? static_cast<QObject *>(app) : nullptr);
+    connect(proc, &QProcess::finished, proc, &QObject::deleteLater);
+    connect(proc, &QProcess::errorOccurred, proc, [proc](QProcess::ProcessError err) {
+        if (err == QProcess::FailedToStart)
+            proc->deleteLater();
+    });
+    auto *killTimer = new QTimer(proc);
+    killTimer->setSingleShot(true);
+    connect(killTimer, &QTimer::timeout, proc, [proc] {
+        if (proc->state() != QProcess::NotRunning)
+            proc->kill();
+        else
+            proc->deleteLater();
+    });
+    killTimer->start(250);
+    proc->terminate();
 }

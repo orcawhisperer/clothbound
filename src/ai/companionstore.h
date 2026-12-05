@@ -102,6 +102,9 @@ public:
     int insertPicture(const PictureRecord &record);
     bool findPicture(int id, int bookId, PictureRecord *out) const;
     QString deletePicture(int id);
+    // Removes orphaned illustration rows (whose book_id was deleted) and unlinks
+    // unreferenced illustration files in `folder`. Returns total removed count.
+    int pruneOrphanPictures(const QString &folder);
 
     static QVariantList citationsToVariant(const QList<Citation> &citations);
     static QJsonArray citationsToJson(const QList<Citation> &citations);

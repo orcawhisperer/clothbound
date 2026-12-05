@@ -249,6 +249,12 @@ public:
     virtual bool hasKey() const = 0;
     // Confirms the key and reachability; result() lists the models.
     virtual Reply *check() = 0;
+    // Confirms a candidate key without mutating this provider's active key,
+    // so concurrent in-flight requests keep using the verified key until check succeeds.
+    virtual Reply *checkKey(const QString &candidateKey) {
+        Q_UNUSED(candidateKey);
+        return check();
+    }
 
     virtual TextModel *text() { return nullptr; }
     virtual SpeechSynthesizer *speech() { return nullptr; }

@@ -42,6 +42,9 @@ class LocalSetup : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool installed READ installed NOTIFY changed)
     Q_PROPERTY(bool running READ running NOTIFY changed)
+    Q_PROPERTY(bool inFlatpak READ inFlatpak CONSTANT)
+    Q_PROPERTY(bool canAutoInstall READ canAutoInstall NOTIFY changed)
+    Q_PROPERTY(QString installCommand READ installCommand NOTIFY changed)
     // {model, title, bytes} for text, and for search by meaning; {} when this
     // computer is too small for a model worth having.
     Q_PROPERTY(QVariantMap textModel READ textModel NOTIFY changed)
@@ -55,7 +58,7 @@ class LocalSetup : public QObject {
 public:
     explicit LocalSetup(AiServices *ai, QObject *parent = nullptr);
     LocalSetup(AiServices *ai, LocalHardwareProbe *probe, QObject *parent = nullptr);
-    ~LocalSetup() override { cancel(); }
+    ~LocalSetup() override;
 
     void setHardwareProbe(LocalHardwareProbe *probe);
     // Registers the default background hardware probe used when no per-instance
@@ -64,6 +67,9 @@ public:
 
     bool installed() const { return m_installed; }
     bool running() const { return m_running; }
+    bool inFlatpak() const { return m_inFlatpak; }
+    bool canAutoInstall() const;
+    QString installCommand() const;
     QVariantMap textModel() const { return m_text; }
     QVariantMap searchModel() const { return m_search; }
     bool waiting() const { return m_waiting; }
@@ -88,6 +94,8 @@ public:
     // memory: {text, search}; empty text when it's too small.
     static QPair<QString, QString> modelsFor(double memoryGb, double graphicsGb);
     static QPair<QString, QString> modelsFor(const LocalHardwareInfo &machine);
+    static QString installCommandFor(bool installed, bool inFlatpak, bool hasOmarchyPkg, bool hasPacman,
+                                     const QString &pkg);
 
 signals:
     void changed();
@@ -105,6 +113,7 @@ private:
     LocalHardwareInfo m_machine;
     bool m_inspected = false;
     bool m_inspecting = false;
+    bool m_inFlatpak = false;
     bool m_installed = false;
     bool m_running = false;
     bool m_waiting = false;

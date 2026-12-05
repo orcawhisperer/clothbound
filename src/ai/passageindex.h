@@ -58,6 +58,8 @@ public:
     static constexpr qsizetype kMinQuantizeDims = 16;
     // Tagged Q8 binary header: 4-byte magic ('Q','8','\0','\1') + 4-byte LE float32 scale.
     static constexpr qsizetype kQuantizedHeaderBytes = 8;
+    // Above this passage count, rankLibrary() uses IVF-Q8 coarse centroids + exact Q8 SIMD rerank.
+    static constexpr qsizetype kIvfThreshold = 16384;
     // Encodes a vector as a tagged symmetric int8-quantized unit vector BLOB (8 + dims bytes).
     static QByteArray quantize(const QList<float> &vector);
     // Decodes a tagged Q8 BLOB or legacy raw float32 BLOB back to float32 (empty on invalid input).
@@ -65,10 +67,11 @@ public:
     // Returns true iff `blob` carries a valid tagged Q8 header and at least one int8 element.
     static bool isQuantizedBlob(const QByteArray &blob);
 
-    // Embeds what isn't yet (calling `progress` with the share done), then
-    // `done` (with an error message, or "").
+    // Embeds what isn't yet (calling `progress` with the share done), pruning
+    // stale passage_vectors rows when the book's passage key set changes, then
+    // calls `done` (with an error message, or "").
     void build(int bookId, const QList<Passage> &passages, std::function<void(double)> progress,
-               std::function<void(const QString &)> done);
+               std::function<void(const QString &)> done, bool pruneOtherChapters = true);
     // The `count` passages closest to `query` among `passages` (which the
     // caller has already cut at the reader's place). Uses hybrid vector+BM25
     // when the embedder has them all, BM25 otherwise; runs loading & scoring
@@ -77,6 +80,10 @@ public:
                 std::function<void(const QList<Hit> &, bool byMeaning)> done);
     // How many of a book's passages have vectors for the current embedder.
     int indexed(int bookId) const;
+    // True iff every passage in `passages` has an exact stored key for the current embedder.
+    bool hasAllPassages(int bookId, const QList<Passage> &passages) const;
+    // Drops cached in-memory Q8 library slabs (used by tests or after bulk maintenance).
+    static void clearLibrarySlabCache();
 
     // A passage anywhere in the library, close in meaning to a question.
     struct LibraryHit {
@@ -104,6 +111,7 @@ private:
         QMutex mutex;
         int bookId = 0;
         QString model;
+        qint64 dataVersion = -1;
         // Raw packed BLOBs (tagged Q8 or legacy float32) to keep RAM ~4x smaller and score via SIMD directly.
         QHash<QString, QByteArray> vectors;
         bool loaded = false;
@@ -111,11 +119,14 @@ private:
 
     QString model() const;
     QString databasePath() const;
+    qint64 currentDataVersion() const;
     QHash<QString, QByteArray> load(int bookId, const QString &modelName = {}) const;
     static QHash<QString, QByteArray> loadFromFile(const QString &dbPath, int bookId, const QString &modelName);
     void loadVectorsAsync(int bookId, const QString &modelName, int expectedCount,
                           std::function<bool()> stillValid,
                           std::function<void(const QHash<QString, QByteArray> &)> then);
+    int pruneStaleKeys(int bookId, const QString &modelName, const QHash<QString, QByteArray> &have,
+                       const QSet<QString> &wantedKeys, bool pruneOtherChapters, const QSet<int> &coveredChapters);
     bool store(int bookId, const QString &modelName, const Passage &passage, const QList<float> &vector);
     static QString keyOf(const Passage &passage);
     void embedNext(int bookId);

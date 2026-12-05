@@ -217,6 +217,8 @@ private:
     bool loadWhosWhoSnapshot(int bookId, int chapter, qint64 pageEnd, qint64 pageStart, bool requireSameChapter);
     bool loadRecapSnapshot(int bookId, int chapter, qint64 pageEnd, qint64 pageStart, bool requireSameChapter);
     void begin(const QString &feature, const QString &subject);
+    void stopInternal(bool silent);
+    void finishRunSuccess();
     void setStatus(const QString &status);
     void fail(const QString &problem, bool isConfig = false);
     void rollbackPendingTurn();
@@ -298,6 +300,7 @@ private:
     QTimer m_streamFlush;
     bool m_streamDirty = false;
     bool m_streamNotifiedFirst = false;
+    bool m_asyncPostProcessing = false;
     QPointer<Ai::Reply> m_reply;
     std::shared_ptr<std::atomic_bool> m_readCancel;
     int m_generation = 0;
