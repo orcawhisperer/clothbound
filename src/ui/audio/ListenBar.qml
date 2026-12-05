@@ -77,7 +77,7 @@ Rectangle {
     }
     readonly property string provenanceLabel: bar.voiceIsLocal ? qsTr("On this computer")
                                             : bar.voiceIsStudio ? qsTr("Your server")
-                                            : qsTr("Sent to Google")
+                                            : qsTr("Sent to %1").arg(AppAi.providerName)
     readonly property string voiceAccessibleName: AppNarration.voiceName
                                                 + (bar.voiceAccent !== "" ? ", " + bar.voiceAccent : "")
                                                 + ", " + bar.provenanceLabel

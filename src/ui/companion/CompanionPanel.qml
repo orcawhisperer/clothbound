@@ -90,7 +90,7 @@ FocusScope {
     function focusComposer() {
         panel.pendingFocusComposer = true
         Qt.callLater(() => {
-            if (!panel.open || panel.choosing || panel.tab !== "ask")
+            if (!panel || !panel.open || panel.choosing || panel.tab !== "ask")
                 return
             const askTab = askLoader.item as CompanionAskTab
             if (askTab) {

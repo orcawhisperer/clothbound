@@ -1,4 +1,3 @@
-pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -665,16 +664,14 @@ QtObject {
                 }
             }
             Rectangle { width: parent.width; height: 1; color: Qt.rgba(1, 1, 1, 0.08) }
-            Repeater {
-                model: [0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0]
-                delegate: MenuRow {
-                    required property real modelData
-                    text: rateFmt.formatRate(modelData)
-                    hint: Math.abs(modelData - 1.0) < 0.01 ? qsTr("Normal") : ""
-                    checked: Math.abs(AppNarration.rate - modelData) < 0.015
-                    onClicked: { AppNarration.rate = modelData; sMenu.close() }
-                }
-            }
+            MenuRow { text: rateFmt.formatRate(0.75); checked: Math.abs(AppNarration.rate - 0.75) < 0.015; onClicked: { AppNarration.rate = 0.75; sMenu.close() } }
+            MenuRow { text: rateFmt.formatRate(0.9); checked: Math.abs(AppNarration.rate - 0.9) < 0.015; onClicked: { AppNarration.rate = 0.9; sMenu.close() } }
+            MenuRow { text: rateFmt.formatRate(1.0); hint: qsTr("Normal"); checked: Math.abs(AppNarration.rate - 1.0) < 0.015; onClicked: { AppNarration.rate = 1.0; sMenu.close() } }
+            MenuRow { text: rateFmt.formatRate(1.1); checked: Math.abs(AppNarration.rate - 1.1) < 0.015; onClicked: { AppNarration.rate = 1.1; sMenu.close() } }
+            MenuRow { text: rateFmt.formatRate(1.25); checked: Math.abs(AppNarration.rate - 1.25) < 0.015; onClicked: { AppNarration.rate = 1.25; sMenu.close() } }
+            MenuRow { text: rateFmt.formatRate(1.5); checked: Math.abs(AppNarration.rate - 1.5) < 0.015; onClicked: { AppNarration.rate = 1.5; sMenu.close() } }
+            MenuRow { text: rateFmt.formatRate(1.75); checked: Math.abs(AppNarration.rate - 1.75) < 0.015; onClicked: { AppNarration.rate = 1.75; sMenu.close() } }
+            MenuRow { text: rateFmt.formatRate(2.0); checked: Math.abs(AppNarration.rate - 2.0) < 0.015; onClicked: { AppNarration.rate = 2.0; sMenu.close() } }
         }
     }
 
@@ -723,14 +720,10 @@ QtObject {
                 font.features: ({ "tnum": 1 })
             }
             Rectangle { visible: slMenu.sleepTimerActive; width: parent.width; height: 1; color: Qt.rgba(1, 1, 1, 0.08) }
-            Repeater {
-                model: [5, 15, 30, 60]
-                delegate: MenuRow {
-                    required property int modelData
-                    text: qsTr("In %n minutes", "", modelData)
-                    onClicked: { AppNarration.sleepIn(modelData); slMenu.close() }
-                }
-            }
+            MenuRow { text: qsTr("In %n minutes", "", 5); onClicked: { AppNarration.sleepIn(5); slMenu.close() } }
+            MenuRow { text: qsTr("In %n minutes", "", 15); onClicked: { AppNarration.sleepIn(15); slMenu.close() } }
+            MenuRow { text: qsTr("In %n minutes", "", 30); onClicked: { AppNarration.sleepIn(30); slMenu.close() } }
+            MenuRow { text: qsTr("In %n minutes", "", 60); onClicked: { AppNarration.sleepIn(60); slMenu.close() } }
             MenuRow {
                 text: qsTr("At the end of the chapter")
                 checked: AppNarration.sleepAtChapterEnd

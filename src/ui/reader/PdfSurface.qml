@@ -124,8 +124,8 @@ Item {
     onCropChanged: surface.viewportRevision++
     onCurrentChanged: surface.viewportRevision++
     onScrollingChanged: surface.viewportRevision++
-    onLayoutChanged: Qt.callLater(() => surface.show(surface.current, false, 0, false))
-    onSpreadChanged: Qt.callLater(() => surface.show(surface.current, false, 0, false))
+    onLayoutChanged: Qt.callLater(() => { if (surface) surface.show(surface.current, false, 0, false) })
+    onSpreadChanged: Qt.callLater(() => { if (surface) surface.show(surface.current, false, 0, false) })
     onColorsChanged: { surface.viewportRevision++; prefetchTimer.restart() }
 
     // --- Fit, zoom, and focal-anchor math -------------------------------------

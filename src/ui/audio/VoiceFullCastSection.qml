@@ -1,4 +1,3 @@
-pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -47,6 +46,25 @@ Rectangle {
                 return i
         }
         return -1
+    }
+
+    readonly property var memberRows: {
+        const members = AppCast.members || []
+        const choices = section.voiceChoices
+        const labels = section.choiceLabels
+        const out = []
+        for (let i = 0; i < members.length; ++i) {
+            const m = members[i]
+            const vId = String(m.voice || "")
+            out.push({
+                speaker: String(m.speaker || ""),
+                lines: Number(m.lines || 0),
+                choiceLabels: labels,
+                choiceIndex: section.choiceIndexFor(vId),
+                choices: choices
+            })
+        }
+        return out
     }
 
     function assignVoiceAt(speaker: string, idx: int) {
@@ -530,7 +548,7 @@ Rectangle {
                 spacing: 6
 
                 Repeater {
-                    model: AppCast.members
+                    model: section.memberRows
                     delegate: RowLayout {
                         id: memberRow
                         required property var modelData
@@ -563,11 +581,15 @@ Rectangle {
                             Layout.preferredWidth: 190
                             implicitHeight: 28
                             font.pixelSize: 12
-                            model: section.choiceLabels
-                            currentIndex: section.choiceIndexFor(String(memberRow.modelData.voice || ""))
+                            model: memberRow.modelData.choiceLabels
+                            currentIndex: Number(memberRow.modelData.choiceIndex)
                             Accessible.role: Accessible.ComboBox
                             Accessible.name: qsTr("Voice for %1").arg(String(memberRow.modelData.speaker || ""))
-                            onActivated: (idx) => section.assignVoiceAt(String(memberRow.modelData.speaker || ""), idx)
+                            onActivated: (idx) => {
+                                const list = memberRow.modelData.choices || []
+                                if (idx >= 0 && idx < list.length)
+                                    AppCast.setVoice(String(memberRow.modelData.speaker || ""), String(list[idx].id || ""))
+                            }
                         }
                     }
                 }

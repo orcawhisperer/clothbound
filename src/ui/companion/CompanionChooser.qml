@@ -100,7 +100,7 @@ ColumnLayout {
         chooser.userPicked = true
         chooser.pick = choice
         if (choice === "cloud")
-            Qt.callLater(() => { if (chooser.visible && chooser.pick === "cloud") keyField.forceActiveFocus() })
+            Qt.callLater(() => { if (chooser && chooser.visible && chooser.pick === "cloud" && keyField) keyField.forceActiveFocus() })
     }
 
     onLocalOfferedChanged: {

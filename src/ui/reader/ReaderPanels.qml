@@ -60,7 +60,7 @@ Item {
             if (loaded)
                 loaded.close()
             Qt.callLater(() => {
-                if (contents.openGen === gen && (!contents.loaded || !contents.loaded.open))
+                if (contents && contents.openGen === gen && (!contents.loaded || !contents.loaded.open))
                     contents.wantOpen = false
             })
         }
@@ -72,7 +72,7 @@ Item {
             onClosed: {
                 const gen = contents.openGen
                 Qt.callLater(() => {
-                    if (contents.openGen === gen && (!contents.loaded || !contents.loaded.open))
+                    if (contents && contents.openGen === gen && (!contents.loaded || !contents.loaded.open))
                         contents.wantOpen = false
                 })
                 root.focusPageRequested()
@@ -99,7 +99,7 @@ Item {
             if (loaded)
                 loaded.close()
             Qt.callLater(() => {
-                if (voicePanel.openGen === gen && (!voicePanel.loaded || !voicePanel.loaded.open))
+                if (voicePanel && voicePanel.openGen === gen && (!voicePanel.loaded || !voicePanel.loaded.open))
                     voicePanel.wantOpen = false
             })
         }
@@ -112,7 +112,7 @@ Item {
             onClosed: {
                 const gen = voicePanel.openGen
                 Qt.callLater(() => {
-                    if (voicePanel.openGen === gen && (!voicePanel.loaded || !voicePanel.loaded.open))
+                    if (voicePanel && voicePanel.openGen === gen && (!voicePanel.loaded || !voicePanel.loaded.open))
                         voicePanel.wantOpen = false
                 })
                 root.focusPageRequested()
@@ -153,7 +153,7 @@ Item {
             if (loaded)
                 loaded.close()
             Qt.callLater(() => {
-                if (appearance.openGen === gen && (!appearance.loaded || !appearance.loaded.open))
+                if (appearance && appearance.openGen === gen && (!appearance.loaded || !appearance.loaded.open))
                     appearance.wantOpen = false
             })
         }
@@ -169,7 +169,7 @@ Item {
             onClosed: {
                 const gen = appearance.openGen
                 Qt.callLater(() => {
-                    if (appearance.openGen === gen && (!appearance.loaded || !appearance.loaded.open))
+                    if (appearance && appearance.openGen === gen && (!appearance.loaded || !appearance.loaded.open))
                         appearance.wantOpen = false
                 })
                 root.focusPageRequested()
@@ -198,7 +198,7 @@ Item {
             if (loaded)
                 loaded.close()
             Qt.callLater(() => {
-                if (noteEditor.openGen === gen && (!noteEditor.loaded || !noteEditor.loaded.open))
+                if (noteEditor && noteEditor.openGen === gen && (!noteEditor.loaded || !noteEditor.loaded.open))
                     noteEditor.wantOpen = false
             })
         }
@@ -209,7 +209,7 @@ Item {
             onClosed: {
                 const gen = noteEditor.openGen
                 Qt.callLater(() => {
-                    if (noteEditor.openGen === gen && (!noteEditor.loaded || !noteEditor.loaded.open))
+                    if (noteEditor && noteEditor.openGen === gen && (!noteEditor.loaded || !noteEditor.loaded.open))
                         noteEditor.wantOpen = false
                 })
                 root.focusPageRequested()
@@ -249,7 +249,7 @@ Item {
             // instantiation never eats the beginning of the slide animation.
             const gen = openGen
             Qt.callLater(() => {
-                if (companionPanel.openGen === gen && companionPanel.pendingOpen && companionPanel.loaded) {
+                if (companionPanel && companionPanel.openGen === gen && companionPanel.pendingOpen && companionPanel.loaded) {
                     companionPanel.pendingOpen = false
                     companionPanel.loaded.show(companionPanel.pendingTab, companionPanel.pendingFocus)
                 }
@@ -261,7 +261,7 @@ Item {
             if (loaded)
                 loaded.close()
             Qt.callLater(() => {
-                if (companionPanel.openGen === gen && (!companionPanel.loaded || !companionPanel.loaded.open))
+                if (companionPanel && companionPanel.openGen === gen && (!companionPanel.loaded || !companionPanel.loaded.open))
                     companionPanel.wantOpen = false
             })
         }
@@ -273,7 +273,7 @@ Item {
             onClosed: {
                 const gen = companionPanel.openGen
                 Qt.callLater(() => {
-                    if (companionPanel.openGen === gen && (!companionPanel.loaded || !companionPanel.loaded.open))
+                    if (companionPanel && companionPanel.openGen === gen && (!companionPanel.loaded || !companionPanel.loaded.open))
                         companionPanel.wantOpen = false
                 })
                 root.focusPageRequested()
@@ -305,7 +305,7 @@ Item {
             if (loaded)
                 loaded.close()
             Qt.callLater(() => {
-                if (marksPanel.openGen === gen && (!marksPanel.loaded || !marksPanel.loaded.open))
+                if (marksPanel && marksPanel.openGen === gen && (!marksPanel.loaded || !marksPanel.loaded.open))
                     marksPanel.wantOpen = false
             })
         }
@@ -318,7 +318,7 @@ Item {
             onClosed: {
                 const gen = marksPanel.openGen
                 Qt.callLater(() => {
-                    if (marksPanel.openGen === gen && (!marksPanel.loaded || !marksPanel.loaded.open))
+                    if (marksPanel && marksPanel.openGen === gen && (!marksPanel.loaded || !marksPanel.loaded.open))
                         marksPanel.wantOpen = false
                 })
                 root.focusPageRequested()
@@ -347,7 +347,7 @@ Item {
             if (loaded)
                 loaded.close()
             Qt.callLater(() => {
-                if (searchBar.openGen === gen && (!searchBar.loaded || !searchBar.loaded.open))
+                if (searchBar && searchBar.openGen === gen && (!searchBar.loaded || !searchBar.loaded.open))
                     searchBar.wantOpen = false
             })
         }
@@ -367,7 +367,7 @@ Item {
             onClosed: {
                 const gen = searchBar.openGen
                 Qt.callLater(() => {
-                    if (searchBar.openGen === gen && (!searchBar.loaded || !searchBar.loaded.open))
+                    if (searchBar && searchBar.openGen === gen && (!searchBar.loaded || !searchBar.loaded.open))
                         searchBar.wantOpen = false
                 })
                 root.focusPageRequested()
@@ -395,7 +395,7 @@ Item {
             if (loaded)
                 loaded.close()
             Qt.callLater(() => {
-                if (goTo.openGen === gen && (!goTo.loaded || !goTo.loaded.open))
+                if (goTo && goTo.openGen === gen && (!goTo.loaded || !goTo.loaded.open))
                     goTo.wantOpen = false
             })
         }
@@ -407,7 +407,7 @@ Item {
             onClosed: {
                 const gen = goTo.openGen
                 Qt.callLater(() => {
-                    if (goTo.openGen === gen && (!goTo.loaded || !goTo.loaded.open))
+                    if (goTo && goTo.openGen === gen && (!goTo.loaded || !goTo.loaded.open))
                         goTo.wantOpen = false
                 })
                 root.focusPageRequested()

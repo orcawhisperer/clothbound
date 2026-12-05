@@ -33,7 +33,7 @@ ColumnLayout {
 
     function focusComposer() {
         Qt.callLater(() => {
-            if (tabRoot.visible)
+            if (tabRoot && tabRoot.visible && question)
                 question.forceActiveFocus()
         })
     }

@@ -796,7 +796,7 @@ Item {
             if (loaded)
                 loaded.close()
             Qt.callLater(() => {
-                if (listenOfferLoader.openGen === gen && (!listenOfferLoader.loaded || !listenOfferLoader.loaded.open))
+                if (listenOfferLoader && listenOfferLoader.openGen === gen && (!listenOfferLoader.loaded || !listenOfferLoader.loaded.open))
                     listenOfferLoader.wantOpen = false
             })
         }
@@ -815,7 +815,7 @@ Item {
             onClosed: {
                 const gen = listenOfferLoader.openGen
                 Qt.callLater(() => {
-                    if (listenOfferLoader.openGen === gen && (!listenOfferLoader.loaded || !listenOfferLoader.loaded.open))
+                    if (listenOfferLoader && listenOfferLoader.openGen === gen && (!listenOfferLoader.loaded || !listenOfferLoader.loaded.open))
                         listenOfferLoader.wantOpen = false
                 })
                 root.focusPageRequested()

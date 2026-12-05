@@ -1951,7 +1951,7 @@ FocusScope {
             if (loaded)
                 loaded.close()
             Qt.callLater(() => {
-                if (lightbox.openGen === gen && (!lightbox.loaded || !lightbox.loaded.open))
+                if (lightbox && lightbox.openGen === gen && (!lightbox.loaded || !lightbox.loaded.open))
                     lightbox.wantOpen = false
             })
         }
@@ -1964,7 +1964,7 @@ FocusScope {
             onClosed: {
                 const gen = lightbox.openGen
                 Qt.callLater(() => {
-                    if (lightbox.openGen === gen && (!lightbox.loaded || !lightbox.loaded.open))
+                    if (lightbox && lightbox.openGen === gen && (!lightbox.loaded || !lightbox.loaded.open))
                         lightbox.wantOpen = false
                 })
                 view.focusPage()
