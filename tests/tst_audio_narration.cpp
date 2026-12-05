@@ -50,6 +50,7 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QtConcurrent>
+#include <QtEndian>
 #include <QtTest>
 #include <atomic>
 #include <cmath>
@@ -3606,7 +3607,7 @@ void ClothboundTests::aPlusArchSpeechCleanerUnitAndFuzz() {
         QVERIFY2(entities.contains(QStringLiteral("Tom & Jerry")), qPrintable(entities));
         QVERIFY2(entities.contains(QStringLiteral("A<B")), qPrintable(entities));
 
-        // Linear-time stress against quadratic backtracking on 5,000 unclosed tokens.
+        // Linear-time stress against quadratic backtracking on 5,000 unclosed tokens (with and without trailing ')').
         QString adversarial;
         adversarial.reserve(30000);
         for (int i = 0; i < 5000; ++i)
@@ -3616,6 +3617,10 @@ void ClothboundTests::aPlusArchSpeechCleanerUnitAndFuzz() {
         const QString linearOut = SpeechCleaner::cleanSpeechText(adversarial);
         QVERIFY(!linearOut.isEmpty());
         QVERIFY2(timer.elapsed() < 500, qPrintable(QStringLiteral("took %1 ms").arg(timer.elapsed())));
+        timer.restart();
+        const QString trailingParenOut = SpeechCleaner::cleanSpeechText(adversarial + QLatin1Char(')'));
+        QVERIFY(!trailingParenOut.isEmpty());
+        QVERIFY2(timer.elapsed() < 500, qPrintable(QStringLiteral("trailing ')' took %1 ms").arg(timer.elapsed())));
     }
 }
 

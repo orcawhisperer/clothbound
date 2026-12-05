@@ -828,6 +828,8 @@ QString stripMarkdownLinks(const QString &text) {
     out.reserve(text.size());
     const qsizetype n = text.size();
     qsizetype i = 0;
+    qsizetype noCloseParenUntil = -1;
+    qsizetype nextCloseParen = -1;
     while (i < n) {
         const bool isImage = (text[i] == QLatin1Char('!') && i + 1 < n && text[i + 1] == QLatin1Char('['));
         const qsizetype bracketStart = isImage ? i + 1 : i;
@@ -852,27 +854,47 @@ QString stripMarkdownLinks(const QString &text) {
         }
         const QChar after = text[closeBracket + 1];
         if (after == QLatin1Char('(')) {
-            // Balanced single-line (...) URL scan (handles 1+ nested parens in O(L)).
-            int parenDepth = 1;
-            qsizetype closeParen = -1;
-            for (qsizetype j = closeBracket + 2; j < n; ++j) {
-                const QChar ch = text[j];
-                if (ch == QLatin1Char('\n'))
-                    break;
-                if (ch == QLatin1Char('(') && !isEscapedAt(text, j)) {
-                    ++parenDepth;
-                } else if (ch == QLatin1Char(')') && !isEscapedAt(text, j)) {
-                    --parenDepth;
-                    if (parenDepth == 0) {
-                        closeParen = j;
-                        break;
+            // Balanced single-line (...) URL scan with monotonic next-')' cursor and 2048-char cap
+            // so unmatched '[a](' runs stay strictly O(N) with or without a trailing ')'.
+            const qsizetype parenStart = closeBracket + 2;
+            if (parenStart >= noCloseParenUntil) {
+                if (nextCloseParen < parenStart) {
+                    qsizetype scan = parenStart;
+                    nextCloseParen = -1;
+                    while (scan < n && text[scan] != QLatin1Char('\n')) {
+                        if (text[scan] == QLatin1Char(')') && !isEscapedAt(text, scan)) {
+                            nextCloseParen = scan;
+                            break;
+                        }
+                        ++scan;
+                    }
+                    if (nextCloseParen < 0)
+                        noCloseParenUntil = scan;
+                }
+                const qsizetype parenLimit = qMin(n, parenStart + 2048);
+                if (nextCloseParen >= parenStart && nextCloseParen < parenLimit) {
+                    int parenDepth = 1;
+                    qsizetype closeParen = -1;
+                    for (qsizetype j = parenStart; j < parenLimit; ++j) {
+                        const QChar ch = text[j];
+                        if (ch == QLatin1Char('\n'))
+                            break;
+                        if (ch == QLatin1Char('(') && !isEscapedAt(text, j)) {
+                            ++parenDepth;
+                        } else if (ch == QLatin1Char(')') && !isEscapedAt(text, j)) {
+                            --parenDepth;
+                            if (parenDepth == 0) {
+                                closeParen = j;
+                                break;
+                            }
+                        }
+                    }
+                    if (closeParen >= 0) {
+                        out += QStringView(text).sliced(bracketStart + 1, closeBracket - (bracketStart + 1));
+                        i = closeParen + 1;
+                        continue;
                     }
                 }
-            }
-            if (closeParen >= 0) {
-                out += QStringView(text).sliced(bracketStart + 1, closeBracket - (bracketStart + 1));
-                i = closeParen + 1;
-                continue;
             }
         } else if (!isImage && after == QLatin1Char('[')) {
             qsizetype closeRef = -1;
