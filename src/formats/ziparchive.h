@@ -36,15 +36,19 @@ public:
     bool encrypted(const QString &name) const;
     QByteArray read(const QString &name, QString *error = nullptr) const;
 
-    // Cumulative inflation budget for this archive instance (defaults to 512 MiB).
+    // Per-unique-entry inflation budget and active in-flight memory budget for
+    // this archive instance (defaults to 512 MiB). Re-reading an already
+    // accounted entry never exhausts the unique-entry budget.
     quint64 inflatedBytes() const { return m_inflatedBytes.load(std::memory_order_relaxed); }
-    void setMaxArchiveInflateBytes(quint64 bytes) { m_maxArchiveInflateBytes = bytes; }
+    quint64 maxArchiveInflateBytes() const { return m_maxArchiveInflateBytes.load(std::memory_order_relaxed); }
+    void setMaxArchiveInflateBytes(quint64 bytes) { m_maxArchiveInflateBytes.store(bytes, std::memory_order_relaxed); }
 
 private:
     struct Entry {
         quint64 offset = 0;
         quint64 compressed = 0;
         quint64 uncompressed = 0;
+        quint64 maxEnd = 0;
         quint32 crc = 0;
         quint16 method = 0;
         quint16 flags = 0;
@@ -59,8 +63,13 @@ private:
     bool m_open = false;
     mutable QFile m_file;
     mutable QMutex m_mutex;
+    mutable QMutex m_budgetMutex;
     mutable std::atomic<quint64> m_inflatedBytes{0};
-    quint64 m_maxArchiveInflateBytes = kDefaultMaxArchiveInflateBytes;
+    std::atomic<quint64> m_maxArchiveInflateBytes{kDefaultMaxArchiveInflateBytes};
+    mutable quint64 m_uniqueInflatedBytes = 0;
+    mutable quint64 m_uniquePendingBytes = 0;
+    mutable quint64 m_inFlightBytes = 0;
+    mutable QHash<QString, quint64> m_entryInflated;
     QHash<QString, Entry> m_entries;
     QHash<QString, QString> m_folded;
     QStringList m_names;

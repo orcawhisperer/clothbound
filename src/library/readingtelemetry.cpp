@@ -26,9 +26,10 @@ double loadCharsPerMinute(const QSqlDatabase &db, double fallback) {
 }
 
 int minutesLeft(const BookRecord &record, double charsPerMinute) {
-    if (record.length <= 0 || charsPerMinute <= 0.0)
+    if (record.length <= 0 || !std::isfinite(charsPerMinute) || charsPerMinute <= 0.0)
         return 0;
-    const double remaining = std::clamp(1.0 - record.progress, 0.0, 1.0);
+    const double progress = std::isfinite(record.progress) ? std::clamp(record.progress, 0.0, 1.0) : 0.0;
+    const double remaining = 1.0 - progress;
     return qMax(1, int(std::ceil(record.length * remaining / charsPerMinute)));
 }
 

@@ -29,6 +29,7 @@
 #include <QThread>
 #include <QUuid>
 #include <algorithm>
+#include <cmath>
 
 namespace {
 qint64 now() { return QDateTime::currentSecsSinceEpoch(); }
@@ -541,12 +542,13 @@ void Library::addUrlsImpl(const QList<QUrl> &urls, int explicitCollectionId) {
 
     QSet<int> immediateIds;
     ImportBatch immediateBatch;
+    QList<QPair<int, int>> pendingCollectionLinks;
     bool needScan = false;
     for (const QString &file : std::as_const(files)) {
         const QFileInfo info(file);
         if (const int id = idForPath(file)) {
             if (validFileCol > 0)
-                addToCollection(id, validFileCol);
+                pendingCollectionLinks.append({id, validFileCol});
             const BookRecord &record = m_books[id];
             if (record.size == info.size() && record.mtime == info.lastModified().toSecsSinceEpoch() && !record.missing) {
                 if (!immediateIds.contains(id)) {
@@ -570,7 +572,7 @@ void Library::addUrlsImpl(const QList<QUrl> &urls, int explicitCollectionId) {
             m_pendingFolderCollections.insert(folder, validFolderCol);
             for (const BookRecord &record : std::as_const(m_books)) {
                 if (record.visible() && isUnder(record.path, folder)) {
-                    addToCollection(record.id, validFolderCol);
+                    pendingCollectionLinks.append({record.id, validFolderCol});
                     if (!immediateIds.contains(record.id)) {
                         immediateIds.insert(record.id);
                         immediateBatch.record(record.id, record.title, validFolderCol);
@@ -585,6 +587,8 @@ void Library::addUrlsImpl(const QList<QUrl> &urls, int explicitCollectionId) {
             foldersAdded = true;
         }
     }
+    if (!pendingCollectionLinks.isEmpty())
+        addBooksToCollectionBatch(pendingCollectionLinks);
     if (foldersAdded)
         emit foldersChanged();
     if (!folders.isEmpty())
@@ -678,9 +682,10 @@ void Library::rescan() {
     QHash<QString, QPair<qint64, qint64>> known;
     known.reserve(m_books.size());
     for (const auto &record : std::as_const(m_books)) {
-        const bool coverMissing =
-            !record.cover.isEmpty() && !QFileInfo::exists(m_coverDirectory + QLatin1Char('/') + record.cover);
-        if (!coverMissing && (!m_fingerprints.value(record.id).isEmpty() || record.missing || !record.problem.isEmpty()))
+        // Do not stat() cached cover files on the GUI thread or drop books with
+        // LRU-evicted covers from `known`; CoverProvider regenerates evicted
+        // covers lazily on demand, avoiding >5k-book cover GC thrashing loops.
+        if (!m_fingerprints.value(record.id).isEmpty() || record.missing || !record.problem.isEmpty())
             known.insert(record.path, {record.size, record.mtime});
         if (record.loose && !looseSet.contains(record.path)) {
             looseSet.insert(record.path);
@@ -791,7 +796,7 @@ bool Library::storeInDb(const ScannedBook &book, QList<StagedBook> &staged) {
     record.subjects = info.subjects.join(QStringLiteral(", "));
     record.isbn = info.isbn;
     record.series = info.series;
-    record.seriesIndex = info.seriesIndex;
+    record.seriesIndex = std::isfinite(info.seriesIndex) ? info.seriesIndex : 0.0;
     record.workKey = id.workKey;
     record.chapters = info.chapters;
     record.pages = info.pages;
@@ -814,8 +819,7 @@ bool Library::storeInDb(const ScannedBook &book, QList<StagedBook> &staged) {
         qint64 total = 0;
         if (!LibrarySchema::writeChapterLengths(db, record.id, book.chapterLengths, &total, &m_error))
             return false;
-        if (total > 0)
-            record.length = total;
+        record.length = total;
     }
     staged.append({record, oldPath, book.fingerprint, existing != 0});
     return true;
@@ -886,6 +890,7 @@ void Library::flushPending() {
         return;
     applyStaged(staged);
     changed();
+    QList<QPair<int, int>> batchCollectionLinks;
     for (const StagedBook &entry : std::as_const(staged)) {
         int colId = m_pendingFileCollections.take(entry.record.path);
         if (colId <= 0 && !m_pendingFolderCollections.isEmpty()) {
@@ -897,10 +902,12 @@ void Library::flushPending() {
             }
         }
         if (colId > 0 && m_collections.contains(colId))
-            addToCollection(entry.record.id, colId);
+            batchCollectionLinks.append({entry.record.id, colId});
         if (!entry.updated || colId > 0)
             m_importBatch.record(entry.record.id, entry.record.title, colId);
     }
+    if (!batchCollectionLinks.isEmpty())
+        addBooksToCollectionBatch(batchCollectionLinks);
 }
 
 int Library::addBookFile(const QString &path) {
@@ -957,6 +964,13 @@ QVariantMap Library::toMap(const BookRecord &r) const {
     const QSet<int> cols = m_bookCollections.value(r.id);
     for (const int cid : cols)
         colIds.append(cid);
+    QString chapterTitle;
+    QString snippet;
+    if (!r.position.isEmpty()) {
+        const QJsonObject posObj = QJsonDocument::fromJson(r.position.toUtf8()).object();
+        chapterTitle = posObj.value(QStringLiteral("title")).toString();
+        snippet = posObj.value(QStringLiteral("snippet")).toString().simplified();
+    }
     return {
         {"id", r.id},
         {"path", r.path},
@@ -996,8 +1010,8 @@ QVariantMap Library::toMap(const BookRecord &r) const {
         {"hasAudiobook", m_audiobookBooks.contains(r.id)},
         {"isArticle", m_articles.contains(r.id)},
         {"sourceUrl", m_sourceUrls.value(r.id)},
-        {"chapterTitle", chapterTitleOf(r)},
-        {"snippet", snippetOf(r)},
+        {"chapterTitle", chapterTitle},
+        {"snippet", snippet},
     };
 }
 
@@ -1169,6 +1183,47 @@ bool Library::deleteCollection(int id) {
     return true;
 }
 
+bool Library::addBooksToCollectionBatch(const QList<QPair<int, int>> &links) {
+    Q_ASSERT(QThread::currentThread() == thread());
+    QSqlDatabase db = database();
+    if (rejectIfReadOnly() || !db.isOpen() || links.isEmpty())
+        return false;
+    QList<QPair<int, int>> toInsert;
+    toInsert.reserve(links.size());
+    QSet<QPair<int, int>> seen;
+    seen.reserve(links.size());
+    for (const auto &[bookId, collectionId] : links) {
+        if (!m_books.contains(bookId) || !m_collections.contains(collectionId))
+            continue;
+        if (m_collectionBooks.value(collectionId).contains(bookId))
+            continue;
+        const QPair<int, int> pair{bookId, collectionId};
+        if (seen.contains(pair))
+            continue;
+        seen.insert(pair);
+        toInsert.append(pair);
+    }
+    if (toInsert.isEmpty()) {
+        if (m_worksDirty)
+            syncWorksCollections();
+        return true;
+    }
+    if (!LibrarySchema::addBooksToCollection(db, toInsert, now(), &m_error))
+        return false;
+    QSet<int> affectedBooks;
+    affectedBooks.reserve(toInsert.size());
+    for (const auto &[bookId, collectionId] : std::as_const(toInsert)) {
+        m_collectionBooks[collectionId].insert(bookId);
+        m_bookCollections[bookId].insert(collectionId);
+        affectedBooks.insert(bookId);
+    }
+    syncWorksCollections();
+    emit collectionsChanged();
+    for (const int bookId : std::as_const(affectedBooks))
+        emit bookChanged(bookId);
+    return true;
+}
+
 bool Library::addToCollection(int bookId, int collectionId) {
     Q_ASSERT(QThread::currentThread() == thread());
     QSqlDatabase db = database();
@@ -1328,8 +1383,11 @@ QString Library::coverUrl(int id) const {
     const BookRecord record = m_books.value(id);
     if (record.cover.isEmpty())
         return {};
-    return QUrl::fromLocalFile(m_coverDirectory + '/' + record.cover).toString() + QStringLiteral("?v=") +
-           QString::number(record.mtime);
+    QString url = QUrl::fromLocalFile(m_coverDirectory + QLatin1Char('/') + record.cover).toString() +
+                  QStringLiteral("?v=") + QString::number(record.mtime);
+    if (!record.path.isEmpty())
+        url += QStringLiteral("&book=") + QString::fromLatin1(QUrl::toPercentEncoding(record.path));
+    return url;
 }
 
 int Library::lastOpenedBook() const {
@@ -1366,7 +1424,7 @@ void Library::savePosition(int id, const QString &position, double progress) {
     Q_ASSERT(QThread::currentThread() == thread());
     if (rejectIfReadOnly() || !m_books.contains(id))
         return;
-    progress = std::clamp(progress, 0.0, 1.0);
+    progress = std::isfinite(progress) ? std::clamp(progress, 0.0, 1.0) : 0.0;
     QSqlDatabase db = database();
     if (!LibrarySchema::updateBookPosition(db, id, position, progress, &m_error))
         return;
@@ -1492,7 +1550,7 @@ void Library::setChapterLengths(int id, const QList<int> &lengths) {
     qint64 total = 0;
     if (!LibrarySchema::writeChapterLengths(db, id, lengths, &total, &m_error) || !sp.commit())
         return;
-    if (m_books.contains(id) && total > 0 && m_books[id].length != total) {
+    if (m_books.contains(id) && m_books[id].length != total) {
         m_books[id].length = total;
         invalidatePaletteSnapshot();
     }

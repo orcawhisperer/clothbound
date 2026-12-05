@@ -1,14 +1,20 @@
 #include "library/scanner.h"
 
+#include "formats/tsanhandoff.h"
+
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QImageWriter>
+#include <QMetaObject>
+#include <QPair>
 #include <QSaveFile>
 #include <QSet>
 #include <QThread>
-#include <QtConcurrentRun>
+#ifdef Q_OS_UNIX
+#include <sys/stat.h>
+#endif
 
 namespace {
 struct Listing {
@@ -54,9 +60,28 @@ bool isPortalDocPath(const QString &path) {
     return tail == QLatin1StringView("doc") || tail.startsWith(QLatin1StringView("doc/"));
 }
 
+bool markDirVisited(const QString &canonicalDir, QSet<QString> &visitedPaths,
+                    QSet<QPair<quint64, quint64>> &visitedInodes) {
+    if (visitedPaths.contains(canonicalDir))
+        return false;
+#ifdef Q_OS_UNIX
+    struct stat st {};
+    if (::stat(QFile::encodeName(canonicalDir).constData(), &st) == 0) {
+        const QPair<quint64, quint64> devIno{quint64(st.st_dev), quint64(st.st_ino)};
+        if (visitedInodes.contains(devIno))
+            return false;
+        visitedInodes.insert(devIno);
+    }
+#else
+    Q_UNUSED(visitedInodes);
+#endif
+    visitedPaths.insert(canonicalDir);
+    return true;
+}
+
 // Book files under the folders, pruning hidden directories, dependency trees,
-// virtual/portal traps, and symlink cycles before descending, and placing
-// explicitly picked loose files first in the scan queue.
+// virtual/portal traps, and symlink/bind-mount cycles before descending, and
+// placing explicitly picked loose files first in the scan queue.
 Listing list(const QStringList &folders, const QStringList &files, const QHash<QString, QPair<qint64, qint64>> &known,
              const std::shared_ptr<std::atomic<bool>> &cancelled) {
     Listing listing;
@@ -94,6 +119,12 @@ Listing list(const QStringList &folders, const QStringList &files, const QHash<Q
         int depth = 0;
     };
 
+    // Share visited directories by both canonical path and (st_dev, st_ino)
+    // across ALL roots in one scan so overlapping roots and Linux bind-mount
+    // cycles terminate immediately.
+    QSet<QString> visitedDirs;
+    QSet<QPair<quint64, quint64>> visitedInodes;
+
     for (const QString &folder : folders) {
         if (*cancelled)
             break;
@@ -107,10 +138,9 @@ Listing list(const QStringList &folders, const QStringList &files, const QHash<Q
         const QString rootCanonical = QDir::cleanPath(canonicalPath(rootInfo));
         if (isVirtualFilesystemPath(rootCanonical))
             continue;
+        if (!markDirVisited(rootCanonical, visitedDirs, visitedInodes))
+            continue;
         const bool rootInPortalDoc = isPortalDocPath(rootCanonical);
-
-        QSet<QString> visitedDirs;
-        visitedDirs.insert(rootCanonical);
 
         QList<WalkFrame> stack;
         stack.append({rootCanonical, 0});
@@ -139,9 +169,8 @@ Listing list(const QStringList &folders, const QStringList &files, const QHash<Q
                         continue;
                     if (!rootInPortalDoc && isPortalDocPath(subCanonical))
                         continue;
-                    if (visitedDirs.contains(subCanonical))
+                    if (!markDirVisited(subCanonical, visitedDirs, visitedInodes))
                         continue;
-                    visitedDirs.insert(subCanonical);
                     stack.append({subCanonical, frame.depth + 1});
                 } else if (entry.isFile()) {
                     consider(entry);
@@ -243,23 +272,30 @@ void Scanner::scan(const QStringList &folders, const QStringList &files,
     m_running = true;
     m_queue.clear();
     m_total = m_done = m_inFlight = 0;
-    ++m_generation;
+    const int generation = ++m_generation;
     const auto cancelled = m_cancelled;
-    QFuture<Listing> future = QtConcurrent::run(&m_pool, list, folders, files, known, cancelled);
-    future.then(this, [this, cancelled](const Listing &listing) {
-        if (*cancelled)
+    Clothbound::startPoolTask(&m_pool, [this, folders, files, known, cancelled, generation] {
+        Listing listing = list(folders, files, known, cancelled);
+        if (cancelled->load(std::memory_order_acquire))
             return;
-        emit listed(listing.all, listing.folders);
-        m_queue = listing.toRead;
-        m_total = int(m_queue.size());
-        emit progressChanged(0, m_total);
-        if (m_queue.isEmpty()) {
-            m_running = false;
-            emit finished();
-            return;
-        }
-        for (int i = 0; i < m_pool.maxThreadCount(); ++i)
-            readNext();
+        QMetaObject::invokeMethod(
+            this,
+            [this, generation, cancelled, listing = std::move(listing)]() mutable {
+                if (generation != m_generation || cancelled->load(std::memory_order_acquire))
+                    return;
+                emit listed(listing.all, listing.folders);
+                m_queue = std::move(listing.toRead);
+                m_total = int(m_queue.size());
+                emit progressChanged(0, m_total);
+                if (m_queue.isEmpty()) {
+                    m_running = false;
+                    emit finished();
+                    return;
+                }
+                for (int i = 0; i < m_pool.maxThreadCount(); ++i)
+                    readNext();
+            },
+            Qt::QueuedConnection);
     });
 }
 
@@ -276,16 +312,24 @@ void Scanner::readNext() {
     ++m_inFlight;
     const int generation = m_generation;
     const auto cancelled = m_cancelled;
-    QtConcurrent::run(&m_pool, readWithCancel, path, m_coverDirectory, cancelled)
-        .then(this, [this, generation, cancelled](const ScannedBook &book) {
-            // A replaced scan's last workers report nothing and count for
-            // nothing; the scan that replaced it finishes on its own.
-            if (generation != m_generation || *cancelled)
-                return;
-            --m_inFlight;
-            ++m_done;
-            emit bookRead(book);
-            emit progressChanged(m_done, m_total);
-            readNext();
-        });
+    const QString coverDir = m_coverDirectory;
+    Clothbound::startPoolTask(&m_pool, [this, path, coverDir, generation, cancelled] {
+        ScannedBook book = readWithCancel(path, coverDir, cancelled);
+        if (cancelled->load(std::memory_order_acquire))
+            return;
+        QMetaObject::invokeMethod(
+            this,
+            [this, generation, cancelled, book = std::move(book)]() {
+                // A replaced scan's last workers report nothing and count for
+                // nothing; the scan that replaced it finishes on its own.
+                if (generation != m_generation || cancelled->load(std::memory_order_acquire))
+                    return;
+                --m_inFlight;
+                ++m_done;
+                emit bookRead(book);
+                emit progressChanged(m_done, m_total);
+                readNext();
+            },
+            Qt::QueuedConnection);
+    });
 }

@@ -8,7 +8,7 @@ namespace {
 const QHash<QLatin1StringView, char32_t> &namedEntities() {
     static const QHash<QLatin1StringView, char32_t> table = [] {
         QHash<QLatin1StringView, char32_t> t;
-        t.reserve(280);
+        t.reserve(460);
         // Latin-1, in code point order from U+00A0.
         static const char *const latin1[] = {
             "nbsp", "iexcl", "cent", "pound", "curren", "yen", "brvbar", "sect", "uml", "copy", "ordf",
@@ -61,6 +61,48 @@ const QHash<QLatin1StringView, char32_t> &namedEntities() {
             {"perp", 8869}, {"sdot", 8901}, {"lceil", 8968}, {"rceil", 8969}, {"lfloor", 8970},
             {"rfloor", 8971}, {"lang", 9001}, {"rang", 9002}, {"loz", 9674}, {"spades", 9824},
             {"clubs", 9827}, {"hearts", 9829}, {"diams", 9830}, {"half", 189}, {"centerdot", 183},
+            // Common HTML5 math, physics, and typography entities.
+            {"QUOT", 34}, {"AMP", 38}, {"LT", 60}, {"GT", 62}, {"COPY", 169}, {"REG", 174}, {"TRADE", 8482},
+            {"Tab", 9}, {"NewLine", 10}, {"NonBreakingSpace", 0x00A0}, {"ThinSpace", 0x2009},
+            {"VeryThinSpace", 0x200A}, {"MediumSpace", 0x205F}, {"NoBreak", 0x2060},
+            {"emsp13", 0x2004}, {"emsp14", 0x2005},
+            {"OpenCurlyQuote", 0x2018}, {"CloseCurlyQuote", 0x2019},
+            {"OpenCurlyDoubleQuote", 0x201C}, {"CloseCurlyDoubleQuote", 0x201D},
+            {"lsquor", 0x201A}, {"rsquor", 0x2019}, {"ldquor", 0x201E}, {"rdquor", 0x201D},
+            {"mldr", 0x2026}, {"vellip", 0x22EE}, {"ctdot", 0x22EF}, {"utdot", 0x22F0}, {"dtdot", 0x22F1},
+            {"excl", 0x0021}, {"num", 0x0023}, {"dollar", 0x0024}, {"percnt", 0x0025},
+            {"lpar", 0x0028}, {"rpar", 0x0029}, {"ast", 0x002A}, {"midast", 0x002A},
+            {"plus", 0x002B}, {"comma", 0x002C}, {"period", 0x002E}, {"sol", 0x002F},
+            {"colon", 0x003A}, {"semi", 0x003B}, {"equals", 0x003D}, {"quest", 0x003F}, {"commat", 0x0040},
+            {"lbrack", 0x005B}, {"lsqb", 0x005B}, {"bsol", 0x005C}, {"rbrack", 0x005D}, {"rsqb", 0x005D},
+            {"Hat", 0x005E}, {"lowbar", 0x005F}, {"grave", 0x0060},
+            {"lbrace", 0x007B}, {"lcub", 0x007B}, {"vert", 0x007C}, {"verbar", 0x007C},
+            {"rbrace", 0x007D}, {"rcub", 0x007D},
+            {"hbar", 0x210F}, {"hslash", 0x210F}, {"plankv", 0x210F}, {"ell", 0x2113},
+            {"Re", 0x211C}, {"Im", 0x2111}, {"wp", 0x2118}, {"aleph", 0x2135}, {"angst", 0x00C5},
+            {"naturals", 0x2115}, {"Nopf", 0x2115}, {"integers", 0x2124}, {"Zopf", 0x2124},
+            {"rationals", 0x211A}, {"Qopf", 0x211A}, {"reals", 0x211D}, {"Ropf", 0x211D},
+            {"complexes", 0x2102}, {"Copf", 0x2102}, {"primes", 0x2119}, {"Popf", 0x2119},
+            {"varepsilon", 0x03B5}, {"epsi", 0x03B5}, {"epsiv", 0x03F5}, {"straightepsilon", 0x03F5},
+            {"varphi", 0x03C6}, {"phiv", 0x03D5}, {"vartheta", 0x03D1}, {"thetav", 0x03D1},
+            {"varrho", 0x03F1}, {"rhov", 0x03F1}, {"varkappa", 0x03F0}, {"kappav", 0x03F0},
+            {"varsigma", 0x03C2}, {"sigmav", 0x03C2},
+            {"pm", 0x00B1}, {"PlusMinus", 0x00B1}, {"mp", 0x2213}, {"mnplus", 0x2213}, {"MinusPlus", 0x2213},
+            {"cdot", 0x00B7}, {"compfn", 0x2218}, {"lnot", 0x00AC}, {"wedge", 0x2227}, {"vee", 0x2228},
+            {"partial", 0x2202}, {"emptyset", 0x2205}, {"varnothing", 0x2205},
+            {"in", 0x2208}, {"element", 0x2208}, {"sqrt", 0x221A}, {"propto", 0x221D}, {"infty", 0x221E},
+            {"mid", 0x2223}, {"therefore", 0x2234}, {"because", 0x2235}, {"approx", 0x2248},
+            {"neq", 0x2260}, {"nequiv", 0x2262}, {"leq", 0x2264}, {"geq", 0x2265},
+            {"ll", 0x226A}, {"gg", 0x226B}, {"subset", 0x2282}, {"supset", 0x2283},
+            {"subseteq", 0x2286}, {"supseteq", 0x2287},
+            {"leftarrow", 0x2190}, {"rightarrow", 0x2192}, {"leftrightarrow", 0x2194}, {"mapsto", 0x21A6},
+            {"Leftarrow", 0x21D0}, {"Rightarrow", 0x21D2}, {"Leftrightarrow", 0x21D4}, {"iff", 0x21D4},
+            {"Vert", 0x2016}, {"Verbar", 0x2016}, {"langle", 0x27E8}, {"rangle", 0x27E9},
+            {"check", 0x2713}, {"cross", 0x2717}, {"starf", 0x2605}, {"star", 0x2606},
+            {"flat", 0x266D}, {"natur", 0x266E}, {"sharp", 0x266F},
+            {"frac13", 0x2153}, {"frac23", 0x2154}, {"frac15", 0x2155}, {"frac25", 0x2156},
+            {"frac35", 0x2157}, {"frac45", 0x2158}, {"frac16", 0x2159}, {"frac56", 0x215A},
+            {"frac18", 0x215B}, {"frac38", 0x215C}, {"frac58", 0x215D}, {"frac78", 0x215E},
         };
         for (const auto &[name, code] : rest)
             t.insert(QLatin1StringView(name), code);
@@ -81,6 +123,9 @@ char32_t windows1252(char32_t code) {
 
 bool isNameStart(QChar c) { return c.isLetter() || c == '_' || c == ':'; }
 bool isSpace(QChar c) { return c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == '\f'; }
+bool matchesPrefixed(QStringView key, QStringView wanted) {
+    return key.size() > wanted.size() && key[key.size() - wanted.size() - 1] == QLatin1Char(':') && key.endsWith(wanted);
+}
 }
 
 QString HtmlToken::attribute(const QString &wanted) const {
@@ -390,16 +435,17 @@ QString HtmlNode::attribute(const QString &wanted) const {
     for (const auto &[key, value] : attributes)
         if (key == wanted)
             return value;
-    if (!wanted.contains(':'))
+    if (!wanted.contains(QLatin1Char(':')))
         for (const auto &[key, value] : attributes)
-            if (key.endsWith(':' + wanted))
+            if (matchesPrefixed(key, wanted))
                 return value;
     return {};
 }
 
 bool HtmlNode::hasAttribute(const QString &wanted) const {
+    const bool allowPrefixed = !wanted.contains(QLatin1Char(':'));
     for (const auto &[key, value] : attributes)
-        if (key == wanted || (!wanted.contains(':') && key.endsWith(':' + wanted)))
+        if (key == wanted || (allowPrefixed && matchesPrefixed(key, wanted)))
             return true;
     return false;
 }

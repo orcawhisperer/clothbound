@@ -14,8 +14,12 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <map>
+#include <queue>
+#include <vector>
 
-PdfBook::PdfBook(const QString &path) : m_path(path), m_document(std::make_unique<QPdfDocument>()) {}
+PdfBook::PdfBook(const QString &path)
+    : m_path(path), m_document(std::make_unique<QPdfDocument>()), m_pageLinks(kMaxCachedLinkPages) {}
 
 PdfBook::~PdfBook() = default;
 
@@ -408,55 +412,169 @@ QList<QRectF> PdfBook::mergeLineRects(const QList<QRectF> &raw) {
         return std::max(b.left() - a.right(), a.left() - b.right());
     };
 
-    // 2. Traverse in reading order, merging boxes on the same visual line within normal inter-word spacing.
+    // 2. O(B log B) sort-and-sweep interval clustering along X with a Y-indexed
+    //    active band set (partitioned into regular and tall bands so worst-case
+    //    lookup stays O(log B) per box even with mixed heights).
+    std::sort(boxes.begin(), boxes.end(), [](const QRectF &a, const QRectF &b) {
+        return a.left() != b.left() ? a.left() < b.left() : a.top() < b.top();
+    });
+
+    constexpr qreal kMaxPossibleWordGap = 0.055;
+    constexpr qreal kTallBandHeight = 0.08;
+
     struct LineBand {
         QRectF rect;
         qreal refHeight = 0.0;
+        bool alive = true;
+        bool active = true;
+        bool isTall = false;
+        std::multimap<qreal, qsizetype>::iterator cyIt{};
     };
-    QList<LineBand> bands;
-    bands.reserve(boxes.size());
+    struct RightEvict {
+        qreal right = 0.0;
+        qsizetype id = 0;
+        bool operator>(const RightEvict &other) const { return right > other.right; }
+    };
 
-    for (const QRectF &box : boxes) {
-        bool merged = false;
-        for (qsizetype i = bands.size() - 1; i >= 0; --i) {
-            LineBand &band = bands[i];
-            const qreal refH = std::max(band.refHeight, box.height());
-            if (sameVisualLine(band.rect, box) && horizontalGap(band.rect, box) <= maxWordGap(refH)) {
-                band.rect = band.rect.united(box);
-                band.refHeight = refH;
-                merged = true;
+    std::vector<LineBand> allBands;
+    allBands.reserve(size_t(boxes.size()));
+    std::multimap<qreal, qsizetype> activeRegularByCy;
+    std::vector<qsizetype> activeTall;
+    std::priority_queue<RightEvict, std::vector<RightEvict>, std::greater<>> rightHeap;
+    qreal maxRegularHeight = 0.0;
+
+    auto deactivateBand = [&](qsizetype id) {
+        LineBand &band = allBands[size_t(id)];
+        if (!band.active)
+            return;
+        band.active = false;
+        if (band.isTall) {
+            auto it = std::find(activeTall.begin(), activeTall.end(), id);
+            if (it != activeTall.end()) {
+                *it = activeTall.back();
+                activeTall.pop_back();
+            }
+        } else {
+            activeRegularByCy.erase(band.cyIt);
+        }
+    };
+
+    auto activateBand = [&](qsizetype id) {
+        LineBand &band = allBands[size_t(id)];
+        band.active = true;
+        band.isTall = band.rect.height() > kTallBandHeight;
+        if (band.isTall) {
+            activeTall.push_back(id);
+        } else {
+            maxRegularHeight = std::max(maxRegularHeight, band.rect.height());
+            band.cyIt = activeRegularByCy.emplace(band.rect.center().y(), id);
+        }
+        rightHeap.push({band.rect.right(), id});
+    };
+
+    auto retireUpTo = [&](qreal minRight) {
+        while (!rightHeap.empty() && rightHeap.top().right < minRight) {
+            const RightEvict top = rightHeap.top();
+            rightHeap.pop();
+            LineBand &band = allBands[size_t(top.id)];
+            // Lazy deletion: ignore stale heap entries whose band was merged or extended.
+            if (!band.alive || !band.active || band.rect.right() != top.right)
+                continue;
+            deactivateBand(top.id);
+        }
+    };
+
+    std::vector<qsizetype> matches;
+    auto collectMatches = [&](const QRectF &rect, qreal refH, qsizetype ignoreId, std::vector<qsizetype> &out) {
+        out.clear();
+        const qreal cy = rect.center().y();
+        const qreal searchH = std::max(rect.height(), maxRegularHeight);
+        const qreal ySpan = std::max(0.55 * searchH, 0.5 * (rect.height() + maxRegularHeight)) + 1e-6;
+        const auto lo = activeRegularByCy.lower_bound(cy - ySpan);
+        const auto hi = activeRegularByCy.upper_bound(cy + ySpan);
+        for (auto it = lo; it != hi; ++it) {
+            const qsizetype id = it->second;
+            if (id == ignoreId)
+                continue;
+            const LineBand &cand = allBands[size_t(id)];
+            if (!cand.alive || !cand.active)
+                continue;
+            const qreal mergedRefH = std::max(cand.refHeight, refH);
+            if (sameVisualLine(cand.rect, rect) && horizontalGap(cand.rect, rect) <= maxWordGap(mergedRefH))
+                out.push_back(id);
+        }
+        for (const qsizetype id : activeTall) {
+            if (id == ignoreId)
+                continue;
+            const LineBand &cand = allBands[size_t(id)];
+            if (!cand.alive || !cand.active)
+                continue;
+            const qreal mergedRefH = std::max(cand.refHeight, refH);
+            if (sameVisualLine(cand.rect, rect) && horizontalGap(cand.rect, rect) <= maxWordGap(mergedRefH))
+                out.push_back(id);
+        }
+    };
+
+    std::vector<qsizetype> extra;
+    for (const QRectF &box : std::as_const(boxes)) {
+        retireUpTo(box.left() - kMaxPossibleWordGap - 1e-9);
+        collectMatches(box, box.height(), -1, matches);
+        if (matches.empty()) {
+            const qsizetype id = qsizetype(allBands.size());
+            allBands.push_back({box, box.height(), true, false, false, {}});
+            activateBand(id);
+            continue;
+        }
+        const qsizetype targetId = matches[0];
+        deactivateBand(targetId);
+        LineBand &target = allBands[size_t(targetId)];
+        target.rect = target.rect.united(box);
+        target.refHeight = std::max(target.refHeight, box.height());
+        for (size_t k = 1; k < matches.size(); ++k) {
+            const qsizetype otherId = matches[k];
+            deactivateBand(otherId);
+            LineBand &other = allBands[size_t(otherId)];
+            if (!other.alive)
+                continue;
+            other.alive = false;
+            target.rect = target.rect.united(other.rect);
+            target.refHeight = std::max(target.refHeight, other.refHeight);
+        }
+        // Absorb any newly-bridged active neighbors (each merge retires a band
+        // permanently, so total closure work across the entire page is O(B)).
+        for (;;) {
+            collectMatches(target.rect, target.refHeight, targetId, extra);
+            if (extra.empty())
                 break;
+            for (const qsizetype otherId : extra) {
+                deactivateBand(otherId);
+                LineBand &other = allBands[size_t(otherId)];
+                if (!other.alive)
+                    continue;
+                other.alive = false;
+                target.rect = target.rect.united(other.rect);
+                target.refHeight = std::max(target.refHeight, other.refHeight);
             }
         }
-        if (!merged)
-            bands.append({box, box.height()});
+        activateBand(targetId);
     }
 
-    // Fixed-point merge for any out-of-order tokens belonging to the same visual line segment.
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (qsizetype i = 0; i < bands.size() && !changed; ++i) {
-            for (qsizetype j = i + 1; j < bands.size(); ++j) {
-                const qreal refH = std::max(bands[i].refHeight, bands[j].refHeight);
-                if (sameVisualLine(bands[i].rect, bands[j].rect) &&
-                    horizontalGap(bands[i].rect, bands[j].rect) <= maxWordGap(refH)) {
-                    bands[i].rect = bands[i].rect.united(bands[j].rect);
-                    bands[i].refHeight = refH;
-                    bands.removeAt(j);
-                    changed = true;
-                    break;
-                }
-            }
-        }
+    QList<QRectF> bands;
+    bands.reserve(qsizetype(allBands.size()));
+    for (const LineBand &b : allBands) {
+        if (b.alive)
+            bands.append(b.rect);
     }
+    std::sort(bands.begin(), bands.end(), [](const QRectF &a, const QRectF &b) {
+        return a.top() != b.top() ? a.top() < b.top() : a.left() < b.left();
+    });
 
     // 3. Normalize vertical band heights across body lines in the returned range so lines
     //    with only short x-height words match the full line envelope without distorting headings.
     QList<qreal> heights;
     heights.reserve(bands.size());
-    for (const LineBand &b : bands)
-        heights.append(b.rect.height());
+    for (const QRectF &r : std::as_const(bands))
+        heights.append(r.height());
     std::sort(heights.begin(), heights.end());
 
     qreal refLineH = heights[heights.size() / 2];
@@ -474,8 +592,7 @@ QList<QRectF> PdfBook::mergeLineRects(const QList<QRectF> &raw) {
 
     QList<QRectF> out;
     out.reserve(bands.size());
-    for (const LineBand &b : bands) {
-        const QRectF &r = b.rect;
+    for (const QRectF &r : std::as_const(bands)) {
         qreal h = r.height();
         if (h < refLineH && h >= refLineH * 0.20 && refLineH <= h * 2.1)
             h = refLineH;
@@ -489,11 +606,16 @@ QList<QRectF> PdfBook::mergeLineRects(const QList<QRectF> &raw) {
 
     // 4. Keep consecutive bands in the same column vertically non-overlapping so translucent
     //    highlight overlays never create dark double-alpha seams between lines.
+    std::sort(out.begin(), out.end(), [](const QRectF &a, const QRectF &b) {
+        return a.top() != b.top() ? a.top() < b.top() : a.left() < b.left();
+    });
     constexpr qreal minLineSep = 0.0008;
     for (qsizetype i = 0; i < out.size(); ++i) {
         for (qsizetype j = i + 1; j < out.size(); ++j) {
             QRectF &a = out[i];
             QRectF &b = out[j];
+            if (b.top() >= a.bottom() + minLineSep)
+                break;
             if (std::min(a.right(), b.right()) <= std::max(a.left(), b.left()))
                 continue;
             QRectF *upper = a.center().y() <= b.center().y() ? &a : &b;
@@ -610,8 +732,7 @@ PdfBook::Selection PdfBook::selectWord(int page, const QPointF &at) const {
 
 QList<PdfLinkEntry> PdfBook::pageLinks(int page) const {
     QMutexLocker lock(&m_mutex);
-    const auto cached = m_pageLinks.constFind(page);
-    if (cached != m_pageLinks.cend())
+    if (const auto *cached = m_pageLinks.object(page))
         return *cached;
     QList<PdfLinkEntry> entries;
     const int total = pageCount();
@@ -657,7 +778,7 @@ QList<PdfLinkEntry> PdfBook::pageLinks(int page) const {
         if (!entry.rects.isEmpty())
             entries.append(std::move(entry));
     }
-    m_pageLinks.insert(page, entries);
+    m_pageLinks.insert(page, new QList<PdfLinkEntry>(entries), 1);
     return entries;
 }
 
@@ -784,7 +905,8 @@ QJsonArray PdfBook::speakable(const QString &pageText, const QString &bookTitle)
             QStringLiteral("^(?:CHAPTER|PART|BOOK|SECTION|PROLOGUE|EPILOGUE|INTRODUCTION|PREFACE|FOREWORD|AFTERWORD|APPENDIX|ACT|SCENE|CANTO)\\b"));
         if (heading.match(t).hasMatch())
             return false;
-        return t.size() < 50 && t.size() > 3 && t == t.toUpper() && t.contains(QRegularExpression(QStringLiteral("[A-Z]{3}")));
+        static const QRegularExpression threeCaps(QStringLiteral("[A-Z]{3}"));
+        return t.size() < 50 && t.size() > 3 && t == t.toUpper() && t.contains(threeCaps);
     };
     // Drop a page number or running head at the top and bottom.
     qsizetype first = 0, last = lines.size() - 1;

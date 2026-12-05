@@ -96,9 +96,17 @@ public:
     Q_INVOKABLE QVariantList searchAll(const QString &query, int limit = 50) const;
     // Everything marked, as Markdown ("standard" or "obsidian"), for keeping elsewhere.
     Q_INVOKABLE QString markdown(const QString &title, const QString &author, const QString &format = {}) const;
+    // Highlights formatted as RFC-4180 CSV for Readwise import
+    // (Highlight,Title,Author,URL,Note,Location).
+    Q_INVOKABLE QString readwiseCsv(const QString &title, const QString &author, const QString &sourceUrl = {}) const;
     // Saves Markdown notes atomically to disk; returns the written path, or "" on failure.
     Q_INVOKABLE QString exportMarkdownToFile(const QString &filePath, const QString &title, const QString &author,
                                              const QString &format = QStringLiteral("obsidian")) const;
+    // Saves notes as Markdown ("obsidian", "standard") or Readwise CSV ("readwise", "readwise-csv", "csv")
+    // using QSaveFile with direct QFile fallback for Flatpak single-file document portal mounts.
+    Q_INVOKABLE QString exportToFile(const QString &filePath, const QString &title, const QString &author,
+                                     const QString &format = QStringLiteral("obsidian"),
+                                     const QString &sourceUrl = {}) const;
 
     // Resilient W3C Web Annotation offset resolution & healing against chapter text.
     static QPair<qint64, qint64> locateQuote(const QString &chapterText, const QString &quote, const QString &prefix,
@@ -109,8 +117,8 @@ public:
 
     // Used by the undoable commands.
     int insert(Mark mark);
-    void erase(int id);
-    void update(const Mark &mark);
+    bool erase(int id);
+    bool update(const Mark &mark);
     Mark find(int id) const;
     std::shared_ptr<int> idTokenFor(int id);
     void registerIdToken(int id, const std::shared_ptr<int> &token);

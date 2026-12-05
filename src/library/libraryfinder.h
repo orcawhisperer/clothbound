@@ -2,7 +2,9 @@
 
 #include <QObject>
 #include <QStringList>
+#include <QThreadPool>
 #include <QVariantList>
+#include <atomic>
 
 // Looks, once and lightly, for books where people usually keep them
 // (~/Books, ~/Documents/Books, ~/Calibre Library, Documents, Downloads), so an
@@ -23,6 +25,7 @@ public:
     };
 
     explicit LibraryFinder(QObject *parent = nullptr);
+    ~LibraryFinder() override;
 
     QVariantList found() const { return m_found; }
     bool searching() const { return m_searching; }
@@ -48,4 +51,6 @@ private:
     QVariantList m_found;
     bool m_searching = false;
     int m_generation = 0;
+    QThreadPool m_pool;
+    std::atomic_bool m_cancelled{false};
 };

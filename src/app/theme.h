@@ -27,6 +27,8 @@ class Theme : public QObject {
     Q_PROPERTY(QString corners READ corners WRITE setCorners NOTIFY changed)
     Q_PROPERTY(bool light READ light NOTIFY changed)
     Q_PROPERTY(bool omarchy READ omarchy NOTIFY changed)
+    Q_PROPERTY(bool omarchyAvailable READ omarchyAvailable NOTIFY changed)
+    Q_PROPERTY(bool hyprlandAvailable READ hyprlandAvailable CONSTANT)
     Q_PROPERTY(QString background READ background NOTIFY changed)
     Q_PROPERTY(QString surface READ surface NOTIFY changed)
     Q_PROPERTY(QString sunken READ sunken NOTIFY changed)
@@ -89,6 +91,8 @@ public:
     void setCorners(const QString &corners);
     bool light() const { return m_light; }
     bool omarchy() const { return m_omarchy; }
+    bool omarchyAvailable() const { return m_omarchyAvailable; }
+    bool hyprlandAvailable() const { return !m_hyprSocketDir.isEmpty(); }
     QString background() const { return color("background"); }
     QString surface() const { return color("lighter_background"); }
     QString sunken() const { return color("dark_background"); }
@@ -175,6 +179,7 @@ private:
     SystemColorScheme m_systemColorScheme = SystemColorScheme::Unknown;
     bool m_light = false;
     bool m_omarchy = false;
+    bool m_omarchyAvailable = false;
     bool m_reducedMotion = false;
     QFileSystemWatcher m_watcher;
     QTimer m_debounce;

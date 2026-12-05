@@ -2,6 +2,7 @@
 
 #include <QCoreApplication>
 #include <QFileInfo>
+#include <QRegularExpression>
 #include <QScopeGuard>
 #include <QSqlError>
 #include <QSqlQuery>
@@ -9,10 +10,13 @@
 #include <QUrl>
 #include <QVariant>
 #include <QtGlobal>
+#include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <memory>
 
 namespace {
-thread_local int s_savepointDepth = 0;
+thread_local QHash<QString, int> s_savepointDepths;
 
 void setError(QString *errorOut, const QString &message) {
     if (errorOut)
@@ -31,15 +35,17 @@ bool execChecked(QSqlQuery &query, QString *errorOut) {
 
 LibrarySavepoint::LibrarySavepoint(QSqlDatabase database, const char *label)
     : m_db(std::move(database)),
-      m_name(QStringLiteral("%1_%2").arg(QLatin1String(label)).arg(s_savepointDepth + 1)) {
-    Q_ASSERT(s_savepointDepth >= 0);
+      m_connectionName(m_db.connectionName()),
+      m_name(QStringLiteral("%1_%2").arg(QLatin1String(label)).arg(s_savepointDepths.value(m_connectionName, 0) + 1)) {
+    Q_ASSERT(s_savepointDepths.value(m_connectionName, 0) >= 0);
     if (!m_db.isOpen())
         return;
     QSqlQuery q(m_db);
     m_active = q.exec(QStringLiteral("SAVEPOINT ") + m_name);
     if (m_active) {
-        ++s_savepointDepth;
-        Q_ASSERT(s_savepointDepth > 0);
+        const int nextDepth = s_savepointDepths.value(m_connectionName, 0) + 1;
+        s_savepointDepths.insert(m_connectionName, nextDepth);
+        Q_ASSERT(nextDepth > 0);
     } else {
         qWarning("Library: SAVEPOINT %s failed: %s", label, qPrintable(q.lastError().text()));
     }
@@ -48,9 +54,13 @@ LibrarySavepoint::LibrarySavepoint(QSqlDatabase database, const char *label)
 bool LibrarySavepoint::commit() {
     if (!m_active)
         return false;
-    Q_ASSERT(s_savepointDepth > 0);
+    const int curDepth = s_savepointDepths.value(m_connectionName, 0);
+    Q_ASSERT(curDepth > 0);
     m_active = false;
-    --s_savepointDepth;
+    if (curDepth <= 1)
+        s_savepointDepths.remove(m_connectionName);
+    else
+        s_savepointDepths.insert(m_connectionName, curDepth - 1);
     QSqlQuery q(m_db);
     if (q.exec(QStringLiteral("RELEASE SAVEPOINT ") + m_name))
         return true;
@@ -64,9 +74,13 @@ bool LibrarySavepoint::commit() {
 void LibrarySavepoint::rollback() {
     if (!m_active)
         return;
-    Q_ASSERT(s_savepointDepth > 0);
+    const int curDepth = s_savepointDepths.value(m_connectionName, 0);
+    Q_ASSERT(curDepth > 0);
     m_active = false;
-    --s_savepointDepth;
+    if (curDepth <= 1)
+        s_savepointDepths.remove(m_connectionName);
+    else
+        s_savepointDepths.insert(m_connectionName, curDepth - 1);
     QSqlQuery q(m_db);
     q.exec(QStringLiteral("ROLLBACK TO SAVEPOINT ") + m_name);
     q.exec(QStringLiteral("RELEASE SAVEPOINT ") + m_name);
@@ -75,10 +89,17 @@ void LibrarySavepoint::rollback() {
 LibrarySavepoint::~LibrarySavepoint() {
     rollback();
     Q_ASSERT(!m_active);
-    Q_ASSERT(s_savepointDepth >= 0);
+    Q_ASSERT(s_savepointDepths.value(m_connectionName, 0) >= 0);
 }
 
-int LibrarySavepoint::activeDepth() { return s_savepointDepth; }
+int LibrarySavepoint::activeDepth(const QString &connectionName) {
+    if (!connectionName.isEmpty())
+        return s_savepointDepths.value(connectionName, 0);
+    int total = 0;
+    for (auto it = s_savepointDepths.cbegin(); it != s_savepointDepths.cend(); ++it)
+        total += it.value();
+    return total;
+}
 
 namespace LibrarySchema {
 
@@ -95,20 +116,35 @@ bool configureConnection(QSqlDatabase &db, bool readOnly, QString *errorOut) {
         setError(errorOut, db.lastError().text());
         return false;
     }
-    QSqlQuery pragma(db);
+    auto execPragma = [&](const QString &sql, bool required) -> bool {
+        QSqlQuery pragma(db);
+        if (pragma.exec(sql))
+            return true;
+        if (required) {
+            setError(errorOut, pragma.lastError().text());
+            return false;
+        }
+        qWarning("Library: %s failed: %s", qPrintable(sql), qPrintable(pragma.lastError().text()));
+        return true;
+    };
     // Set busy_timeout first so journal_mode=WAL (when read-write) or reads
     // wait rather than failing immediately with SQLITE_BUSY.
-    pragma.exec(QStringLiteral("PRAGMA busy_timeout=3000"));
-    if (readOnly) {
-        pragma.exec(QStringLiteral("PRAGMA query_only=ON"));
-    } else {
-        pragma.exec(QStringLiteral("PRAGMA journal_mode=WAL"));
-        pragma.exec(QStringLiteral("PRAGMA synchronous=NORMAL"));
-        pragma.exec(QStringLiteral("PRAGMA foreign_keys=ON"));
+    if (!execPragma(QStringLiteral("PRAGMA busy_timeout=3000"), true))
+        return false;
+    if (!readOnly) {
+        if (!execPragma(QStringLiteral("PRAGMA journal_mode=WAL"), true))
+            return false;
+        execPragma(QStringLiteral("PRAGMA synchronous=NORMAL"), false);
+        if (!execPragma(QStringLiteral("PRAGMA foreign_keys=ON"), true))
+            return false;
     }
-    pragma.exec(QStringLiteral("PRAGMA temp_store=MEMORY"));
-    pragma.exec(QStringLiteral("PRAGMA cache_size=-16000"));
-    pragma.exec(QStringLiteral("PRAGMA mmap_size=67108864"));
+    execPragma(QStringLiteral("PRAGMA temp_store=MEMORY"), false);
+    execPragma(QStringLiteral("PRAGMA cache_size=-16000"), false);
+    execPragma(QStringLiteral("PRAGMA mmap_size=67108864"), false);
+    if (readOnly) {
+        if (!execPragma(QStringLiteral("PRAGMA query_only=ON"), true))
+            return false;
+    }
     return true;
 }
 
@@ -211,6 +247,12 @@ bool hasTable(const QSqlDatabase &db, const QString &table, bool *out, QString *
 
 bool hasColumn(const QSqlDatabase &db, const QString &table, const QString &column, bool *out, QString *errorOut) {
     Q_ASSERT(out != nullptr);
+    static const QRegularExpression validTable(QStringLiteral("^[A-Za-z_][A-Za-z0-9_]*$"));
+    if (!validTable.match(table).hasMatch()) {
+        *out = false;
+        setError(errorOut, QStringLiteral("Invalid SQLite table identifier: %1").arg(table));
+        return false;
+    }
     QSqlQuery cols(db);
     if (!cols.exec(QStringLiteral("PRAGMA table_info(%1)").arg(table))) {
         setError(errorOut, cols.lastError().text());
@@ -304,10 +346,11 @@ bool migrate(QSqlDatabase &db, QString *errorOut) {
     };
 
     // SQLite ignores PRAGMA foreign_keys inside an active transaction/savepoint,
-    // so toggle it outside the migration savepoint when rebuilding child tables
+    // so toggle it outside the migration transaction when rebuilding child tables
     // for v5 ON DELETE CASCADE and unconditionally restore foreign_keys = ON
-    // after the savepoint finishes (committed or rolled back).
-    const bool toggleForeignKeys = (version < 5 && LibrarySavepoint::activeDepth() == 0);
+    // after the transaction finishes (committed or rolled back).
+    const bool hasOuterTx = LibrarySavepoint::activeDepth(db.connectionName()) > 0;
+    const bool toggleForeignKeys = (version < 5 && !hasOuterTx);
     bool fkNeedsRestore = false;
     if (toggleForeignKeys) {
         QSqlQuery fkOff(db);
@@ -325,11 +368,72 @@ bool migrate(QSqlDatabase &db, QString *errorOut) {
     });
 
     {
-        LibrarySavepoint sp(db, "migrate");
-        if (!sp.isActive()) {
-            setError(errorOut, db.lastError().text());
+        bool immediateTxActive = false;
+        auto rollbackImmediate = qScopeGuard([&] {
+            if (immediateTxActive) {
+                QSqlQuery rb(db);
+                rb.exec(QStringLiteral("ROLLBACK"));
+                immediateTxActive = false;
+            }
+        });
+        std::unique_ptr<LibrarySavepoint> sp;
+        if (!hasOuterTx) {
+            // Acquire RESERVED write lock immediately so concurrent processes
+            // cannot race through schema migration (eliminates TOCTOU).
+            QSqlQuery beginQ(db);
+            if (!beginQ.exec(QStringLiteral("BEGIN IMMEDIATE"))) {
+                setError(errorOut, beginQ.lastError().text());
+                return false;
+            }
+            immediateTxActive = true;
+        } else {
+            sp = std::make_unique<LibrarySavepoint>(db, "migrate");
+            if (!sp->isActive()) {
+                setError(errorOut, db.lastError().text());
+                return false;
+            }
+        }
+
+        // Re-read PRAGMA user_version inside the write lock in case another
+        // process migrated while we waited for BEGIN IMMEDIATE.
+        {
+            QSqlQuery vq(db);
+            if (!vq.exec(QStringLiteral("PRAGMA user_version")) || !vq.next()) {
+                setError(errorOut, vq.lastError().text());
+                return false;
+            }
+            version = vq.value(0).toInt();
+        }
+        if (version > kLatestVersion) {
+            setError(errorOut,
+                     QCoreApplication::translate(
+                         "Library", "This library was created by a newer version of Clothbound (schema %1; supported up to %2).")
+                         .arg(version)
+                         .arg(kLatestVersion));
             return false;
         }
+
+        auto finishTx = [&]() -> bool {
+            if (sp) {
+                if (!sp->commit()) {
+                    setError(errorOut, db.lastError().text());
+                    return false;
+                }
+                return true;
+            }
+            QSqlQuery commitQ(db);
+            if (!commitQ.exec(QStringLiteral("COMMIT"))) {
+                setError(errorOut, commitQ.lastError().text());
+                return false;
+            }
+            immediateTxActive = false;
+            return true;
+        };
+
+        if (version == kLatestVersion) {
+            if (!finishTx())
+                return false;
+        } else {
 
         // Migration 1: base schema + content fingerprint column/index.
         if (version < 1) {
@@ -520,8 +624,18 @@ bool migrate(QSqlDatabase &db, QString *errorOut) {
                 return false;
         }
 
-        if (!sp.commit()) {
-            setError(errorOut, db.lastError().text());
+        // Migration 6: secondary indexes for startup book_settings key scans
+        // and reading_days daily aggregation queries.
+        if (version < 6) {
+            const QStringList v6 = {
+                QStringLiteral("CREATE INDEX IF NOT EXISTS idx_book_settings_key ON book_settings (key)"),
+                QStringLiteral("CREATE INDEX IF NOT EXISTS idx_reading_days_day ON reading_days (day)"),
+            };
+            if (!execList(v6) || !setVersion(6))
+                return false;
+        }
+
+        if (!finishTx())
             return false;
         }
     }
@@ -558,7 +672,8 @@ BookRecord readBookRecord(const QSqlQuery &query) {
     r.subjects = query.value(i++).toString();
     r.isbn = query.value(i++).toString();
     r.series = query.value(i++).toString();
-    r.seriesIndex = query.value(i++).toDouble();
+    const double rawSeriesIndex = query.value(i++).toDouble();
+    r.seriesIndex = std::isfinite(rawSeriesIndex) ? rawSeriesIndex : 0.0;
     r.workKey = query.value(i++).toString();
     r.chapters = query.value(i++).toInt();
     r.pages = query.value(i++).toInt();
@@ -568,7 +683,8 @@ BookRecord readBookRecord(const QSqlQuery &query) {
     r.addedAt = query.value(i++).toLongLong();
     r.openedAt = query.value(i++).toLongLong();
     r.finishedAt = query.value(i++).toLongLong();
-    r.progress = query.value(i++).toDouble();
+    const double rawProgress = query.value(i++).toDouble();
+    r.progress = std::isfinite(rawProgress) ? std::clamp(rawProgress, 0.0, 1.0) : 0.0;
     r.position = query.value(i++).toString();
     r.secondsRead = query.value(i++).toLongLong();
     r.missing = query.value(i++).toBool();
@@ -779,7 +895,7 @@ bool writeChapterLengths(QSqlDatabase &db, int bookId, const QList<int> &lengths
             return false;
         }
     }
-    if (total > 0) {
+    {
         QSqlQuery update(db);
         update.prepare(QStringLiteral("UPDATE books SET length = ? WHERE id = ?"));
         update.addBindValue(total);
@@ -882,12 +998,14 @@ bool removeFolderAndMarkMissing(QSqlDatabase &db, const QString &folder, const Q
     del.addBindValue(folder);
     if (!execChecked(del, errorOut))
         return false;
-    for (const int id : idsToMarkMissing) {
+    if (!idsToMarkMissing.isEmpty()) {
         QSqlQuery update(db);
         update.prepare(QStringLiteral("UPDATE books SET missing = 1 WHERE id = ?"));
-        update.addBindValue(id);
-        if (!execChecked(update, errorOut))
-            return false;
+        for (const int id : idsToMarkMissing) {
+            update.bindValue(0, id);
+            if (!execChecked(update, errorOut))
+                return false;
+        }
     }
     if (!sp.commit()) {
         setError(errorOut, db.lastError().text());
@@ -904,11 +1022,11 @@ bool updateMissingFlags(QSqlDatabase &db, const QList<QPair<int, bool>> &updates
         setError(errorOut, db.lastError().text());
         return false;
     }
+    QSqlQuery update(db);
+    update.prepare(QStringLiteral("UPDATE books SET missing = ? WHERE id = ?"));
     for (const auto &[id, missing] : updates) {
-        QSqlQuery update(db);
-        update.prepare(QStringLiteral("UPDATE books SET missing = ? WHERE id = ?"));
-        update.addBindValue(missing ? 1 : 0);
-        update.addBindValue(id);
+        update.bindValue(0, missing ? 1 : 0);
+        update.bindValue(1, id);
         if (!execChecked(update, errorOut))
             return false;
     }
@@ -996,6 +1114,32 @@ bool addBookToCollection(QSqlDatabase &db, int bookId, int collectionId, qint64 
     query.addBindValue(collectionId);
     query.addBindValue(addedAt);
     return execChecked(query, errorOut);
+}
+
+bool addBooksToCollection(QSqlDatabase &db, const QList<QPair<int, int>> &bookCollectionPairs, qint64 addedAt,
+                          QString *errorOut) {
+    if (bookCollectionPairs.isEmpty())
+        return true;
+    LibrarySavepoint sp(db, "batch_collection_add");
+    if (!sp.isActive()) {
+        setError(errorOut, db.lastError().text());
+        return false;
+    }
+    QSqlQuery query(db);
+    query.prepare(
+        QStringLiteral("INSERT OR IGNORE INTO book_collections (book_id, collection_id, added_at) VALUES (?, ?, ?)"));
+    for (const auto &[bookId, collectionId] : bookCollectionPairs) {
+        query.bindValue(0, bookId);
+        query.bindValue(1, collectionId);
+        query.bindValue(2, addedAt);
+        if (!execChecked(query, errorOut))
+            return false;
+    }
+    if (!sp.commit()) {
+        setError(errorOut, db.lastError().text());
+        return false;
+    }
+    return true;
 }
 
 bool removeBookFromCollection(QSqlDatabase &db, int bookId, int collectionId, QString *errorOut) {

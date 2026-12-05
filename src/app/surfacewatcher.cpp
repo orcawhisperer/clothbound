@@ -1,18 +1,48 @@
 #include "app/surfacewatcher.h"
 
 #include <QEvent>
+#include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QLocalSocket>
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QWindow>
+#ifdef Q_OS_UNIX
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace {
 constexpr qsizetype kMaxHyprBufferBytes = 64 * 1024;
 constexpr int kMaxHyprReconnectAttempts = 5;
 constexpr int kHyprCoalesceMs = 30;
 const QByteArray kDisableOccludedFlag = QByteArrayLiteral("--disable-backgrounding-occluded-windows");
+
+bool isOwnedDir(const QString &path) {
+#ifdef Q_OS_UNIX
+    struct stat st {};
+    return ::lstat(QFile::encodeName(path).constData(), &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == ::geteuid();
+#else
+    const QFileInfo fi(path);
+    return fi.exists() && fi.isDir() && !fi.isSymLink();
+#endif
+}
+
+bool isOwnedSocket(const QString &path) {
+#ifdef Q_OS_UNIX
+    struct stat st {};
+    return ::lstat(QFile::encodeName(path).constData(), &st) == 0 && S_ISSOCK(st.st_mode) && st.st_uid == ::geteuid();
+#else
+    const QFileInfo fi(path);
+    return fi.exists() && !fi.isSymLink();
+#endif
+}
+
+bool isValidHyprSignature(const QString &signature) {
+    return !signature.isEmpty() && !signature.contains(QLatin1Char('/')) &&
+           !signature.contains(QLatin1Char('\\')) && !signature.contains(QStringLiteral(".."));
+}
 }  // namespace
 
 SurfaceWatcher::SurfaceWatcher(QObject *parent) : QObject(parent) {
@@ -218,16 +248,17 @@ QString SurfaceWatcher::hyprEventSocketPath() const {
     if (QGuiApplication::platformName() != QLatin1String("wayland"))
         return {};
     const QString signature = qEnvironmentVariable("HYPRLAND_INSTANCE_SIGNATURE");
-    if (signature.isEmpty())
+    if (!isValidHyprSignature(signature))
         return {};
     const QString runtime = qEnvironmentVariable("XDG_RUNTIME_DIR");
     if (!runtime.isEmpty()) {
         const QString socket = runtime + QStringLiteral("/hypr/") + signature + QStringLiteral("/.socket2.sock");
-        if (QFileInfo::exists(socket))
+        if (isOwnedSocket(socket))
             return socket;
     }
-    const QString legacy = QStringLiteral("/tmp/hypr/") + signature + QStringLiteral("/.socket2.sock");
-    return QFileInfo::exists(legacy) ? legacy : QString();
+    const QString legacyDir = QStringLiteral("/tmp/hypr/") + signature;
+    const QString legacy = legacyDir + QStringLiteral("/.socket2.sock");
+    return (isOwnedDir(legacyDir) && isOwnedSocket(legacy)) ? legacy : QString();
 }
 
 void SurfaceWatcher::disconnectHyprEvents() {

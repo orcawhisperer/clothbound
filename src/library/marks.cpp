@@ -51,17 +51,80 @@ QString formatBlockquote(const QString &raw) {
 QString yamlEscape(QString value) {
     value.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
     value.replace(QLatin1Char('"'), QStringLiteral("\\\""));
+    value.replace(QStringLiteral("\r\n"), QStringLiteral(" "));
+    value.replace(QLatin1Char('\r'), QLatin1Char(' '));
     value.replace(QLatin1Char('\n'), QLatin1Char(' '));
+    return QLatin1Char('"') + value + QLatin1Char('"');
+}
+
+QString sanitizeInline(QString value) {
+    value.replace(QStringLiteral("\r\n"), QStringLiteral(" "));
+    value.replace(QLatin1Char('\r'), QLatin1Char(' '));
+    value.replace(QLatin1Char('\n'), QLatin1Char(' '));
+    return value;
+}
+
+QString normalizeLf(QString value) {
+    value.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    value.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    return value;
+}
+
+QString csvEscape(QString value) {
+    const bool needsQuotes = value.contains(QLatin1Char(',')) || value.contains(QLatin1Char('"')) ||
+                             value.contains(QLatin1Char('\n')) || value.contains(QLatin1Char('\r'));
+    if (!needsQuotes)
+        return value;
+    value.replace(QLatin1Char('"'), QStringLiteral("\"\""));
     return QLatin1Char('"') + value + QLatin1Char('"');
 }
 
 QString safeFileName(QString title) {
     title = title.trimmed();
     static const QRegularExpression bad(QStringLiteral(R"([\\/:*?"<>|\x00-\x1f]+)"));
+    static const QRegularExpression spaces(QStringLiteral(R"(\s+)"));
     title.replace(bad, QStringLiteral("-"));
-    title.replace(QRegularExpression(QStringLiteral(R"(\s+)")), QStringLiteral(" "));
+    title.replace(spaces, QStringLiteral(" "));
     title = title.left(120).trimmed();
     return title.isEmpty() ? QStringLiteral("clothbound-notes") : title;
+}
+
+QString writeExportPayload(const QString &filePath, const QString &title, const QString &defaultExt,
+                           const QByteArray &payload) {
+    QString target = filePath.trimmed();
+    if (target.startsWith(QLatin1String("file://"), Qt::CaseInsensitive)) {
+        const QUrl url(target);
+        if (url.isLocalFile())
+            target = url.toLocalFile();
+    }
+    if (target.isEmpty()) {
+        QString docs = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+        if (docs.isEmpty())
+            docs = QDir::homePath();
+        target = QDir(docs).filePath(QStringLiteral("Clothbound Notes/%1.%2").arg(safeFileName(title), defaultExt));
+    }
+    const QFileInfo info(target);
+    if (!QFileInfo::exists(info.absolutePath()) && !QDir().mkpath(info.absolutePath())) {
+        qWarning("marks: failed to create directory %s", qPrintable(info.absolutePath()));
+        return {};
+    }
+    const QString absoluteTarget = info.absoluteFilePath();
+    QSaveFile saveFile(absoluteTarget);
+    if (saveFile.open(QIODevice::WriteOnly)) {
+        if (saveFile.write(payload) == payload.size() && saveFile.commit())
+            return absoluteTarget;
+        saveFile.cancelWriting();
+    }
+    // Single-file Flatpak XDG Document Portal mounts disallow creating sibling
+    // temp files next to the granted path; fall back to direct truncate write.
+    QFile direct(absoluteTarget);
+    if (!direct.open(QIODevice::WriteOnly | QIODevice::Truncate) || direct.write(payload) != payload.size() ||
+        !direct.flush()) {
+        qWarning("marks: failed to write %s: %s", qPrintable(absoluteTarget), qPrintable(direct.errorString()));
+        return {};
+    }
+    direct.close();
+    return absoluteTarget;
 }
 
 // Scores how closely `haystack` around [pos, pos + len) matches expected prefix/suffix.
@@ -135,9 +198,21 @@ int contextScore(const QString &haystack, qsizetype pos, qsizetype len, const QS
 // non-colliding id and rebinds every undo command for that logical mark.
 class Place : public QUndoCommand {
 public:
-    Place(Marks *marks, const Mark &mark, std::shared_ptr<int> idToken, bool adding, const QString &text)
-        : QUndoCommand(text), m_marks(marks), m_mark(mark), m_idToken(std::move(idToken)), m_adding(adding) {}
-    void redo() override { m_adding ? put() : take(); }
+    Place(Marks *marks, const Mark &mark, std::shared_ptr<int> idToken, bool adding, const QString &text,
+          bool alreadyApplied = false)
+        : QUndoCommand(text),
+          m_marks(marks),
+          m_mark(mark),
+          m_idToken(std::move(idToken)),
+          m_adding(adding),
+          m_skipFirstRedo(alreadyApplied) {}
+    void redo() override {
+        if (m_skipFirstRedo) {
+            m_skipFirstRedo = false;
+            return;
+        }
+        m_adding ? put() : take();
+    }
     void undo() override { m_adding ? take() : put(); }
     int id() const { return *m_idToken; }
 
@@ -168,6 +243,7 @@ private:
     Mark m_mark;
     std::shared_ptr<int> m_idToken;
     bool m_adding;
+    bool m_skipFirstRedo = false;
 };
 
 // Edits a single user-editable field (note or color) against the live mark
@@ -178,14 +254,21 @@ public:
     enum class Field { Note, Color };
 
     Change(Marks *marks, std::shared_ptr<int> idToken, Field field, QString beforeValue, QString afterValue,
-           const QString &text)
+           const QString &text, bool alreadyApplied = false)
         : QUndoCommand(text),
           m_marks(marks),
           m_idToken(std::move(idToken)),
           m_field(field),
           m_before(std::move(beforeValue)),
-          m_after(std::move(afterValue)) {}
-    void redo() override { apply(m_after); }
+          m_after(std::move(afterValue)),
+          m_skipFirstRedo(alreadyApplied) {}
+    void redo() override {
+        if (m_skipFirstRedo) {
+            m_skipFirstRedo = false;
+            return;
+        }
+        apply(m_after);
+    }
     void undo() override { apply(m_before); }
 
 private:
@@ -208,7 +291,115 @@ private:
     Field m_field;
     QString m_before;
     QString m_after;
+    bool m_skipFirstRedo = false;
 };
+
+struct CollapsedChapter {
+    bool built = false;
+    QString collapsed;
+    QList<int> origIdx;
+
+    void ensure(const QString &chapterText) {
+        if (built)
+            return;
+        built = true;
+        collapsed.reserve(chapterText.size());
+        origIdx.reserve(chapterText.size());
+        bool inSpace = true;
+        for (int i = 0; i < chapterText.size(); ++i) {
+            const QChar c = chapterText[i];
+            if (c.isSpace()) {
+                if (!inSpace) {
+                    collapsed.append(QLatin1Char(' '));
+                    origIdx.append(i);
+                    inSpace = true;
+                }
+            } else {
+                collapsed.append(c);
+                origIdx.append(i);
+                inSpace = false;
+            }
+        }
+        if (!collapsed.isEmpty() && collapsed.endsWith(QLatin1Char(' '))) {
+            collapsed.chop(1);
+            origIdx.removeLast();
+        }
+    }
+};
+
+QPair<qint64, qint64> locateQuoteWithCache(const QString &chapterText, const QString &quote, const QString &prefix,
+                                           const QString &suffix, qint64 hintStart, CollapsedChapter &cache) {
+    if (chapterText.isEmpty() || quote.isEmpty())
+        return {-1, -1};
+
+    // Fast path: hint offset matches verbatim AND matches full W3C prefix/suffix
+    // context (falling back to full scored search if context mismatches so
+    // repeated phrases never silently anchor to the wrong occurrence).
+    if (hintStart >= 0 && quote.size() <= chapterText.size() &&
+        hintStart <= chapterText.size() - quote.size() &&
+        QStringView(chapterText).mid(qsizetype(hintStart), quote.size()) == quote) {
+        int expectedScore = 0;
+        if (!prefix.isEmpty())
+            expectedScore += int(prefix.size()) * 4 + 40;
+        if (!suffix.isEmpty())
+            expectedScore += int(suffix.size()) * 4 + 40;
+        if (expectedScore == 0 ||
+            contextScore(chapterText, qsizetype(hintStart), quote.size(), prefix, suffix) == expectedScore) {
+            return {hintStart, hintStart + quote.size()};
+        }
+    }
+
+    // Pass 1: exact substring search, disambiguated by W3C prefix/suffix and proximity.
+    qint64 bestPos = -1;
+    int bestScore = -1;
+    qint64 bestDist = std::numeric_limits<qint64>::max();
+    qsizetype pos = 0;
+    while ((pos = chapterText.indexOf(quote, pos)) != -1) {
+        const int score = contextScore(chapterText, pos, quote.size(), prefix, suffix);
+        const qint64 dist = hintStart >= 0 ? std::abs(qint64(pos) - hintStart) : qint64(pos);
+        if (score > bestScore || (score == bestScore && dist < bestDist)) {
+            bestScore = score;
+            bestDist = dist;
+            bestPos = qint64(pos);
+        }
+        pos += 1;
+    }
+    if (bestPos >= 0)
+        return {bestPos, bestPos + quote.size()};
+
+    // Pass 2: whitespace-collapsed search (marks store simplified quotes).
+    const QString normQuote = quote.simplified();
+    if (normQuote.isEmpty())
+        return {-1, -1};
+    cache.ensure(chapterText);
+    const QString &collapsed = cache.collapsed;
+    const QList<int> &origIdx = cache.origIdx;
+
+    const QString normPrefix = prefix.simplified();
+    const QString normSuffix = suffix.simplified();
+    qint64 bestNormStart = -1;
+    qint64 bestNormEnd = -1;
+    bestScore = -1;
+    bestDist = std::numeric_limits<qint64>::max();
+    pos = 0;
+    while ((pos = collapsed.indexOf(normQuote, pos)) != -1) {
+        const int score = contextScore(collapsed, pos, normQuote.size(), normPrefix, normSuffix);
+        const qint64 mappedStart = origIdx[int(pos)];
+        const qint64 mappedEnd = origIdx[int(pos + normQuote.size() - 1)] + 1;
+        const qint64 dist = hintStart >= 0 ? std::abs(mappedStart - hintStart) : mappedStart;
+        if (score > bestScore || (score == bestScore && dist < bestDist)) {
+            bestScore = score;
+            bestDist = dist;
+            bestNormStart = mappedStart;
+            bestNormEnd = mappedEnd;
+        }
+        pos += 1;
+    }
+    if (bestNormStart >= 0)
+        return {bestNormStart, bestNormEnd};
+
+    return {-1, -1};
+}
 }  // namespace
 
 Marks::Marks(Library *library, QObject *parent)
@@ -347,12 +538,18 @@ void Marks::remapIdToken(int oldId, int newId, const std::shared_ptr<int> &token
 
 int Marks::insert(Mark mark) {
     Q_ASSERT(QThread::currentThread() == thread());
-    if (m_bookId <= 0)
+    if (m_bookId <= 0 || !m_library || m_library->isReadOnly())
+        return 0;
+    QSqlDatabase db = m_library->database();
+    if (!db.isOpen())
         return 0;
     if (!mark.created.isValid())
         mark.created = QDateTime::currentDateTime();
     mark.updated = QDateTime::currentDateTime();
-    QSqlDatabase db = m_library->database();
+
+    LibrarySavepoint sp(db, "marks_insert");
+    if (!sp.isActive())
+        return 0;
 
     int dbNextId = 1;
     {
@@ -360,7 +557,7 @@ int Marks::insert(Mark mark) {
         if (maxQ.exec(QStringLiteral("SELECT COALESCE(MAX(id), 0) + 1 FROM annotations")) && maxQ.next())
             dbNextId = qMax(1, maxQ.value(0).toInt());
     }
-    m_minNextId = qMax(m_minNextId, dbNextId);
+    const int minCandidate = qMax(m_minNextId, dbNextId);
 
     // Guard undo-of-delete against SQLite rowid reuse: if an external writer
     // claimed `mark.id` while this mark was deleted, allocate a fresh id rather
@@ -372,13 +569,13 @@ int Marks::insert(Mark mark) {
         exists.prepare(QStringLiteral("SELECT 1 FROM annotations WHERE id = ?"));
         exists.addBindValue(mark.id);
         if (exists.exec() && exists.next()) {
-            mark.id = m_minNextId;
+            mark.id = minCandidate;
             useExplicitId = true;
         } else {
             useExplicitId = true;
         }
-    } else if (m_minNextId > dbNextId) {
-        mark.id = m_minNextId;
+    } else if (minCandidate > dbNextId) {
+        mark.id = minCandidate;
         useExplicitId = true;
     }
 
@@ -401,8 +598,11 @@ int Marks::insert(Mark mark) {
         qWarning("marks: %s", qPrintable(query.lastError().text()));
         return 0;
     }
-    mark.id = query.lastInsertId().toInt();
-    m_minNextId = qMax(m_minNextId, mark.id + 1);
+    const int insertedId = query.lastInsertId().toInt();
+    if (insertedId <= 0 || !sp.commit())
+        return 0;
+    mark.id = insertedId;
+    m_minNextId = qMax(minCandidate, mark.id + 1);
     const auto at = std::lower_bound(m_marks.begin(), m_marks.end(), mark, before);
     const int row = int(at - m_marks.begin());
     Q_ASSERT(row >= 0 && row <= m_marks.size());
@@ -416,11 +616,13 @@ int Marks::insert(Mark mark) {
     return mark.id;
 }
 
-void Marks::erase(int id) {
+bool Marks::erase(int id) {
     Q_ASSERT(QThread::currentThread() == thread());
+    if (!m_library || m_library->isReadOnly() || !m_library->database().isOpen())
+        return false;
     const int row = rowOf(id);
     if (row < 0)
-        return;
+        return false;
     Q_ASSERT(row >= 0 && row < m_marks.size());
     const bool wasHighlight = (m_marks[row].kind == QLatin1String("highlight"));
     QSqlQuery query(m_library->database());
@@ -429,7 +631,7 @@ void Marks::erase(int id) {
     query.addBindValue(m_bookId);
     if (!query.exec()) {
         qWarning("marks: %s", qPrintable(query.lastError().text()));
-        return;
+        return false;
     }
     m_minNextId = qMax(m_minNextId, id + 1);
     m_searchCache.remove(id);
@@ -439,13 +641,16 @@ void Marks::erase(int id) {
     if (wasHighlight)
         m_library->adjustHighlightCount(m_bookId, -1);
     emit changed();
+    return true;
 }
 
-void Marks::update(const Mark &mark) {
+bool Marks::update(const Mark &mark) {
     Q_ASSERT(QThread::currentThread() == thread());
+    if (!m_library || m_library->isReadOnly() || !m_library->database().isOpen())
+        return false;
     const int row = rowOf(mark.id);
     if (row < 0)
-        return;
+        return false;
     Q_ASSERT(row >= 0 && row < m_marks.size());
     Mark changed = mark;
     changed.updated = QDateTime::currentDateTime();
@@ -463,7 +668,7 @@ void Marks::update(const Mark &mark) {
     query.addBindValue(m_bookId);
     if (!query.exec()) {
         qWarning("marks: %s", qPrintable(query.lastError().text()));
-        return;
+        return false;
     }
     const bool reordered = m_marks[row].start != changed.start || m_marks[row].chapter != changed.chapter;
     m_marks[row] = changed;
@@ -475,12 +680,13 @@ void Marks::update(const Mark &mark) {
         emit dataChanged(index(row), index(row));
     }
     emit this->changed();
+    return true;
 }
 
 int Marks::addBookmark(int chapter, qint64 offset, const QString &text, const QString &label, const QString &prefix,
                        const QString &suffix) {
     Q_ASSERT(QThread::currentThread() == thread());
-    if (m_bookId <= 0 || !m_library->database().isOpen())
+    if (m_bookId <= 0 || !m_library || m_library->isReadOnly() || !m_library->database().isOpen())
         return 0;
     Mark mark;
     mark.kind = QStringLiteral("bookmark");
@@ -490,16 +696,20 @@ int Marks::addBookmark(int chapter, qint64 offset, const QString &text, const QS
     mark.label = label;
     mark.prefix = prefix.simplified().right(80);
     mark.suffix = suffix.simplified().left(80);
-    auto token = std::make_shared<int>(0);
-    auto *command = new Place(this, mark, token, true, tr("Add the bookmark"));
-    m_undo->push(command);
-    return command->id();
+    const int inserted = insert(mark);
+    if (inserted <= 0)
+        return 0;
+    mark.id = inserted;
+    auto token = std::make_shared<int>(inserted);
+    registerIdToken(inserted, token);
+    m_undo->push(new Place(this, mark, token, true, tr("Add the bookmark"), true));
+    return inserted;
 }
 
 int Marks::addHighlight(int chapter, qint64 start, qint64 end, const QString &text, const QString &color,
                         const QString &label, const QString &prefix, const QString &suffix) {
     Q_ASSERT(QThread::currentThread() == thread());
-    if (end <= start || m_bookId <= 0 || !m_library->database().isOpen())
+    if (end <= start || m_bookId <= 0 || !m_library || m_library->isReadOnly() || !m_library->database().isOpen())
         return 0;
     Mark mark;
     mark.kind = QStringLiteral("highlight");
@@ -511,44 +721,69 @@ int Marks::addHighlight(int chapter, qint64 start, qint64 end, const QString &te
     mark.label = label;
     mark.prefix = prefix.simplified().right(80);
     mark.suffix = suffix.simplified().left(80);
-    auto token = std::make_shared<int>(0);
-    auto *command = new Place(this, mark, token, true, tr("Highlight"));
-    m_undo->push(command);
-    return command->id();
+    const int inserted = insert(mark);
+    if (inserted <= 0)
+        return 0;
+    mark.id = inserted;
+    auto token = std::make_shared<int>(inserted);
+    registerIdToken(inserted, token);
+    m_undo->push(new Place(this, mark, token, true, tr("Highlight"), true));
+    return inserted;
 }
 
 void Marks::setNote(int id, const QString &note) {
     Q_ASSERT(QThread::currentThread() == thread());
+    if (!m_library || m_library->isReadOnly() || !m_library->database().isOpen())
+        return;
     const Mark before = find(id);
     const QString trimmed = note.trimmed();
     if (before.id == 0 || before.note == trimmed)
         return;
-    m_undo->push(new Change(this, idTokenFor(id), Change::Field::Note, before.note, trimmed, tr("Edit the note")));
+    Mark after = before;
+    after.note = trimmed;
+    if (!update(after))
+        return;
+    m_undo->push(new Change(this, idTokenFor(id), Change::Field::Note, before.note, trimmed, tr("Edit the note"), true));
 }
 
 void Marks::setColor(int id, const QString &color) {
     Q_ASSERT(QThread::currentThread() == thread());
+    if (!m_library || m_library->isReadOnly() || !m_library->database().isOpen())
+        return;
     const Mark before = find(id);
     if (before.id == 0 || before.color == color)
         return;
-    m_undo->push(new Change(this, idTokenFor(id), Change::Field::Color, before.color, color, tr("Change the color")));
+    Mark after = before;
+    after.color = color;
+    if (!update(after))
+        return;
+    m_undo->push(new Change(this, idTokenFor(id), Change::Field::Color, before.color, color, tr("Change the color"), true));
 }
 
 void Marks::remove(int id) {
     Q_ASSERT(QThread::currentThread() == thread());
+    if (!m_library || m_library->isReadOnly() || !m_library->database().isOpen())
+        return;
     const Mark mark = find(id);
     if (mark.id == 0)
         return;
+    if (!erase(id))
+        return;
     m_undo->push(new Place(this, mark, idTokenFor(id), false,
-                           mark.kind == QStringLiteral("bookmark") ? tr("Remove the bookmark") : tr("Remove the highlight")));
+                           mark.kind == QStringLiteral("bookmark") ? tr("Remove the bookmark") : tr("Remove the highlight"),
+                           true));
 }
 
 void Marks::undo() {
     Q_ASSERT(QThread::currentThread() == thread());
+    if (!m_library || m_library->isReadOnly())
+        return;
     m_undo->undo();
 }
 void Marks::redo() {
     Q_ASSERT(QThread::currentThread() == thread());
+    if (!m_library || m_library->isReadOnly())
+        return;
     m_undo->redo();
 }
 
@@ -562,29 +797,40 @@ QVariantMap Marks::mark(int id) const {
 }
 
 int Marks::bookmarkBetween(int chapter, qint64 from, qint64 to) const {
-    for (const Mark &mark : m_marks)
-        if (mark.kind == QStringLiteral("bookmark") && mark.chapter == chapter && mark.start >= from && mark.start < to)
-            return mark.id;
+    const auto it = std::lower_bound(m_marks.cbegin(), m_marks.cend(), std::pair<int, qint64>{chapter, from},
+                                     [](const Mark &m, const std::pair<int, qint64> &key) {
+                                         return m.chapter != key.first ? m.chapter < key.first : m.start < key.second;
+                                     });
+    for (auto cur = it; cur != m_marks.cend() && cur->chapter == chapter && cur->start < to; ++cur) {
+        if (cur->kind == QLatin1String("bookmark"))
+            return cur->id;
+    }
     return 0;
 }
 
 int Marks::highlightAt(int chapter, qint64 offset) const {
-    for (const Mark &mark : m_marks)
-        if (mark.kind == QStringLiteral("highlight") && mark.chapter == chapter && offset >= mark.start && offset < mark.end)
-            return mark.id;
+    const auto it = std::lower_bound(m_marks.cbegin(), m_marks.cend(), chapter,
+                                     [](const Mark &m, int ch) { return m.chapter < ch; });
+    for (auto cur = it; cur != m_marks.cend() && cur->chapter == chapter && cur->start <= offset; ++cur) {
+        if (cur->kind == QLatin1String("highlight") && offset >= cur->start && offset < cur->end)
+            return cur->id;
+    }
     return 0;
 }
 
 QVariantList Marks::highlightsIn(int chapter) const {
     QVariantList spans;
-    for (const Mark &mark : m_marks)
-        if (mark.kind == QStringLiteral("highlight") && mark.chapter == chapter)
-            spans.append(QVariantMap{{"id", mark.id},
-                                     {"start", mark.start},
-                                     {"end", mark.end},
-                                     {"color", mark.color},
-                                     {"noted", !mark.note.isEmpty()},
-                                     {"note", mark.note}});
+    const auto it = std::lower_bound(m_marks.cbegin(), m_marks.cend(), chapter,
+                                     [](const Mark &m, int ch) { return m.chapter < ch; });
+    for (auto cur = it; cur != m_marks.cend() && cur->chapter == chapter; ++cur) {
+        if (cur->kind == QLatin1String("highlight"))
+            spans.append(QVariantMap{{"id", cur->id},
+                                     {"start", cur->start},
+                                     {"end", cur->end},
+                                     {"color", cur->color},
+                                     {"noted", !cur->note.isEmpty()},
+                                     {"note", cur->note}});
+    }
     return spans;
 }
 
@@ -743,27 +989,38 @@ QString Marks::markdown(const QString &title, const QString &author, const QStri
                           format.compare(QStringLiteral("readwise"), Qt::CaseInsensitive) == 0;
     QString out;
     if (obsidian) {
+        int highlightCount = 0;
+        int bookmarkCount = 0;
+        for (const Mark &mark : m_marks) {
+            if (mark.kind == QLatin1String("bookmark"))
+                ++bookmarkCount;
+            else
+                ++highlightCount;
+        }
         out += QStringLiteral("---\n");
         out += QStringLiteral("title: %1\n").arg(yamlEscape(title));
         if (!author.isEmpty())
             out += QStringLiteral("author: %1\n").arg(yamlEscape(author));
         out += QStringLiteral("exported: %1\n").arg(QDate::currentDate().toString(Qt::ISODate));
-        out += QStringLiteral("highlights: %1\n").arg(m_marks.size());
+        out += QStringLiteral("highlights: %1\n").arg(highlightCount);
+        if (bookmarkCount > 0)
+            out += QStringLiteral("bookmarks: %1\n").arg(bookmarkCount);
         out += QStringLiteral("tags:\n  - clothbound\n  - reading-notes\n");
         out += QStringLiteral("---\n\n");
     }
-    out += QStringLiteral("# %1\n").arg(title);
+    out += QStringLiteral("# %1\n").arg(sanitizeInline(title));
     if (!author.isEmpty())
-        out += QStringLiteral("\n*%1*\n").arg(author);
+        out += QStringLiteral("\n*%1*\n").arg(sanitizeInline(author));
     QString place;
     for (const Mark &mark : m_marks) {
-        if (mark.label != place && !mark.label.isEmpty()) {
-            place = mark.label;
+        const QString cleanLabel = sanitizeInline(mark.label);
+        if (cleanLabel != place && !cleanLabel.isEmpty()) {
+            place = cleanLabel;
             out += QStringLiteral("\n## %1\n").arg(place);
         }
         const QString dateStr = mark.created.isValid() ? mark.created.date().toString(Qt::ISODate) : QString();
         if (mark.kind == QStringLiteral("bookmark")) {
-            out += QStringLiteral("\n- \U0001F516 %1").arg(mark.text);
+            out += QStringLiteral("\n- \U0001F516 %1").arg(sanitizeInline(mark.text));
             if (obsidian && !dateStr.isEmpty())
                 out += QStringLiteral(" *(%1)*").arg(dateStr);
             out += QLatin1Char('\n');
@@ -771,13 +1028,13 @@ QString Marks::markdown(const QString &title, const QString &author, const QStri
             out += QLatin1Char('\n') + formatBlockquote(mark.text) + QLatin1Char('\n');
         }
         if (!mark.note.isEmpty())
-            out += QStringLiteral("\n%1\n").arg(mark.note);
+            out += QStringLiteral("\n%1\n").arg(normalizeLf(mark.note));
         if (obsidian) {
             QStringList meta;
             if (!mark.color.isEmpty())
                 meta << colorTitle(mark.color);
-            if (!mark.label.isEmpty())
-                meta << mark.label;
+            if (!cleanLabel.isEmpty())
+                meta << cleanLabel;
             if (!dateStr.isEmpty())
                 meta << dateStr;
             if (!meta.isEmpty())
@@ -787,126 +1044,45 @@ QString Marks::markdown(const QString &title, const QString &author, const QStri
     return out;
 }
 
+QString Marks::readwiseCsv(const QString &title, const QString &author, const QString &sourceUrl) const {
+    QString out = QStringLiteral("Highlight,Title,Author,URL,Note,Location\r\n");
+    const QString cleanUrl = sourceUrl.trimmed();
+    for (const Mark &mark : m_marks) {
+        if (mark.kind == QLatin1String("bookmark") && mark.note.isEmpty())
+            continue;
+        const bool fallbackToNote = mark.text.isEmpty();
+        const QString highlightText = fallbackToNote ? mark.note : mark.text;
+        if (highlightText.isEmpty())
+            continue;
+        const QString noteText = fallbackToNote ? QString() : mark.note;
+        out += csvEscape(highlightText) + QLatin1Char(',') + csvEscape(title) + QLatin1Char(',') + csvEscape(author) +
+               QLatin1Char(',') + csvEscape(cleanUrl) + QLatin1Char(',') + csvEscape(noteText) + QLatin1Char(',') +
+               csvEscape(mark.label) + QStringLiteral("\r\n");
+    }
+    return out;
+}
+
 QString Marks::exportMarkdownToFile(const QString &filePath, const QString &title, const QString &author,
                                     const QString &format) const {
-    QString target = filePath.trimmed();
-    if (target.startsWith(QLatin1String("file://"), Qt::CaseInsensitive)) {
-        const QUrl url(target);
-        if (url.isLocalFile())
-            target = url.toLocalFile();
-    }
-    if (target.isEmpty()) {
-        QString docs = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
-        if (docs.isEmpty())
-            docs = QDir::homePath();
-        target = QDir(docs).filePath(QStringLiteral("Clothbound Notes/%1.md").arg(safeFileName(title)));
-    }
-    const QFileInfo info(target);
-    if (!QDir().mkpath(info.absolutePath())) {
-        qWarning("marks: failed to create directory %s", qPrintable(info.absolutePath()));
-        return {};
+    const QByteArray payload = markdown(title, author, format).toUtf8();
+    return writeExportPayload(filePath, title, QStringLiteral("md"), payload);
+}
+
+QString Marks::exportToFile(const QString &filePath, const QString &title, const QString &author, const QString &format,
+                            const QString &sourceUrl) const {
+    const QString norm = format.trimmed().toLower();
+    if (norm == QLatin1String("csv") || norm == QLatin1String("readwise-csv") || norm == QLatin1String("readwise")) {
+        const QByteArray payload = readwiseCsv(title, author, sourceUrl).toUtf8();
+        return writeExportPayload(filePath, title, QStringLiteral("csv"), payload);
     }
     const QByteArray payload = markdown(title, author, format).toUtf8();
-    QSaveFile file(info.absoluteFilePath());
-    if (!file.open(QIODevice::WriteOnly) || file.write(payload) != payload.size() || !file.commit()) {
-        qWarning("marks: failed to write %s: %s", qPrintable(info.absoluteFilePath()), qPrintable(file.errorString()));
-        return {};
-    }
-    return info.absoluteFilePath();
+    return writeExportPayload(filePath, title, QStringLiteral("md"), payload);
 }
 
 QPair<qint64, qint64> Marks::locateQuote(const QString &chapterText, const QString &quote, const QString &prefix,
                                          const QString &suffix, qint64 hintStart) {
-    if (chapterText.isEmpty() || quote.isEmpty())
-        return {-1, -1};
-
-    // Fast path: hint offset matches verbatim AND matches full W3C prefix/suffix
-    // context (falling back to full scored search if context mismatches so
-    // repeated phrases never silently anchor to the wrong occurrence).
-    if (hintStart >= 0 && quote.size() <= chapterText.size() &&
-        hintStart <= chapterText.size() - quote.size() &&
-        QStringView(chapterText).mid(qsizetype(hintStart), quote.size()) == quote) {
-        int expectedScore = 0;
-        if (!prefix.isEmpty())
-            expectedScore += int(prefix.size()) * 4 + 40;
-        if (!suffix.isEmpty())
-            expectedScore += int(suffix.size()) * 4 + 40;
-        if (expectedScore == 0 ||
-            contextScore(chapterText, qsizetype(hintStart), quote.size(), prefix, suffix) == expectedScore) {
-            return {hintStart, hintStart + quote.size()};
-        }
-    }
-
-    // Pass 1: exact substring search, disambiguated by W3C prefix/suffix and proximity.
-    qint64 bestPos = -1;
-    int bestScore = -1;
-    qint64 bestDist = std::numeric_limits<qint64>::max();
-    qsizetype pos = 0;
-    while ((pos = chapterText.indexOf(quote, pos)) != -1) {
-        const int score = contextScore(chapterText, pos, quote.size(), prefix, suffix);
-        const qint64 dist = hintStart >= 0 ? std::abs(qint64(pos) - hintStart) : qint64(pos);
-        if (score > bestScore || (score == bestScore && dist < bestDist)) {
-            bestScore = score;
-            bestDist = dist;
-            bestPos = qint64(pos);
-        }
-        pos += 1;
-    }
-    if (bestPos >= 0)
-        return {bestPos, bestPos + quote.size()};
-
-    // Pass 2: whitespace-collapsed search (marks store simplified quotes).
-    const QString normQuote = quote.simplified();
-    if (normQuote.isEmpty())
-        return {-1, -1};
-    QString collapsed;
-    collapsed.reserve(chapterText.size());
-    QList<int> origIdx;
-    origIdx.reserve(chapterText.size());
-    bool inSpace = true;
-    for (int i = 0; i < chapterText.size(); ++i) {
-        const QChar c = chapterText[i];
-        if (c.isSpace()) {
-            if (!inSpace) {
-                collapsed.append(QLatin1Char(' '));
-                origIdx.append(i);
-                inSpace = true;
-            }
-        } else {
-            collapsed.append(c);
-            origIdx.append(i);
-            inSpace = false;
-        }
-    }
-    if (!collapsed.isEmpty() && collapsed.endsWith(QLatin1Char(' '))) {
-        collapsed.chop(1);
-        origIdx.removeLast();
-    }
-
-    const QString normPrefix = prefix.simplified();
-    const QString normSuffix = suffix.simplified();
-    qint64 bestNormStart = -1;
-    qint64 bestNormEnd = -1;
-    bestScore = -1;
-    bestDist = std::numeric_limits<qint64>::max();
-    pos = 0;
-    while ((pos = collapsed.indexOf(normQuote, pos)) != -1) {
-        const int score = contextScore(collapsed, pos, normQuote.size(), normPrefix, normSuffix);
-        const qint64 mappedStart = origIdx[int(pos)];
-        const qint64 mappedEnd = origIdx[int(pos + normQuote.size() - 1)] + 1;
-        const qint64 dist = hintStart >= 0 ? std::abs(mappedStart - hintStart) : mappedStart;
-        if (score > bestScore || (score == bestScore && dist < bestDist)) {
-            bestScore = score;
-            bestDist = dist;
-            bestNormStart = mappedStart;
-            bestNormEnd = mappedEnd;
-        }
-        pos += 1;
-    }
-    if (bestNormStart >= 0)
-        return {bestNormStart, bestNormEnd};
-
-    return {-1, -1};
+    CollapsedChapter cache;
+    return locateQuoteWithCache(chapterText, quote, prefix, suffix, hintStart, cache);
 }
 
 QVariantMap Marks::resolveOffset(int id, const QString &chapterText) const {
@@ -923,6 +1099,8 @@ QVariantMap Marks::resolveOffset(int id, const QString &chapterText) const {
 
 bool Marks::healMark(int id, const QString &chapterText) {
     Q_ASSERT(QThread::currentThread() == thread());
+    if (!m_library || m_library->isReadOnly() || !m_library->database().isOpen())
+        return false;
     Mark m = find(id);
     if (m.id == 0)
         return false;
@@ -934,13 +1112,12 @@ bool Marks::healMark(int id, const QString &chapterText) {
         return false;
     m.start = span.first;
     m.end = resolvedEnd;
-    update(m);
-    return true;
+    return update(m);
 }
 
 int Marks::healChapter(int chapter, const QString &chapterText) {
     Q_ASSERT(QThread::currentThread() == thread());
-    if (!m_library || !m_library->database().isOpen() || chapterText.isEmpty())
+    if (!m_library || m_library->isReadOnly() || !m_library->database().isOpen() || chapterText.isEmpty())
         return 0;
 
     struct PendingHeal {
@@ -950,11 +1127,12 @@ int Marks::healChapter(int chapter, const QString &chapterText) {
         qint64 end = 0;
     };
     QList<PendingHeal> pending;
-    for (int row = 0; row < m_marks.size(); ++row) {
+    CollapsedChapter collapsedCache;
+    const auto startIt = std::lower_bound(m_marks.cbegin(), m_marks.cend(), chapter,
+                                          [](const Mark &m, int ch) { return m.chapter < ch; });
+    for (int row = int(startIt - m_marks.cbegin()); row < m_marks.size() && m_marks[row].chapter == chapter; ++row) {
         const Mark &m = m_marks[row];
-        if (m.chapter != chapter)
-            continue;
-        const auto span = locateQuote(chapterText, m.text, m.prefix, m.suffix, m.start);
+        const auto span = locateQuoteWithCache(chapterText, m.text, m.prefix, m.suffix, m.start, collapsedCache);
         if (span.first < 0)
             continue;
         const qint64 resolvedEnd = m.kind == QLatin1String("bookmark") ? span.first : span.second;

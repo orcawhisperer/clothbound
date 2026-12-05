@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QByteArray>
+#include <QCache>
 #include <QDateTime>
 #include <QHash>
 #include <QImage>
@@ -112,6 +113,8 @@ private:
     mutable bool m_idsScanned = false;
     mutable QString m_detectedDoi;
     mutable QString m_detectedArxiv;
+    static constexpr int kMaxCachedLinkPages = 64;
+
     mutable QHash<int, QSizeF> m_pageSizes;
-    mutable QHash<int, QList<PdfLinkEntry>> m_pageLinks;
+    mutable QCache<int, QList<PdfLinkEntry>> m_pageLinks;
 };

@@ -255,6 +255,7 @@ private:
     void refreshArticles();
     bool isArticleRecord(const BookRecord &record) const;
     void syncWorksCollections();
+    bool addBooksToCollectionBatch(const QList<QPair<int, int>> &links);
     void flushNotificationsNow();
     void addUrlsImpl(const QList<QUrl> &urls, int explicitCollectionId);
     void enrichBookMap(QVariantMap &map, int id) const;
