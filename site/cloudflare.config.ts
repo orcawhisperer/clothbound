@@ -1,4 +1,4 @@
-import { bindings, defineConfig } from "cf/config";
+import { bindings, defineConfig, triggers } from "cf/config";
 
 export default defineConfig({
   worker: {
@@ -7,6 +7,10 @@ export default defineConfig({
     entrypoint: "./src/worker.mjs",
     domains: ["clothbound.app", "www.clothbound.app"],
     previewUrls: true,
+    triggers: [
+      // Daily deterministic cleanup of 3-day ephemeral daily_visitors hashes.
+      triggers.scheduled({ schedule: "15 3 * * *" }),
+    ],
     assets: {
       htmlHandling: "auto-trailing-slash",
       notFoundHandling: "none",

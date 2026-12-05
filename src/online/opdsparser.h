@@ -85,6 +85,10 @@ struct OpdsFeed {
 // plus OpenSearch description template extraction and expansion.
 class OpdsParser {
 public:
+    static constexpr int maxFeedEntries = 2000;
+    static constexpr int maxLinksPerEntry = 64;
+    static constexpr int maxFeedLinks = 256;
+
     static OpdsFormat detectFormat(const QByteArray &data, const QString &contentType = {});
     static OpdsFeed parse(const QByteArray &data, const QUrl &baseUrl, const QString &contentType = {});
     static OpdsFeed parseAtom(const QByteArray &xml, const QUrl &baseUrl);

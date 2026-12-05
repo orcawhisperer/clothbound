@@ -23,7 +23,7 @@ Clothbound follows your Omarchy theme, language, and window corner rounding (wit
 - **A local-first library** for EPUBs, PDFs, and saved web articles:
   - Watched folders that keep your files untouched, edition grouping, drag-and-drop collections, cover grid & compact list views, a Continue reading hero card, and reading stats (time read, daily streak, 14-day activity). `Ctrl+B` folds the sidebar.
   - **Add from URL (`Ctrl+Shift+U`)**: paste any web article URL to save a clean, offline EPUB on your **Articles** shelf, or fetch arXiv, alphaXiv, Hugging Face Papers, and direct EPUB/PDF links straight into your library.
-  - **OPDS 1.2 & 2.0 Catalogs (`Ctrl+Shift+O`)**: browse Standard Ebooks, Project Gutenberg, Open Library, arXiv, and Feedbooks — or connect your own Calibre-Web, Kavita, or Komga servers (credentials stored in the system keyring, with in-memory feed caching and fast IPv4 failover).
+  - **OPDS 1.2 & 2.0 Catalogs (`Ctrl+Shift+O`)**: browse Standard Ebooks, Unglue.it, Open Library, and Standard Ebooks (Patron) — or connect your own Calibre-Web, Kavita, or Komga servers (credentials stored in the system keyring, with in-memory feed caching and fast IPv4 failover).
 - **Command Palette (`Ctrl+K`)**: instant off-UI-thread fuzzy search across book titles, **full-text passages inside every book** (local SQLite FTS5), passages close **in meaning** (`int8`-quantized SIMD embeddings), chapters, cross-book highlights & notes, page/percentage jumps, and every action (`Tab` switches between *Everything* and *This book*).
 - **A calm page to read on**:
   - **EPUB**: zero-flash double-buffered spreads or continuous scroll, drop caps, hyphenation, margin notes beside highlights, five reading themes (*Omarchy*, *Paper*, *Sepia*, *Dusk*, *Night*) with automatic dark-theme contrast normalization (including Calibre EPUBs), intentional desktop page turns (keyboard, wheel/swipe, scrubber, or footer `‹`/`›` buttons — never accidental edge clicks), optional hardcover **page-turn sound** (auto-mutes while listening and stays silent at book boundaries), and live typeface preview in Settings.
@@ -52,7 +52,7 @@ Everything that uses a model is optional — Clothbound is a complete offline re
 | Search by meaning | Gemini | This computer | This computer |
 | Illustrate | Gemini | Gemini | Off |
 
-Clothbound never bundles a language model or sends book text without consent. Cloud usage displays cost estimates upfront and enforces your monthly budget cap; local mode guides you through Ollama setup or detects existing `llama-server`, LM Studio, MLX, or vLLM endpoints automatically.
+Clothbound never bundles a language model or sends book text without consent. Cloud usage displays cost estimates upfront and enforces your monthly budget cap (down to `$0` strict mode); local mode guides you through Ollama setup or detects existing `llama-server`, LM Studio, or vLLM endpoints automatically.
 
 ## System requirements
 
@@ -62,27 +62,39 @@ Clothbound never bundles a language model or sends book text without consent. Cl
 | Everything with Gemini (your own API key) | 8 GB | Any | Up to 4 GB audio cache |
 | Built-in offline voices (Kokoro / Piper / Pocket TTS) | 8 GB | 4+ cores (AVX2 or ARM dotprod) | 0.2–0.6 GB |
 | + small local model (2–4B): Define, Translate, Glossary, embeddings | 16 GB | GPU helpful | ~5 GB |
-| + larger local model (9–12B): Ask, Brief, PDF Snip vision | 32 GB (or 16 GB + 8–12 GB VRAM) | Dedicated GPU or Apple Silicon | ~12 GB |
+| + larger local model (9–12B): Ask, Brief, PDF Snip vision | 32 GB (or 16 GB + 8–12 GB VRAM) | Dedicated GPU (8–12 GB VRAM) or 32 GB unified memory | ~12 GB |
 
 ## Install
 
-### Arch Linux, Omarchy, and Flatpak Linux desktops
+### Flatpak / Flathub (`app.clothbound.Reader`)
 
-One line on Arch / Omarchy (`x86_64` or `aarch64`) or Flatpak-enabled Linux distros (Ubuntu, Fedora, Debian, Mint, Pop!_OS, openSUSE, SteamOS):
+Universal sandboxed Linux package for Ubuntu, Fedora, Debian, Linux Mint, Pop!_OS, openSUSE, NixOS, and SteamOS (`x86_64` and `aarch64`). See [flatpak/README.md](flatpak/README.md) for installing the `.flatpak` release bundle, building locally with `flatpak-builder`, and running `clothbound-mcp` inside Flatpak:
+
+```sh
+flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+flatpak install --user -y flathub org.kde.Platform//6.10
+flatpak install --user -y ./clothbound-<version>-x86_64.flatpak
+flatpak run app.clothbound.Reader
+flatpak run --command=clothbound-mcp app.clothbound.Reader
+```
+
+### Arch Linux & Omarchy (AUR)
+
+Install from the AUR with your preferred helper (`x86_64` and `aarch64`):
+
+```sh
+yay -S clothbound
+# or: paru -S clothbound
+```
+
+Or download the prebuilt `x86_64` `.pkg.tar.zst` archive from [GitHub Releases](https://github.com/orcawhisperer/clothbound/releases), verify it against `SHA256SUMS`, and install with `sudo pacman -U`.
+
+### Quick installer script
+
+Prefer one command that auto-detects Arch / Omarchy (`pacman` / `makepkg`) or Flatpak and verifies `SHA256SUMS` checksums and signatures? [Read the script](site/install.sh) first, then run:
 
 ```sh
 curl -fsSL https://clothbound.app/install | bash
-```
-
-On Arch `x86_64` it downloads the [release package](https://github.com/orcawhisperer/clothbound/releases), verifies its checksum against `SHA256SUMS`, and installs it with `pacman`; on Arch `aarch64` (for example Asahi Linux) it downloads and verifies the tagged release archive and builds from source with `makepkg`. On non-Arch distros with `flatpak`, it downloads and verifies the `x86_64` `.flatpak` release bundle and installs `app.clothbound.Reader` for your user. [Read the script](site/install.sh) first if you like.
-
-### Flatpak (`app.clothbound.Reader`)
-
-See [flatpak/README.md](flatpak/README.md) for building locally with `flatpak-builder`, installing a `.flatpak` bundle, and running `clothbound-mcp` inside Flatpak:
-
-```sh
-flatpak run app.clothbound.Reader
-flatpak run --command=clothbound-mcp app.clothbound.Reader
 ```
 
 ### Build and install from source
@@ -179,13 +191,13 @@ clothbound skill [install]                   # install the Clothbound skill for 
 
 ## Changelog & License
 
-See [CHANGELOG.md](CHANGELOG.md) for release notes and [CONTRIBUTING.md](CONTRIBUTING.md) for contributor guidelines, the lightweight CLA, and the Trademark & Brand Notice.
+See [CHANGELOG.md](CHANGELOG.md) for release notes and [CONTRIBUTING.md](CONTRIBUTING.md) for contributor guidelines and the Trademark & Brand Notice.
 
 Clothbound is licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** ([LICENSE](LICENSE)).
 
-### License & Sustainability
+### License & Philosophy
 
-Following `v0.5.2`, Clothbound moved from MIT to **GPL-3.0-or-later**. This keeps Clothbound's shared core and Linux app free and open source forever while preventing closed-source clones and supporting sustainable, independent development of a native macOS app.
+Following `v0.5.2`, Clothbound moved from MIT to **GPL-3.0-or-later**. This keeps Clothbound free and open source for the Linux community forever, guarantees every improvement stays open under copyleft, and prevents closed-source repackaging or clones. Contributions follow standard `GPL-3.0-or-later` inbound = outbound with no CLA required.
 
 - **Prior releases (`v0.5.0`–`v0.5.2`)** remain licensed under the MIT License historically.
 - **Bundled fonts:** **Literata** ([src/fonts/OFL.txt](src/fonts/OFL.txt)) and **Inter** ([src/fonts/Inter-OFL.txt](src/fonts/Inter-OFL.txt)) remain under the **SIL Open Font License 1.1 (`OFL-1.1`)**.

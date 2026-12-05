@@ -11,22 +11,22 @@ optdepends=('ffmpeg: keep listened narration small (Opus), and save downloads as
             'sdcv: look words up in your own StarDict dictionaries, offline'
             'ollama: run local text, vision, and embedding models on this computer'
             'llama.cpp: run text, embedding and voice models on this computer')
-makedepends=('cmake' 'gcc' 'make' 'pkgconf')
+makedepends=('cmake' 'ninja')
 options=('!debug' '!lto')
 source=()
 sha256sums=()
 
 build() {
-  local generator="Unix Makefiles"
-  if command -v ninja >/dev/null 2>&1; then
-    generator="Ninja"
-  fi
   cmake -S "$startdir/.." -B "$srcdir/build" \
-    -G "$generator" \
+    -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX=/usr \
     -Wno-dev
-  cmake --build "$srcdir/build" --parallel "$(nproc)"
+  local build_args=()
+  if [[ -z "${CMAKE_BUILD_PARALLEL_LEVEL:-}" && "${MAKEFLAGS:-}" =~ -j[[:space:]]*([0-9]+) ]]; then
+    build_args+=(--parallel "${BASH_REMATCH[1]}")
+  fi
+  cmake --build "$srcdir/build" "${build_args[@]}"
 }
 
 package() {

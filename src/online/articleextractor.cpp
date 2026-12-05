@@ -83,6 +83,57 @@ struct DomNode {
         }
         return out;
     }
+
+    // Bounded simplified text extraction: collects at most `maxChars + 1` characters
+    // (collapsing whitespace on the fly) so metadata checks never traverse/copy
+    // megabytes across deeply nested wrapper divs.
+    QString textContentPrefix(qsizetype maxChars, bool skipPruned = true) const {
+        if (maxChars <= 0 || (skipPruned && pruned))
+            return {};
+        QString out;
+        out.reserve(qMin<qsizetype>(maxChars + 1, 512));
+        bool pendingSpace = false;
+        auto appendCollapsed = [&](QStringView sv) -> bool {
+            for (const QChar c : sv) {
+                if (c.isSpace()) {
+                    if (!out.isEmpty())
+                        pendingSpace = true;
+                    continue;
+                }
+                if (pendingSpace) {
+                    out.append(QLatin1Char(' '));
+                    pendingSpace = false;
+                    if (out.size() > maxChars)
+                        return false;
+                }
+                out.append(c);
+                if (out.size() > maxChars)
+                    return false;
+            }
+            return true;
+        };
+
+        std::vector<const DomNode *> stack{this};
+        while (!stack.empty()) {
+            const DomNode *n = stack.back();
+            stack.pop_back();
+            if (skipPruned && n->pruned)
+                continue;
+            if (n->isText()) {
+                if (!appendCollapsed(n->text))
+                    break;
+                continue;
+            }
+            if (n->tag == QLatin1String("br")) {
+                if (!out.isEmpty())
+                    pendingSpace = true;
+                continue;
+            }
+            for (auto it = n->children.rbegin(); it != n->children.rend(); ++it)
+                stack.push_back(it->get());
+        }
+        return out;
+    }
 };
 
 bool closesParagraph(const QString &tag) {
@@ -99,13 +150,6 @@ bool isRawDiscardTag(const QString &tag) {
         "footer", "aside", "form", "button", "input", "select", "textarea", "label", "dialog",
         "menu", "menuitem", "canvas", "audio", "video", "source", "track", "map", "area", "svg",
         "head"};
-    return set.contains(tag);
-}
-
-bool isBlockTag(const QString &tag) {
-    static const QSet<QString> set{
-        "p", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre", "ul", "ol", "li",
-        "table", "thead", "tbody", "tr", "th", "td", "figure", "figcaption", "hr"};
     return set.contains(tag);
 }
 
@@ -428,7 +472,7 @@ PageMeta extractMetadata(DomNode *root, const QUrl &pageUrl) {
                 meta.baseUrl = resolved;
         } else if (n->tag == QLatin1String("title")) {
             if (meta.htmlTitle.isEmpty())
-                meta.htmlTitle = n->textContent(false).simplified();
+                meta.htmlTitle = n->textContentPrefix(512, false).simplified();
         } else if (n->tag == QLatin1String("link")) {
             const QString rel = n->attr(QStringLiteral("rel")).toLower();
             if (rel.split(QLatin1Char(' '), Qt::SkipEmptyParts).contains(QLatin1String("canonical")) &&
@@ -505,7 +549,7 @@ PageMeta extractMetadata(DomNode *root, const QUrl &pageUrl) {
                     insideMain = true;
             }
             if (!insideChrome) {
-                const QString t = n->textContent(false).simplified();
+                const QString t = n->textContentPrefix(256, false);
                 if (t.size() >= 3 && t.size() <= 240 && (meta.firstH1.isEmpty() || insideMain))
                     meta.firstH1 = t;
             }
@@ -519,7 +563,7 @@ PageMeta extractMetadata(DomNode *root, const QUrl &pageUrl) {
             const QString clsId = (n->attr(QStringLiteral("class")) + QLatin1Char(' ') + n->attr(QStringLiteral("id"))).toLower();
             static const QRegularExpression bylineRe(QStringLiteral(R"(\b(?:byline|author-name|post-author|entry-author)\b)"));
             if (rel == QLatin1String("author") || itemProp == QLatin1String("author") || bylineRe.match(clsId).hasMatch()) {
-                const QString candidate = cleanAuthorText(n->textContent(false));
+                const QString candidate = cleanAuthorText(n->textContentPrefix(256, false));
                 if (candidate.size() >= 2 && candidate.size() <= 80)
                     meta.bylineAuthor = candidate;
             }
@@ -876,6 +920,51 @@ struct SanitizeContext {
     QList<ExtractedHeading> headings;
     QString plainText;
 
+    // Streaming auto-paragraph state for bare inline runs at block roots.
+    bool inAutoP = false;
+    qsizetype autoPStart = 0;
+    bool autoPMeaningful = false;
+
+    void ensureAutoP(QString &out) {
+        if (!inAutoP) {
+            autoPStart = out.size();
+            out.append(QLatin1String("<p>"));
+            inAutoP = true;
+            autoPMeaningful = false;
+        }
+    }
+
+    bool closeAutoP(QString &out) {
+        if (!inAutoP)
+            return false;
+        inAutoP = false;
+        if (!autoPMeaningful) {
+            out.truncate(autoPStart);
+            return false;
+        }
+        while (out.size() > autoPStart + 3 && out.back().isSpace())
+            out.chop(1);
+        out.append(QLatin1String("</p>\n"));
+        autoPMeaningful = false;
+        return true;
+    }
+
+    void appendPlainText(QStringView raw) {
+        bool pendingSpace = !plainText.isEmpty() && !plainText.endsWith(QLatin1Char(' '));
+        for (const QChar c : raw) {
+            if (c.isSpace()) {
+                if (!plainText.isEmpty())
+                    pendingSpace = true;
+                continue;
+            }
+            if (pendingSpace) {
+                plainText.append(QLatin1Char(' '));
+                pendingSpace = false;
+            }
+            plainText.append(c);
+        }
+    }
+
     QString registerImage(const QUrl &url, const QString &alt) {
         const QString key = url.toString();
         const auto existing = imageUrlToLocal.constFind(key);
@@ -893,102 +982,124 @@ struct SanitizeContext {
     }
 };
 
-QString normalizeInlineText(const QString &raw, bool preserveWhitespace) {
-    if (preserveWhitespace)
-        return EpubWriter::xmlEscape(raw);
-    QString out;
-    out.reserve(raw.size());
-    bool prevSpace = false;
+struct SanitizeState {
+    bool inPre = false;
+    bool inParagraph = false;
+    bool atBlockRoot = false;
+    bool inAnchor = false;
+    QLatin1StringView parentTag;
+};
+
+void appendXmlEscapedInline(QString &out, QStringView raw, bool preserveWhitespace, bool suppressLeadingSpace) {
+    if (preserveWhitespace) {
+        out.append(EpubWriter::xmlEscape(raw));
+        return;
+    }
+    QString collapsed;
+    collapsed.reserve(raw.size());
+    bool prevSpace = suppressLeadingSpace;
     for (const QChar c : raw) {
         if (c.isSpace()) {
             if (!prevSpace) {
-                out.append(QLatin1Char(' '));
+                collapsed.append(QLatin1Char(' '));
                 prevSpace = true;
             }
         } else {
-            out.append(c);
+            collapsed.append(c);
             prevSpace = false;
         }
     }
-    return EpubWriter::xmlEscape(out);
+    out.append(EpubWriter::xmlEscape(collapsed));
 }
 
-bool hasMeaningfulXhtmlContent(const QString &fragment) {
-    if (fragment.contains(QLatin1String("<img ")) || fragment.contains(QLatin1String("<hr/>")))
-        return true;
-    static const QRegularExpression tagRe(QStringLiteral("<[^>]*>"));
-    QString plain = fragment;
-    plain.remove(tagRe);
-    return !plain.trimmed().isEmpty();
+bool hasNonSpaceChar(QStringView text) {
+    for (const QChar c : text) {
+        if (!c.isSpace())
+            return true;
+    }
+    return false;
 }
 
-QString sanitizeNode(const DomNode *node, SanitizeContext &ctx, bool inPre, bool inParagraph, bool atBlockRoot);
+bool isStructuralOnlyContainer(QLatin1StringView parentTag) {
+    return parentTag == QLatin1StringView("ul") || parentTag == QLatin1StringView("ol") ||
+           parentTag == QLatin1StringView("table") || parentTag == QLatin1StringView("thead") ||
+           parentTag == QLatin1StringView("tbody") || parentTag == QLatin1StringView("tr");
+}
 
-QString sanitizeChildren(const DomNode *node, SanitizeContext &ctx, bool inPre, bool inParagraph, bool atBlockRoot) {
-    QString out;
-    QString pendingInline;
+bool isListParent(QLatin1StringView parentTag) {
+    return parentTag == QLatin1StringView("ul") || parentTag == QLatin1StringView("ol");
+}
 
-    auto flushInline = [&] {
-        const QString trimmed = pendingInline.trimmed();
-        if (!trimmed.isEmpty()) {
-            if (atBlockRoot && !inParagraph && !inPre)
-                out += QStringLiteral("<p>") + trimmed + QStringLiteral("</p>\n");
-            else
-                out += pendingInline;
-        }
-        pendingInline.clear();
-    };
+bool isTableRowParent(QLatin1StringView parentTag) {
+    return parentTag == QLatin1StringView("table") || parentTag == QLatin1StringView("thead") ||
+           parentTag == QLatin1StringView("tbody");
+}
 
+bool sanitizeNode(const DomNode *node, SanitizeContext &ctx, QString &out, const SanitizeState &state);
+
+bool sanitizeChildren(const DomNode *node, SanitizeContext &ctx, QString &out, const SanitizeState &state) {
+    bool meaningful = false;
     for (const auto &childPtr : node->children) {
         const DomNode *child = childPtr.get();
         if (child->pruned)
             continue;
-
-        if (!child->isText() && isBlockTag(child->tag)) {
-            flushInline();
-            out += sanitizeNode(child, ctx, inPre, inParagraph, atBlockRoot);
-        } else {
-            const QString piece = sanitizeNode(child, ctx, inPre, inParagraph || atBlockRoot, false);
-            if (!piece.isEmpty()) {
-                if (atBlockRoot && !inPre && !inParagraph) {
-                    // Check if unwrapped container produced block elements directly.
-                    if (piece.startsWith(QLatin1String("<p>")) || piece.startsWith(QLatin1String("<h")) ||
-                        piece.startsWith(QLatin1String("<blockquote")) || piece.startsWith(QLatin1String("<pre")) ||
-                        piece.startsWith(QLatin1String("<ul")) || piece.startsWith(QLatin1String("<ol")) ||
-                        piece.startsWith(QLatin1String("<table")) || piece.startsWith(QLatin1String("<figure")) ||
-                        piece.startsWith(QLatin1String("<hr"))) {
-                        flushInline();
-                        out += piece;
-                    } else {
-                        pendingInline += piece;
-                    }
-                } else {
-                    out += piece;
-                }
-            }
-        }
+        if (sanitizeNode(child, ctx, out, state))
+            meaningful = true;
     }
-    flushInline();
-    return out;
+    return meaningful;
 }
 
-QString sanitizeNode(const DomNode *node, SanitizeContext &ctx, bool inPre, bool inParagraph, bool atBlockRoot) {
+bool sanitizeNode(const DomNode *node, SanitizeContext &ctx, QString &out, const SanitizeState &state) {
     if (!node || node->pruned)
-        return {};
+        return false;
 
     if (node->isText()) {
-        const QString escaped = normalizeInlineText(node->text, inPre);
-        if (!node->text.simplified().isEmpty()) {
-            if (!ctx.plainText.isEmpty() && !ctx.plainText.endsWith(QLatin1Char(' ')))
-                ctx.plainText.append(QLatin1Char(' '));
-            ctx.plainText.append(node->text.simplified());
+        const bool nonSpace = hasNonSpaceChar(node->text);
+        if (!nonSpace) {
+            if (state.inPre) {
+                out.append(EpubWriter::xmlEscape(node->text));
+                return false;
+            }
+            if (isStructuralOnlyContainer(state.parentTag))
+                return false;
+            if (state.atBlockRoot && !state.inParagraph && !ctx.inAutoP)
+                return false;
+            const bool atAutoPStart = ctx.inAutoP && out.size() == ctx.autoPStart + 3;
+            if (!atAutoPStart && !out.isEmpty() && !out.endsWith(QLatin1Char(' ')) && !out.endsWith(QLatin1Char('\n')))
+                out.append(QLatin1Char(' '));
+            return false;
         }
-        return escaped;
+
+        // Non-whitespace text directly inside <table>/<thead>/<tbody>/<tr> is not valid XHTML;
+        // wrap bare text directly inside <ul>/<ol> in <li>...</li>.
+        if (isListParent(state.parentTag)) {
+            const qsizetype startPos = out.size();
+            out.append(QLatin1String("<li>"));
+            appendXmlEscapedInline(out, node->text, false, true);
+            while (out.size() > startPos + 4 && out.back().isSpace())
+                out.chop(1);
+            out.append(QLatin1String("</li>\n"));
+            ctx.appendPlainText(node->text);
+            return true;
+        }
+        if (isTableRowParent(state.parentTag) || state.parentTag == QLatin1StringView("tr"))
+            return false;
+
+        ctx.appendPlainText(node->text);
+        if (state.atBlockRoot && !state.inParagraph && !state.inPre) {
+            ctx.ensureAutoP(out);
+            ctx.autoPMeaningful = true;
+        }
+        const bool suppressLeading =
+            (ctx.inAutoP && out.size() == ctx.autoPStart + 3) ||
+            (out.endsWith(QLatin1String("<p>")) || out.endsWith(QLatin1Char(' ')));
+        appendXmlEscapedInline(out, node->text, state.inPre, suppressLeading);
+        return true;
     }
 
     QString tag = node->tag;
     if (isRawDiscardTag(tag))
-        return {};
+        return false;
 
     // Normalize common semantic equivalents.
     if (tag == QLatin1String("b"))
@@ -1001,12 +1112,25 @@ QString sanitizeNode(const DomNode *node, SanitizeContext &ctx, bool inPre, bool
         tag = QStringLiteral("tbody");
 
     // Void elements
-    if (tag == QLatin1String("br"))
-        return QStringLiteral("<br/>");
-    if (tag == QLatin1String("hr"))
-        return QStringLiteral("<hr/>\n");
+    if (tag == QLatin1String("br")) {
+        if (isStructuralOnlyContainer(state.parentTag))
+            return false;
+        if (state.atBlockRoot && !state.inParagraph && !state.inPre && !ctx.inAutoP)
+            return false;
+        out.append(QLatin1String("<br/>"));
+        return false;
+    }
+    if (tag == QLatin1String("hr")) {
+        if (state.inParagraph || state.inPre || isStructuralOnlyContainer(state.parentTag))
+            return false;
+        ctx.closeAutoP(out);
+        out.append(QLatin1String("<hr/>\n"));
+        return true;
+    }
 
     if (tag == QLatin1String("img")) {
+        if (isTableRowParent(state.parentTag) || state.parentTag == QLatin1StringView("tr"))
+            return false;
         QString rawSrc = node->attr(QStringLiteral("src")).trimmed();
         if (rawSrc.isEmpty() || rawSrc.startsWith(QLatin1String("data:"), Qt::CaseInsensitive)) {
             for (const char *lazyAttr : {"data-src", "data-original", "data-lazy-src", "data-url"}) {
@@ -1019,116 +1143,415 @@ QString sanitizeNode(const DomNode *node, SanitizeContext &ctx, bool inPre, bool
         }
         const QUrl resolved = resolveSafeHttpUrl(ctx.baseUrl, rawSrc);
         if (!resolved.isValid() || isTrackingPixel(node, resolved))
-            return {};
+            return false;
         const QString alt = node->attr(QStringLiteral("alt")).simplified();
         const QString localPath = ctx.registerImage(resolved, alt);
         if (localPath.isEmpty())
-            return {};
-        return QStringLiteral("<img src=\"%1\" alt=\"%2\"/>")
-            .arg(EpubWriter::xmlEscape(localPath), EpubWriter::xmlEscape(alt));
+            return false;
+
+        const bool wrapLi = isListParent(state.parentTag);
+        if (wrapLi) {
+            out.append(QLatin1String("<li>"));
+        } else if (state.atBlockRoot && !state.inParagraph && !state.inPre) {
+            ctx.ensureAutoP(out);
+            ctx.autoPMeaningful = true;
+        }
+        out.append(QLatin1String("<img src=\""));
+        out.append(EpubWriter::xmlEscape(localPath));
+        out.append(QLatin1String("\" alt=\""));
+        out.append(EpubWriter::xmlEscape(alt));
+        out.append(QLatin1String("\"/>"));
+        if (wrapLi)
+            out.append(QLatin1String("</li>\n"));
+        return true;
     }
 
     if (tag == QLatin1String("a")) {
-        const QString inner = sanitizeChildren(node, ctx, inPre, true, false);
-        if (inner.trimmed().isEmpty())
-            return {};
+        // XHTML forbids nested <a> elements; unwrap inner anchors while keeping readable text.
+        if (state.inAnchor)
+            return sanitizeChildren(node, ctx, out, state);
+
         const QString rawHref = node->attr(QStringLiteral("href")).trimmed();
+        QString safeHref;
         if (rawHref.startsWith(QLatin1Char('#'))) {
             static const QRegularExpression safeFrag(QStringLiteral(R"(^#[A-Za-z0-9_.\-:]+$)"));
             if (safeFrag.match(rawHref).hasMatch())
-                return QStringLiteral("<a href=\"%1\">%2</a>").arg(EpubWriter::xmlEscape(rawHref), inner);
-            return inner;
+                safeHref = rawHref;
+        } else {
+            const QUrl resolved = resolveSafeHttpUrl(ctx.baseUrl, rawHref);
+            if (resolved.isValid())
+                safeHref = resolved.toString();
         }
-        const QUrl resolved = resolveSafeHttpUrl(ctx.baseUrl, rawHref);
-        if (!resolved.isValid())
-            return inner;  // Strip unsafe href (javascript:, data:, file:, etc.) while keeping readable text.
-        return QStringLiteral("<a href=\"%1\">%2</a>").arg(EpubWriter::xmlEscape(resolved.toString()), inner);
+        if (safeHref.isEmpty())
+            return sanitizeChildren(node, ctx, out, state);
+
+        const bool wrapLi = isListParent(state.parentTag);
+        if (wrapLi)
+            out.append(QLatin1String("<li>"));
+        else if (state.atBlockRoot && !state.inParagraph && !state.inPre)
+            ctx.ensureAutoP(out);
+
+        const qsizetype startPos = out.size();
+        out.append(QLatin1String("<a href=\""));
+        out.append(EpubWriter::xmlEscape(safeHref));
+        out.append(QLatin1String("\">"));
+
+        const SanitizeState childState{state.inPre, true, false, true, QLatin1StringView("a")};
+        const bool meaningful = sanitizeChildren(node, ctx, out, childState);
+        if (!meaningful) {
+            out.truncate(wrapLi ? startPos - 4 : startPos);
+            return false;
+        }
+        out.append(QLatin1String("</a>"));
+        if (wrapLi)
+            out.append(QLatin1String("</li>\n"));
+        else if (ctx.inAutoP)
+            ctx.autoPMeaningful = true;
+        return true;
     }
 
     // Headings h1..h6
     if (tag.size() == 2 && tag[0] == QLatin1Char('h') && tag[1] >= QLatin1Char('1') && tag[1] <= QLatin1Char('6')) {
+        if (state.inParagraph || state.inPre)
+            return sanitizeChildren(node, ctx, out, state);
+        if (isTableRowParent(state.parentTag) || state.parentTag == QLatin1StringView("tr"))
+            return false;
+
         const int level = tag[1].digitValue();
-        const QString plain = node->textContent(true).simplified();
+        const QString plain = node->textContentPrefix(512, true);
         if (plain.isEmpty())
-            return {};
+            return false;
         // Avoid duplicating the article's main title rendered in <header>.
         if (level == 1 && !ctx.strippedLeadingH1 &&
             plain.compare(ctx.articleTitle, Qt::CaseInsensitive) == 0) {
             ctx.strippedLeadingH1 = true;
-            return {};
+            return false;
         }
-        const QString inner = sanitizeChildren(node, ctx, false, true, false).trimmed();
-        if (inner.isEmpty())
-            return {};
+
+        const bool wrapLi = isListParent(state.parentTag);
+        if (!wrapLi)
+            ctx.closeAutoP(out);
+        const qsizetype startPos = out.size();
         const QString id = QStringLiteral("sec-%1").arg(ctx.headings.size() + 1);
+        if (wrapLi)
+            out.append(QLatin1String("<li>"));
+        out.append(QLatin1Char('<'));
+        out.append(tag);
+        out.append(QLatin1String(" id=\""));
+        out.append(id);
+        out.append(QLatin1String("\">"));
+
+        const SanitizeState childState{false, true, false, false, QLatin1StringView("h")};
+        const bool meaningful = sanitizeChildren(node, ctx, out, childState);
+        if (!meaningful) {
+            out.truncate(startPos);
+            return false;
+        }
+        while (out.size() > startPos && out.back().isSpace())
+            out.chop(1);
+        out.append(QLatin1String("</"));
+        out.append(tag);
+        out.append(wrapLi ? QLatin1String("></li>\n") : QLatin1String(">\n"));
         ctx.headings.append({id, plain, level});
-        return QStringLiteral("<%1 id=\"%2\">%3</%1>\n").arg(tag, id, inner);
+        return true;
     }
 
     // Code blocks
     if (tag == QLatin1String("pre")) {
-        const QString inner = sanitizeChildren(node, ctx, true, true, false);
-        if (inner.trimmed().isEmpty())
-            return {};
-        if (inner.trimmed().startsWith(QLatin1String("<code>")) && inner.trimmed().endsWith(QLatin1String("</code>")))
-            return QStringLiteral("<pre>%1</pre>\n").arg(inner);
-        return QStringLiteral("<pre><code>%1</code></pre>\n").arg(inner);
+        if (state.inParagraph || state.inPre)
+            return sanitizeChildren(node, ctx, out, {true, true, false, state.inAnchor, state.parentTag});
+        if (isTableRowParent(state.parentTag) || state.parentTag == QLatin1StringView("tr"))
+            return false;
+
+        const bool wrapLi = isListParent(state.parentTag);
+        if (!wrapLi)
+            ctx.closeAutoP(out);
+
+        // Check whether <pre> already wraps a single <code> child.
+        const DomNode *singleCodeChild = nullptr;
+        bool hasSingleCode = true;
+        for (const auto &ch : node->children) {
+            if (ch->pruned)
+                continue;
+            if (ch->isText() && !hasNonSpaceChar(ch->text))
+                continue;
+            if (!ch->isText() && ch->tag == QLatin1String("code") && !singleCodeChild) {
+                singleCodeChild = ch.get();
+            } else {
+                hasSingleCode = false;
+                break;
+            }
+        }
+        const bool wrapCode = !(hasSingleCode && singleCodeChild != nullptr);
+
+        const qsizetype startPos = out.size();
+        if (wrapLi)
+            out.append(QLatin1String("<li>"));
+        out.append(wrapCode ? QLatin1String("<pre><code>") : QLatin1String("<pre>"));
+        const SanitizeState childState{true, true, false, false, QLatin1StringView("pre")};
+        const bool meaningful = sanitizeChildren(node, ctx, out, childState);
+        if (!meaningful) {
+            out.truncate(startPos);
+            return false;
+        }
+        out.append(wrapCode ? QLatin1String("</code></pre>") : QLatin1String("</pre>"));
+        out.append(wrapLi ? QLatin1String("</li>\n") : QLatin1String("\n"));
+        return true;
     }
 
     // Paragraphs
     if (tag == QLatin1String("p")) {
-        const QString inner = sanitizeChildren(node, ctx, inPre, true, false).trimmed();
-        if (!hasMeaningfulXhtmlContent(inner))
-            return {};
-        if (inParagraph)
-            return inner + QStringLiteral("<br/>");
-        return QStringLiteral("<p>%1</p>\n").arg(inner);
+        if (state.inParagraph || state.inPre) {
+            const qsizetype startPos = out.size();
+            const bool meaningful = sanitizeChildren(node, ctx, out, state);
+            if (!meaningful) {
+                out.truncate(startPos);
+                return false;
+            }
+            out.append(QLatin1String("<br/>"));
+            return true;
+        }
+        if (isTableRowParent(state.parentTag) || state.parentTag == QLatin1StringView("tr"))
+            return false;
+
+        const bool wrapLi = isListParent(state.parentTag);
+        if (!wrapLi)
+            ctx.closeAutoP(out);
+        const qsizetype startPos = out.size();
+        out.append(wrapLi ? QLatin1String("<li><p>") : QLatin1String("<p>"));
+        const SanitizeState childState{false, true, false, state.inAnchor, QLatin1StringView("p")};
+        const bool meaningful = sanitizeChildren(node, ctx, out, childState);
+        if (!meaningful) {
+            out.truncate(startPos);
+            return false;
+        }
+        while (out.size() > startPos && out.back().isSpace())
+            out.chop(1);
+        out.append(wrapLi ? QLatin1String("</p></li>\n") : QLatin1String("</p>\n"));
+        return true;
     }
 
-    // Block containers
-    static const QSet<QString> allowedBlocks{"blockquote", "ul", "ol", "li", "table", "thead", "tbody", "tr", "figure", "figcaption"};
-    if (allowedBlocks.contains(tag)) {
-        const bool childBlockRoot = (tag == QLatin1String("blockquote"));
-        const QString inner = sanitizeChildren(node, ctx, inPre, false, childBlockRoot).trimmed();
-        if (!hasMeaningfulXhtmlContent(inner))
-            return {};
-        return QStringLiteral("<%1>%2</%1>\n").arg(tag, inner);
+    // List items: only valid directly inside <ul> or <ol>; orphan <li> degrades to <p> (or inline if inParagraph).
+    if (tag == QLatin1String("li")) {
+        if (state.inParagraph || state.inPre)
+            return sanitizeChildren(node, ctx, out, state);
+        if (isTableRowParent(state.parentTag) || state.parentTag == QLatin1StringView("tr"))
+            return false;
+        const bool inList = isListParent(state.parentTag);
+        if (!inList)
+            ctx.closeAutoP(out);
+        const qsizetype startPos = out.size();
+        out.append(inList ? QLatin1String("<li>") : QLatin1String("<p>"));
+        const SanitizeState childState{false, !inList, false, state.inAnchor,
+                                       inList ? QLatin1StringView("li") : QLatin1StringView("p")};
+        const bool meaningful = sanitizeChildren(node, ctx, out, childState);
+        if (!meaningful) {
+            out.truncate(startPos);
+            return false;
+        }
+        while (out.size() > startPos && out.back().isSpace())
+            out.chop(1);
+        out.append(inList ? QLatin1String("</li>\n") : QLatin1String("</p>\n"));
+        return true;
     }
 
-    // Table cells
+    // Table sections (<thead>, <tbody>): only valid directly inside <table>.
+    if (tag == QLatin1String("thead") || tag == QLatin1String("tbody")) {
+        if (state.inParagraph || state.inPre || state.parentTag != QLatin1StringView("table"))
+            return sanitizeChildren(node, ctx, out, state);
+        const QLatin1StringView tv = (tag == QLatin1String("thead")) ? QLatin1StringView("thead")
+                                                                     : QLatin1StringView("tbody");
+        const qsizetype startPos = out.size();
+        out.append(QLatin1Char('<'));
+        out.append(tv);
+        out.append(QLatin1Char('>'));
+        const SanitizeState childState{false, false, false, false, tv};
+        const bool meaningful = sanitizeChildren(node, ctx, out, childState);
+        if (!meaningful) {
+            out.truncate(startPos);
+            return false;
+        }
+        out.append(QLatin1String("</"));
+        out.append(tv);
+        out.append(QLatin1String(">\n"));
+        return true;
+    }
+
+    // Table rows (<tr>): only valid directly inside <table>, <thead>, or <tbody>.
+    if (tag == QLatin1String("tr")) {
+        if (state.inParagraph || state.inPre || !isTableRowParent(state.parentTag))
+            return sanitizeChildren(node, ctx, out, state);
+        const qsizetype startPos = out.size();
+        out.append(QLatin1String("<tr>"));
+        const SanitizeState childState{false, false, false, false, QLatin1StringView("tr")};
+        const bool meaningful = sanitizeChildren(node, ctx, out, childState);
+        if (!meaningful) {
+            out.truncate(startPos);
+            return false;
+        }
+        out.append(QLatin1String("</tr>\n"));
+        return true;
+    }
+
+    // Table cells (<th>, <td>): only valid directly inside <tr>.
     if (tag == QLatin1String("th") || tag == QLatin1String("td")) {
-        const QString inner = sanitizeChildren(node, ctx, inPre, true, false).trimmed();
-        QString attrs;
+        if (state.inParagraph || state.inPre || state.parentTag != QLatin1StringView("tr"))
+            return sanitizeChildren(node, ctx, out, state);
+        const QLatin1StringView tv = (tag == QLatin1String("th")) ? QLatin1StringView("th")
+                                                                  : QLatin1StringView("td");
+        out.append(QLatin1Char('<'));
+        out.append(tv);
         for (const char *spanAttr : {"colspan", "rowspan"}) {
             bool ok = false;
             const int n = node->attr(QLatin1String(spanAttr)).trimmed().toInt(&ok);
-            if (ok && n > 1 && n <= 20)
-                attrs += QStringLiteral(" %1=\"%2\"").arg(QLatin1String(spanAttr)).arg(n);
+            if (ok && n > 1 && n <= 20) {
+                out.append(QLatin1Char(' '));
+                out.append(QLatin1String(spanAttr));
+                out.append(QLatin1String("=\""));
+                out.append(QString::number(n));
+                out.append(QLatin1Char('"'));
+            }
         }
-        return QStringLiteral("<%1%2>%3</%1>").arg(tag, attrs, inner);
+        out.append(QLatin1Char('>'));
+        const qsizetype bodyStart = out.size();
+        const SanitizeState childState{false, true, false, state.inAnchor, tv};
+        const bool meaningful = sanitizeChildren(node, ctx, out, childState);
+        while (out.size() > bodyStart && out.back().isSpace())
+            out.chop(1);
+        out.append(QLatin1String("</"));
+        out.append(tv);
+        out.append(QLatin1Char('>'));
+        return meaningful;
+    }
+
+    // <figcaption>: only valid directly inside <figure>; orphan degrades to <p>.
+    if (tag == QLatin1String("figcaption")) {
+        if (state.inParagraph || state.inPre)
+            return sanitizeChildren(node, ctx, out, state);
+        if (isTableRowParent(state.parentTag) || state.parentTag == QLatin1StringView("tr"))
+            return false;
+        const bool inFigure = (state.parentTag == QLatin1StringView("figure"));
+        if (!inFigure)
+            ctx.closeAutoP(out);
+        const qsizetype startPos = out.size();
+        out.append(inFigure ? QLatin1String("<figcaption>") : QLatin1String("<p>"));
+        const SanitizeState childState{false, true, false, state.inAnchor,
+                                       inFigure ? QLatin1StringView("figcaption") : QLatin1StringView("p")};
+        const bool meaningful = sanitizeChildren(node, ctx, out, childState);
+        if (!meaningful) {
+            out.truncate(startPos);
+            return false;
+        }
+        while (out.size() > startPos && out.back().isSpace())
+            out.chop(1);
+        out.append(inFigure ? QLatin1String("</figcaption>\n") : QLatin1String("</p>\n"));
+        return true;
+    }
+
+    // Block containers: <blockquote>, <ul>, <ol>, <table>, <figure>
+    if (tag == QLatin1String("blockquote") || tag == QLatin1String("ul") || tag == QLatin1String("ol") ||
+        tag == QLatin1String("table") || tag == QLatin1String("figure")) {
+        if (state.inParagraph || state.inPre)
+            return sanitizeChildren(node, ctx, out, state);
+        if (isTableRowParent(state.parentTag) || state.parentTag == QLatin1StringView("tr"))
+            return false;
+
+        const bool wrapLi = isListParent(state.parentTag);
+        if (!wrapLi)
+            ctx.closeAutoP(out);
+
+        const QLatin1StringView tv =
+            (tag == QLatin1String("blockquote")) ? QLatin1StringView("blockquote")
+            : (tag == QLatin1String("ul"))       ? QLatin1StringView("ul")
+            : (tag == QLatin1String("ol"))       ? QLatin1StringView("ol")
+            : (tag == QLatin1String("table"))    ? QLatin1StringView("table")
+                                                 : QLatin1StringView("figure");
+        const bool childBlockRoot = (tv == QLatin1StringView("blockquote"));
+        const qsizetype startPos = out.size();
+        if (wrapLi)
+            out.append(QLatin1String("<li>"));
+        out.append(QLatin1Char('<'));
+        out.append(tv);
+        out.append(QLatin1Char('>'));
+
+        const SanitizeState childState{false, false, childBlockRoot, false, tv};
+        bool meaningful = sanitizeChildren(node, ctx, out, childState);
+        if (childBlockRoot && ctx.closeAutoP(out))
+            meaningful = true;
+
+        if (!meaningful) {
+            out.truncate(startPos);
+            return false;
+        }
+        while (out.size() > startPos && out.back() == QLatin1Char(' '))
+            out.chop(1);
+        out.append(QLatin1String("</"));
+        out.append(tv);
+        out.append(wrapLi ? QLatin1String("></li>\n") : QLatin1String(">\n"));
+        return true;
     }
 
     // Inline formatting tags
     static const QSet<QString> allowedInline{"em", "strong", "sup", "sub", "del", "code"};
     if (allowedInline.contains(tag)) {
-        const QString inner = sanitizeChildren(node, ctx, inPre, true, false);
-        if (!hasMeaningfulXhtmlContent(inner))
-            return {};
-        return QStringLiteral("<%1>%2</%1>").arg(tag, inner);
+        if (isTableRowParent(state.parentTag) || state.parentTag == QLatin1StringView("tr"))
+            return false;
+        const bool wrapLi = isListParent(state.parentTag);
+        if (wrapLi)
+            out.append(QLatin1String("<li>"));
+        else if (state.atBlockRoot && !state.inParagraph && !state.inPre)
+            ctx.ensureAutoP(out);
+
+        const qsizetype startPos = out.size();
+        out.append(QLatin1Char('<'));
+        out.append(tag);
+        out.append(QLatin1Char('>'));
+
+        const SanitizeState childState{state.inPre, true, false, state.inAnchor, QLatin1StringView("inline")};
+        const bool meaningful = sanitizeChildren(node, ctx, out, childState);
+        if (!meaningful) {
+            out.truncate(wrapLi ? startPos - 4 : startPos);
+            return false;
+        }
+        out.append(QLatin1String("</"));
+        out.append(tag);
+        out.append(QLatin1Char('>'));
+        if (wrapLi)
+            out.append(QLatin1String("</li>\n"));
+        else if (ctx.inAutoP)
+            ctx.autoPMeaningful = true;
+        return true;
     }
 
     // Definition list elements
-    if (tag == QLatin1String("dt")) {
-        const QString inner = sanitizeChildren(node, ctx, inPre, true, false).trimmed();
-        return inner.isEmpty() ? QString() : QStringLiteral("<p><strong>%1</strong></p>\n").arg(inner);
-    }
-    if (tag == QLatin1String("dd")) {
-        const QString inner = sanitizeChildren(node, ctx, inPre, true, false).trimmed();
-        return inner.isEmpty() ? QString() : QStringLiteral("<p>%1</p>\n").arg(inner);
+    if (tag == QLatin1String("dt") || tag == QLatin1String("dd")) {
+        if (state.inParagraph || state.inPre)
+            return sanitizeChildren(node, ctx, out, state);
+        if (isTableRowParent(state.parentTag) || state.parentTag == QLatin1StringView("tr"))
+            return false;
+        const bool wrapLi = isListParent(state.parentTag);
+        if (!wrapLi)
+            ctx.closeAutoP(out);
+        const bool isDt = (tag == QLatin1String("dt"));
+        const qsizetype startPos = out.size();
+        if (wrapLi)
+            out.append(QLatin1String("<li>"));
+        out.append(isDt ? QLatin1String("<p><strong>") : QLatin1String("<p>"));
+        const SanitizeState childState{false, true, false, state.inAnchor, QLatin1StringView("p")};
+        const bool meaningful = sanitizeChildren(node, ctx, out, childState);
+        if (!meaningful) {
+            out.truncate(startPos);
+            return false;
+        }
+        while (out.size() > startPos && out.back().isSpace())
+            out.chop(1);
+        out.append(isDt ? QLatin1String("</strong></p>") : QLatin1String("</p>"));
+        out.append(wrapLi ? QLatin1String("</li>\n") : QLatin1String("\n"));
+        return true;
     }
 
     // Unwrap structural/presentational containers (div, section, article, main, span, header, picture, etc.)
-    return sanitizeChildren(node, ctx, inPre, inParagraph, atBlockRoot);
+    return sanitizeChildren(node, ctx, out, state);
 }
 
 int countWords(const QString &text) {
@@ -1201,12 +1624,17 @@ ExtractedArticle ArticleExtractor::extract(const QString &html, const QUrl &page
     pruneNonContent(dom.get());
     const DomNode *primary = selectPrimaryContainer(dom.get());
 
-    // 3. Sanitize selected container into strictly well-formed XHTML.
+    // 3. Sanitize selected container into strictly well-formed XHTML in a single O(N) pass.
     SanitizeContext ctx;
     ctx.baseUrl = meta.baseUrl.isValid() ? meta.baseUrl : pageUrl;
     ctx.articleTitle = result.title;
 
-    result.bodyXhtml = sanitizeChildren(primary, ctx, false, false, true).trimmed();
+    QString bodyXhtml;
+    bodyXhtml.reserve(qMin<qsizetype>(html.size(), 1024 * 1024));
+    const SanitizeState rootState{false, false, true, false, {}};
+    sanitizeChildren(primary, ctx, bodyXhtml, rootState);
+    ctx.closeAutoP(bodyXhtml);
+    result.bodyXhtml = bodyXhtml.trimmed();
     result.images = std::move(ctx.images);
     result.headings = std::move(ctx.headings);
     result.plainText = ctx.plainText.simplified();
@@ -1215,6 +1643,103 @@ ExtractedArticle ArticleExtractor::extract(const QString &html, const QUrl &page
 
     return result;
 }
+
+namespace {
+bool isFigureOnlyWhitespaceOrCaptions(QStringView inner) {
+    qsizetype i = 0;
+    const qsizetype n = inner.size();
+    while (i < n) {
+        if (inner[i].isSpace()) {
+            ++i;
+            continue;
+        }
+        if (inner.mid(i).startsWith(QLatin1String("<figcaption>"))) {
+            const qsizetype close = inner.indexOf(QLatin1String("</figcaption>"), i + 12);
+            if (close < 0)
+                return false;
+            i = close + 13;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool removeEmptyParagraphsPass(QString &text) {
+    bool changed = false;
+    QString next;
+    next.reserve(text.size());
+    qsizetype i = 0;
+    const qsizetype n = text.size();
+    while (i < n) {
+        const qsizetype open = text.indexOf(QLatin1String("<p>"), i);
+        if (open < 0) {
+            next.append(QStringView(text).mid(i));
+            break;
+        }
+        qsizetype j = open + 3;
+        while (j < n && text[j].isSpace())
+            ++j;
+        if (QStringView(text).mid(j).startsWith(QLatin1String("</p>"))) {
+            next.append(QStringView(text).mid(i, open - i));
+            j += 4;
+            while (j < n && text[j].isSpace())
+                ++j;
+            i = j;
+            changed = true;
+            continue;
+        }
+        next.append(QStringView(text).mid(i, open + 3 - i));
+        i = open + 3;
+    }
+    if (changed)
+        text = std::move(next);
+    return changed;
+}
+
+bool removeInnermostEmptyFiguresPass(QString &text) {
+    bool changed = false;
+    QString next;
+    next.reserve(text.size());
+    qsizetype i = 0;
+    const qsizetype n = text.size();
+    while (i < n) {
+        const qsizetype open = text.indexOf(QLatin1String("<figure>"), i);
+        if (open < 0) {
+            next.append(QStringView(text).mid(i));
+            break;
+        }
+        const qsizetype bodyStart = open + 8;
+        const qsizetype close = text.indexOf(QLatin1String("</figure>"), bodyStart);
+        if (close < 0) {
+            next.append(QStringView(text).mid(i));
+            break;
+        }
+        const qsizetype nested = text.indexOf(QLatin1String("<figure>"), bodyStart);
+        if (nested >= 0 && nested < close) {
+            // Defer outer <figure> until inner <figure> is resolved on this or next pass.
+            next.append(QStringView(text).mid(i, nested - i));
+            i = nested;
+            continue;
+        }
+        const QStringView inner = QStringView(text).mid(bodyStart, close - bodyStart);
+        if (isFigureOnlyWhitespaceOrCaptions(inner)) {
+            next.append(QStringView(text).mid(i, open - i));
+            qsizetype after = close + 9;
+            while (after < n && text[after].isSpace())
+                ++after;
+            i = after;
+            changed = true;
+            continue;
+        }
+        next.append(QStringView(text).mid(i, close + 9 - i));
+        i = close + 9;
+    }
+    if (changed)
+        text = std::move(next);
+    return changed;
+}
+}  // namespace
 
 QString ArticleExtractor::finalizeImages(const QString &bodyXhtml, const QHash<QString, QString> &downloadedPathMap) {
     static const QRegularExpression imgTagRe(QStringLiteral(R"re(<img\s+src="([^"]+)"\s+alt="([^"]*)"\s*/>)re"));
@@ -1236,11 +1761,12 @@ QString ArticleExtractor::finalizeImages(const QString &bodyXhtml, const QHash<Q
     }
     out += QStringView(bodyXhtml).mid(lastPos);
 
-    // Clean up any empty <figure> (or figure left with only a caption and no image) or empty <p>.
-    static const QRegularExpression emptyFigure(
-        QStringLiteral(R"(<figure>\s*(?:<figcaption>[\s\S]*?</figcaption>\s*)?</figure>\s*)"));
-    static const QRegularExpression emptyPara(QStringLiteral(R"(<p>\s*</p>\s*)"));
-    out.remove(emptyFigure);
-    out.remove(emptyPara);
+    // Iteratively clean up empty <p> and empty/caption-only <figure> containers (including nested figures).
+    for (int iter = 0; iter < 32; ++iter) {
+        const bool removedP = removeEmptyParagraphsPass(out);
+        const bool removedFig = removeInnermostEmptyFiguresPass(out);
+        if (!removedP && !removedFig)
+            break;
+    }
     return out.trimmed();
 }

@@ -4,17 +4,9 @@ Contributions — bug fixes, packaging improvements, translations, and thoughtfu
 
 ## License
 
-Clothbound's shared core and Linux app are licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [LICENSE](LICENSE). Bundled typefaces (**Literata** and **Inter**) remain under the **SIL Open Font License 1.1 (`OFL-1.1`)** ([`src/fonts/OFL.txt`](src/fonts/OFL.txt), [`src/fonts/Inter-OFL.txt`](src/fonts/Inter-OFL.txt)), and small Linux desktop integration pieces originally adapted from Omacut and Hype retain their original MIT License notices.
+Clothbound is a Linux desktop application licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [LICENSE](LICENSE). Contributions follow standard **GPL-3.0-or-later inbound = outbound** (no CLA required): by submitting a pull request, you confirm that your contribution is your original work (or that you have permission to submit it) and license it under `GPL-3.0-or-later`.
 
-## Contributor License Agreement (CLA)
-
-Clothbound's shared core and Linux app will remain free and open source under **GPL-3.0-or-later** forever. To sustain independent development, Clothbound's author also intends to ship commercial / App Store native Apple editions built on the same core.
-
-Because `GPL-3.0-or-later` is incompatible with Apple App Store distribution terms, external code contributions are accepted under this lightweight Contributor License Agreement:
-
-- By submitting a pull request, patch, or other contribution to Clothbound, you confirm that your contribution is your original work (or that you have the legal authority to submit it) and grant Clothbound's author (**Vasantha Kumar**) a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable copyright and patent license to use, modify, redistribute, and relicense your contribution — including in commercial and App Store native Apple editions.
-- You keep full ownership and copyright of your own work, and your contribution remains available to the community in this repository under `GPL-3.0-or-later`.
-- No separate paperwork is required: opening a pull request indicates your agreement to these terms. If you are contributing as part of your employment, please confirm you have your employer's permission to submit under this CLA.
+Bundled typefaces (**Literata** and **Inter**) remain under the **SIL Open Font License 1.1 (`OFL-1.1`)** ([`src/fonts/OFL.txt`](src/fonts/OFL.txt), [`src/fonts/Inter-OFL.txt`](src/fonts/Inter-OFL.txt)), and small Linux desktop integration pieces originally adapted from Omacut and Hype retain their original MIT License notices.
 
 ## Trademark & Brand Notice
 

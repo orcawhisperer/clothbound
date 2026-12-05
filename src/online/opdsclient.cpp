@@ -48,6 +48,20 @@ QByteArray opdsUserAgent() {
     return QByteArrayLiteral("Clothbound/" CLOTHBOUND_VERSION " (OPDS)");
 }
 
+bool hasEmbeddedUserInfo(const QUrl &url) {
+    return !url.userName().isEmpty() || !url.password().isEmpty() ||
+           url.authority(QUrl::FullyEncoded).contains(QLatin1Char('@'));
+}
+
+QString stripEmbeddedUserInfoString(const QString &rawUrl) {
+    QUrl parsed(rawUrl.trimmed());
+    if (!parsed.isValid())
+        return rawUrl;
+    if (hasEmbeddedUserInfo(parsed))
+        parsed.setUserInfo(QString());
+    return parsed.toString(QUrl::FullyEncoded);
+}
+
 QString detectBookMagicFormat(const QByteArray &header) {
     if (header.size() >= 5 && header.startsWith("%PDF-"))
         return QStringLiteral("pdf");
@@ -216,6 +230,7 @@ void OpdsClient::loadSettings() {
     }
 
     m_customCatalogs.clear();
+    bool strippedLegacyUserInfo = false;
     const QByteArray customRaw = settings.value(QStringLiteral("customCatalogs")).toByteArray();
     if (!customRaw.isEmpty()) {
         const QJsonArray arr = QJsonDocument::fromJson(customRaw).array();
@@ -224,13 +239,20 @@ void OpdsClient::loadSettings() {
             const QString id = o.value(QStringLiteral("id")).toString().trimmed();
             const QString name = o.value(QStringLiteral("name")).toString().trimmed();
             const QString url = o.value(QStringLiteral("url")).toString().trimmed();
-            const QUrl parsed(url);
+            QUrl parsed(url);
             if (id.isEmpty() || !OpdsParser::isAllowedHttpUrl(parsed))
                 continue;
+            if (hasEmbeddedUserInfo(parsed)) {
+                parsed.setUserInfo(QString());
+                if (hasEmbeddedUserInfo(parsed) || !OpdsParser::isAllowedHttpUrl(parsed))
+                    continue;
+                strippedLegacyUserInfo = true;
+            }
+            const QString cleanUrl = parsed.toString(QUrl::FullyEncoded);
             Catalog c;
             c.id = id;
             c.name = name.isEmpty() ? parsed.host() : name;
-            c.url = url;
+            c.url = cleanUrl;
             c.subtitle = o.value(QStringLiteral("subtitle")).toString().trimmed();
             if (c.subtitle.isEmpty())
                 c.subtitle = parsed.host();
@@ -246,6 +268,8 @@ void OpdsClient::loadSettings() {
     }
 
     settings.endGroup();
+    if (strippedLegacyUserInfo)
+        saveSettings();
 }
 
 void OpdsClient::saveSettings() const {
@@ -274,7 +298,7 @@ void OpdsClient::saveSettings() const {
         QJsonObject o;
         o.insert(QStringLiteral("id"), c.id);
         o.insert(QStringLiteral("name"), c.name);
-        o.insert(QStringLiteral("url"), c.url);
+        o.insert(QStringLiteral("url"), stripEmbeddedUserInfoString(c.url));
         o.insert(QStringLiteral("subtitle"), c.subtitle);
         if (!c.username.isEmpty())
             o.insert(QStringLiteral("username"), c.username);
@@ -496,8 +520,20 @@ QString OpdsClient::addCatalog(const QString &name, const QString &url,
                                bool allowLocalNetwork) {
     const QString trimmedUrl = url.trimmed();
     const QUrl parsed(trimmedUrl);
-    if (!OpdsParser::isAllowedHttpUrl(parsed) || !UrlGuard::isAllowedUrl(parsed, true)) {
+    if (!OpdsParser::isAllowedHttpUrl(parsed)) {
         m_error = tr("Catalog URL must start with http:// or https://.");
+        emit feedChanged();
+        return {};
+    }
+    if (hasEmbeddedUserInfo(parsed)) {
+        m_error = tr("Do not include credentials in the catalog URL; enter username and password separately.");
+        emit feedChanged();
+        return {};
+    }
+    if (!UrlGuard::isAllowedUrl(parsed, true)) {
+        QString reason;
+        UrlGuard::isAllowedUrl(parsed, true, &reason);
+        m_error = reason.isEmpty() ? tr("Catalog URL is not allowed.") : reason;
         emit feedChanged();
         return {};
     }
@@ -1157,10 +1193,10 @@ void OpdsClient::fetchFeed(const QUrl &url, bool appendMode, const QUrl &initial
             }
 
             // Automatic 1-shot retry for transient network timeouts/resets on idempotent GETs
-            // (common on slow public catalogs like Open Library).
+            // (common on slow public catalogs like Open Library). Never retry TLS errors.
             const bool transientNetworkFailure =
                 !resp.ok && resp.httpStatus == 0 && !resp.blockedByGuard && !resp.sizeExceeded &&
-                !resp.tooManyRedirects && retriesLeft > 0;
+                !resp.tooManyRedirects && !resp.tlsError && retriesLeft > 0;
             if (transientNetworkFailure) {
                 fetchFeed(url, appendMode, initialOrigin, retriesLeft - 1);
                 return;
@@ -1622,12 +1658,14 @@ namespace {
 class OpdsCoverResponse : public QQuickImageResponse, public QRunnable {
 public:
     OpdsCoverResponse(QString cacheKey, QUrl url, bool allowLocalNetwork, QSize requestedSize,
+                      std::shared_ptr<std::atomic_bool> providerShutdown,
                       std::function<QImage(const QString &)> cacheGet,
                       std::function<void(const QString &, const QImage &)> cachePut)
         : m_cacheKey(std::move(cacheKey)),
           m_url(std::move(url)),
           m_allowLocalNetwork(allowLocalNetwork),
           m_requestedSize(requestedSize),
+          m_providerShutdown(std::move(providerShutdown)),
           m_cacheGet(std::move(cacheGet)),
           m_cachePut(std::move(cachePut)) {
         setAutoDelete(false);
@@ -1639,10 +1677,15 @@ public:
 
     QString errorString() const override { return m_error; }
 
-    void cancel() override { m_cancelled.store(true, std::memory_order_relaxed); }
+    void cancel() override { m_cancelled.store(true, std::memory_order_release); }
+
+    bool isCancelled() const {
+        return m_cancelled.load(std::memory_order_acquire) ||
+               (m_providerShutdown && m_providerShutdown->load(std::memory_order_acquire));
+    }
 
     void run() override {
-        if (m_cancelled.load(std::memory_order_relaxed)) {
+        if (isCancelled()) {
             emit finished();
             return;
         }
@@ -1670,8 +1713,9 @@ public:
         opts.userAgent = opdsUserAgent();
         opts.acceptHeader = QByteArrayLiteral("image/webp, image/png, image/jpeg, image/gif, */*;q=0.1");
 
-        const PinnedHttpResponse resp = UrlGuard::fetchPinnedSync(std::move(opts), &m_cancelled);
-        if (m_cancelled.load(std::memory_order_relaxed)) {
+        const PinnedHttpResponse resp =
+            UrlGuard::fetchPinnedSync(std::move(opts), &m_cancelled, m_providerShutdown.get());
+        if (isCancelled()) {
             emit finished();
             return;
         }
@@ -1730,7 +1774,7 @@ public:
             return;
         }
 
-        if (!m_cancelled.load(std::memory_order_relaxed)) {
+        if (!isCancelled()) {
             if (m_cachePut)
                 m_cachePut(m_cacheKey, decoded);
             m_image = decoded;
@@ -1743,6 +1787,7 @@ private:
     QUrl m_url;
     bool m_allowLocalNetwork = false;
     QSize m_requestedSize;
+    std::shared_ptr<std::atomic_bool> m_providerShutdown;
     std::function<QImage(const QString &)> m_cacheGet;
     std::function<void(const QString &, const QImage &)> m_cachePut;
     std::atomic_bool m_cancelled{false};
@@ -1754,12 +1799,15 @@ private:
 
 OpdsCoverProvider::OpdsCoverProvider(const OpdsClient *client)
     : m_localRegistry(client ? client->m_localRegistry : nullptr),
-      m_cache(std::make_shared<CoverCache>()) {
+      m_cache(std::make_shared<CoverCache>()),
+      m_shutdown(std::make_shared<std::atomic_bool>(false)) {
     m_pool.setMaxThreadCount(4);
 }
 
 OpdsCoverProvider::~OpdsCoverProvider() {
-    m_pool.waitForDone(3000);
+    if (m_shutdown)
+        m_shutdown->store(true, std::memory_order_release);
+    m_pool.waitForDone();
 }
 
 QString OpdsCoverProvider::imageUrl(const QString &coverUrl, const QString &catalogId) {
@@ -1807,7 +1855,7 @@ QQuickImageResponse *OpdsCoverProvider::requestImageResponse(const QString &id, 
 
     auto cache = m_cache;
     auto *response = new OpdsCoverResponse(
-        cacheKey, url, allowLocal, requestedSize,
+        cacheKey, url, allowLocal, requestedSize, m_shutdown,
         [cache](const QString &k) { return cache->get(k); },
         [cache](const QString &k, const QImage &img) { cache->insert(k, img); });
     m_pool.start(response);

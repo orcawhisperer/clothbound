@@ -16,6 +16,7 @@
 #include <QUrl>
 #include <QVariantList>
 #include <QVariantMap>
+#include <atomic>
 #include <functional>
 #include <memory>
 
@@ -313,5 +314,6 @@ private:
 
     std::shared_ptr<OpdsClient::LocalCatalogRegistry> m_localRegistry;
     std::shared_ptr<CoverCache> m_cache;
+    std::shared_ptr<std::atomic_bool> m_shutdown;
     QThreadPool m_pool;
 };

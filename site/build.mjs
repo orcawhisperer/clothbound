@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -97,6 +98,14 @@ const installSrc = fs.readFileSync(path.join(siteDir, "install.sh"));
 fs.writeFileSync(path.join(distDir, "install"), installSrc);
 fs.writeFileSync(path.join(distDir, "install.sh"), installSrc);
 
+// 2a-bis. Optional Flathub domain verification token (.well-known/org.flathub.VerifiedApps.txt)
+const flathubVerifySrc = path.join(siteDir, ".well-known", "org.flathub.VerifiedApps.txt");
+if (fs.existsSync(flathubVerifySrc)) {
+  const wellKnownDist = path.join(distDir, ".well-known");
+  fs.mkdirSync(wellKnownDist, { recursive: true });
+  fs.copyFileSync(flathubVerifySrc, path.join(wellKnownDist, "org.flathub.VerifiedApps.txt"));
+}
+
 // 2b. robots.txt, sitemap.xml, and llms.txt for search engines and AI discovery
 const lastmod = "2026-11-29";
 fs.writeFileSync(
@@ -131,22 +140,59 @@ fs.writeFileSync(
 - Website: https://clothbound.app
 - Interactive 18-board UI Prototype: https://clothbound.app/prototype
 - Source & Releases: https://github.com/orcawhisperer/clothbound
-- One-line Linux Installer (Arch / Omarchy & Flatpak): \`curl -fsSL https://clothbound.app/install | bash\` (inspect at https://clothbound.app/install.sh)
-- Flatpak App ID: \`app.clothbound.Reader\` (manifest & AppStream metainfo in \`flatpak/\`)
+- Flatpak App ID: \`app.clothbound.Reader\` (Flathub & release bundles; manifest & AppStream metainfo in \`flatpak/\`)
+- Arch Linux / Omarchy: AUR (\`clothbound\`) & signed release packages
+- Quick Linux Installer: \`curl -fsSL https://clothbound.app/install | bash\` (inspect at https://clothbound.app/install.sh)
 
 ## Core Capabilities
 - **Library & Instant Search (\`Ctrl+K\`)**: Local watched folders (files never modified), edition grouping, collections, local SQLite FTS5 full-text search, optional \`int8\`-quantized SIMD semantic search, off-UI-thread Command Palette, W3C text-quote anchored highlights/notes, Obsidian/Readwise Markdown export.
-- **Online-to-Offline (\`Ctrl+Shift+U\` / \`Ctrl+Shift+O\`)**: Save web articles offline as EPUBs on an Articles shelf; fetch arXiv, alphaXiv, Hugging Face Papers, and direct EPUB/PDF links; browse cached OPDS 1.2 & 2.0 catalogs (Standard Ebooks, Project Gutenberg, Open Library, arXiv, Calibre-Web, Kavita, Komga).
+- **Online-to-Offline (\`Ctrl+Shift+U\` / \`Ctrl+Shift+O\`)**: Save web articles offline as EPUBs on an Articles shelf; fetch arXiv, alphaXiv, Hugging Face Papers, and direct EPUB/PDF links; browse cached OPDS 1.2 & 2.0 catalogs (Standard Ebooks, Unglue.it, Open Library, Standard Ebooks Patron, plus self-hosted Calibre-Web, Kavita, and Komga).
 - **Academic PDF Craft**: Hue-preserving theme-recolored pages with white-margin cropping, tiled viewport rendering & cursor-focal zoom, preset view modes (\`0\` Fit page, \`W\` Fit width, \`1\` Actual), Visual Snip & Explain (\`X\`), Zero-Jump Quick-Look citation/figure peek cards, and automatic arXiv/DOI BibTeX & APA copy.
-- **Read-Aloud (\`P\`)**: Built-in offline neural voices (Kokoro, Pocket TTS, Piper across 42 languages), optional Gemini/Studio voices, 44px/86px floating player with continuous Library mini-player, sleep timer, and M4B audiobook export.
-- **Story & Study Companion (\`C\`)**: Spoiler-free Story mode and Study mode (Brief, Glossary, Smart Scope, offline LaTeX math) with smooth GPU-lockstep docking via local Ollama or your own Gemini key.
+- **Read-Aloud (\`P\`)**: Built-in offline neural voices (Kokoro, Pocket TTS, Piper across 42 languages), optional cloud/Studio voices, 44px/86px floating player with continuous Library mini-player, sleep timer, and M4B audiobook export.
+- **Story & Study Companion (\`C\`)**: Spoiler-free Story mode and Study mode (Brief, Glossary, Smart Scope, offline LaTeX math) with smooth GPU-lockstep docking via local Ollama/llama.cpp/vLLM or your own cloud API key (OpenAI, Anthropic, Gemini, OpenRouter).
 - **Standalone Local MCP Server (\`clothbound-mcp\`)**: WebEngine-free read-only stdio JSON-RPC 2.0 server (~31 ms startup) exposing \`list_books\`, \`search_library\`, \`search_passages\`, \`get_book_outline\`, \`read_passage\`, and \`list_marks\`.
 - **Desktop Integration**: Follows Omarchy palettes and Hyprland corner rounding live, matches GNOME / KDE / COSMIC / Flatpak desktop light & dark mode via XDG Desktop Portal, and ships in 50 fully translated interface languages.
 `
 );
 
-// 3. Static security & caching headers for Cloudflare Workers Static Assets
+// 3. Compute exact SHA-256 CSP hashes for executable inline <script> blocks (zero 'unsafe-inline' for scripts)
+function collectInlineScriptHashes(html) {
+  const hashes = [];
+  for (const m of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+    const attrs = m[1] || "";
+    const body = m[2] || "";
+    if (/\bsrc=/i.test(attrs) && body.trim() === "") continue;
+    if (/\btype=["']application\/ld\+json["']/i.test(attrs)) continue;
+    const digest = crypto.createHash("sha256").update(body, "utf8").digest("base64");
+    hashes.push(`'sha256-${digest}'`);
+  }
+  return hashes;
+}
+
+const scriptHashes = [
+  ...new Set([
+    ...collectInlineScriptHashes(indexOut),
+    ...collectInlineScriptHashes(protoOut),
+  ]),
+];
+const cspDirectives = [
+  "default-src 'none'",
+  `script-src 'self' ${scriptHashes.join(" ")}`.trim(),
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "font-src 'self'",
+  "connect-src 'self'",
+  "base-uri 'none'",
+  "form-action 'none'",
+  "frame-ancestors 'self'",
+  "object-src 'none'",
+  "upgrade-insecure-requests",
+].join("; ");
+
+// Static security & caching headers for Cloudflare Workers Static Assets
 const headers = `/*
+  Strict-Transport-Security: max-age=31536000; includeSubDomains
+  Content-Security-Policy: ${cspDirectives}
   X-Content-Type-Options: nosniff
   X-Frame-Options: SAMEORIGIN
   Referrer-Policy: strict-origin-when-cross-origin

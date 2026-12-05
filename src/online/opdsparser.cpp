@@ -1,5 +1,7 @@
 #include "online/opdsparser.h"
 
+#include "formats/htmltokenizer.h"
+
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -150,85 +152,39 @@ void sortAcquisitions(QList<OpdsLink> &acquisitions) {
                      [&](const OpdsLink &a, const OpdsLink &b) { return rank(a) > rank(b); });
 }
 
-QString decodeHtmlEntities(QString text) {
-    if (!text.contains(QLatin1Char('&')))
-        return text;
-
-    // Decode numeric character references first.
-    static const QRegularExpression hexRe(QStringLiteral("&#[xX]([0-9A-Fa-f]{1,6});"));
-    qsizetype pos = 0;
-    while (true) {
-        const QRegularExpressionMatch m = hexRe.match(text, pos);
-        if (!m.hasMatch())
-            break;
-        bool ok = false;
-        const char32_t cp = m.captured(1).toUInt(&ok, 16);
-        if (ok && cp > 0 && cp <= 0x10FFFF) {
-            const QString repl = QString::fromUcs4(&cp, 1);
-            text.replace(m.capturedStart(), m.capturedLength(), repl);
-            pos = m.capturedStart() + repl.size();
-        } else {
-            pos = m.capturedEnd();
-        }
-    }
-
-    static const QRegularExpression decRe(QStringLiteral("&#([0-9]{1,7});"));
-    pos = 0;
-    while (true) {
-        const QRegularExpressionMatch m = decRe.match(text, pos);
-        if (!m.hasMatch())
-            break;
-        bool ok = false;
-        const char32_t cp = m.captured(1).toUInt(&ok, 10);
-        if (ok && cp > 0 && cp <= 0x10FFFF) {
-            const QString repl = QString::fromUcs4(&cp, 1);
-            text.replace(m.capturedStart(), m.capturedLength(), repl);
-            pos = m.capturedStart() + repl.size();
-        } else {
-            pos = m.capturedEnd();
-        }
-    }
-
-    text.replace(QLatin1String("&nbsp;"), QLatin1String(" "));
-    text.replace(QLatin1String("&quot;"), QLatin1String("\""));
-    text.replace(QLatin1String("&apos;"), QLatin1String("'"));
-    text.replace(QLatin1String("&lsquo;"), QString::fromUtf8("\xE2\x80\x98"));
-    text.replace(QLatin1String("&rsquo;"), QString::fromUtf8("\xE2\x80\x99"));
-    text.replace(QLatin1String("&ldquo;"), QString::fromUtf8("\xE2\x80\x9C"));
-    text.replace(QLatin1String("&rdquo;"), QString::fromUtf8("\xE2\x80\x9D"));
-    text.replace(QLatin1String("&mdash;"), QString::fromUtf8("\xE2\x80\x94"));
-    text.replace(QLatin1String("&ndash;"), QString::fromUtf8("\xE2\x80\x93"));
-    text.replace(QLatin1String("&hellip;"), QString::fromUtf8("\xE2\x80\xA6"));
-    text.replace(QLatin1String("&lt;"), QLatin1String("<"));
-    text.replace(QLatin1String("&gt;"), QLatin1String(">"));
-    text.replace(QLatin1String("&amp;"), QLatin1String("&"));
-    return text;
-}
-
 QString readAtomTextElement(QXmlStreamReader &xml) {
     const QString type = xml.attributes().value(QLatin1String("type")).toString().trimmed().toLower();
     if (type == QLatin1String("xhtml")) {
         QString out;
         int depth = 1;
+        int skipDepth = 0;
         while (!xml.atEnd() && depth > 0) {
             const auto token = xml.readNext();
             if (token == QXmlStreamReader::StartElement) {
                 ++depth;
                 const QString name = xml.name().toString().toLower();
-                if (name == QLatin1String("br") || name == QLatin1String("p") ||
-                    name == QLatin1String("div") || name == QLatin1String("li")) {
+                if (skipDepth > 0) {
+                    ++skipDepth;
+                } else if (name == QLatin1String("script") || name == QLatin1String("style")) {
+                    skipDepth = 1;
+                } else if (name == QLatin1String("br") || name == QLatin1String("p") ||
+                           name == QLatin1String("div") || name == QLatin1String("li")) {
                     if (!out.isEmpty() && !out.endsWith(QLatin1Char(' ')))
                         out.append(QLatin1Char(' '));
                 }
             } else if (token == QXmlStreamReader::EndElement) {
-                const QString name = xml.name().toString().toLower();
-                if (name == QLatin1String("p") || name == QLatin1String("div") ||
-                    name == QLatin1String("li")) {
-                    if (!out.isEmpty() && !out.endsWith(QLatin1Char(' ')))
-                        out.append(QLatin1Char(' '));
+                if (skipDepth > 0) {
+                    --skipDepth;
+                } else {
+                    const QString name = xml.name().toString().toLower();
+                    if (name == QLatin1String("p") || name == QLatin1String("div") ||
+                        name == QLatin1String("li")) {
+                        if (!out.isEmpty() && !out.endsWith(QLatin1Char(' ')))
+                            out.append(QLatin1Char(' '));
+                    }
                 }
                 --depth;
-            } else if (token == QXmlStreamReader::Characters) {
+            } else if (token == QXmlStreamReader::Characters && skipDepth == 0) {
                 out.append(xml.text());
             }
         }
@@ -244,9 +200,133 @@ QString readAtomTextElement(QXmlStreamReader &xml) {
 }
 
 void appendUnique(QStringList &list, const QString &value) {
+    if (list.size() >= 64)
+        return;
     const QString trimmed = value.trimmed();
     if (!trimmed.isEmpty() && !list.contains(trimmed))
         list.append(trimmed);
+}
+
+bool isStripHtmlBlockTag(QStringView name) {
+    return name == QLatin1StringView("p") || name == QLatin1StringView("div") ||
+           name == QLatin1StringView("br") || name == QLatin1StringView("li") ||
+           name == QLatin1StringView("tr") || name == QLatin1StringView("blockquote") ||
+           name == QLatin1StringView("section") || name == QLatin1StringView("article") ||
+           (name.size() == 2 && name[0] == QLatin1Char('h') &&
+            name[1] >= QLatin1Char('1') && name[1] <= QLatin1Char('6'));
+}
+
+// Strictly O(N) linear HTML tag, comment, and <script>/<style> stripper.
+// Never uses backtracking regexes on untrusted feed markup.
+QString stripHtmlLinearPass(QStringView html) {
+    QString out;
+    out.reserve(html.size());
+    const qsizetype n = html.size();
+    qsizetype i = 0;
+    bool noMoreGt = false;
+
+    auto isAsciiAlpha = [](QChar c) {
+        const ushort u = c.unicode();
+        return (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z');
+    };
+    auto isTagNameChar = [](QChar c) {
+        const ushort u = c.unicode();
+        return (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') || (u >= '0' && u <= '9') ||
+               u == ':' || u == '_' || u == '-';
+    };
+
+    while (i < n) {
+        if (html[i] != QLatin1Char('<')) {
+            out.append(html[i++]);
+            continue;
+        }
+
+        // HTML comment: <!-- ... -->
+        if (i + 3 < n && html[i + 1] == QLatin1Char('!') &&
+            html[i + 2] == QLatin1Char('-') && html[i + 3] == QLatin1Char('-')) {
+            const qsizetype end = html.indexOf(QLatin1String("-->"), i + 4);
+            if (end < 0)
+                break;  // Unclosed comment consumes remainder linearly.
+            i = end + 3;
+            continue;
+        }
+
+        qsizetype p = i + 1;
+        bool isClosing = false;
+        if (p < n && html[p] == QLatin1Char('/')) {
+            isClosing = true;
+            ++p;
+        }
+        if (p >= n || !isAsciiAlpha(html[p])) {
+            out.append(html[i++]);
+            continue;
+        }
+
+        const qsizetype nameStart = p;
+        while (p < n && isTagNameChar(html[p]))
+            ++p;
+        // Tag name must end at whitespace, '/', or '>'.
+        if (p < n && !html[p].isSpace() && html[p] != QLatin1Char('/') && html[p] != QLatin1Char('>')) {
+            out.append(html[i++]);
+            continue;
+        }
+
+        if (noMoreGt) {
+            out.append(html[i++]);
+            continue;
+        }
+
+        // Scan to closing '>' respecting quoted attribute values.
+        qsizetype gt = -1;
+        QChar quote;
+        for (qsizetype q = p; q < n; ++q) {
+            const QChar ch = html[q];
+            if (!quote.isNull()) {
+                if (ch == quote)
+                    quote = QChar();
+            } else if (ch == QLatin1Char('"') || ch == QLatin1Char('\'')) {
+                quote = ch;
+            } else if (ch == QLatin1Char('>')) {
+                gt = q;
+                break;
+            }
+        }
+        if (gt < 0) {
+            noMoreGt = true;
+            out.append(html[i++]);
+            continue;
+        }
+
+        const QString tagLower = html.mid(nameStart, p - nameStart).toString().toLower();
+        i = gt + 1;
+
+        if (!isClosing && (tagLower == QLatin1String("script") || tagLower == QLatin1String("style"))) {
+            const QString closeNeedle = QLatin1String("</") + tagLower;
+            qsizetype searchFrom = i;
+            bool closed = false;
+            while (searchFrom < n) {
+                const qsizetype hit = html.indexOf(closeNeedle, searchFrom, Qt::CaseInsensitive);
+                if (hit < 0)
+                    break;
+                qsizetype after = hit + closeNeedle.size();
+                while (after < n && html[after].isSpace())
+                    ++after;
+                if (after < n && html[after] == QLatin1Char('>')) {
+                    i = after + 1;
+                    closed = true;
+                    break;
+                }
+                searchFrom = hit + 2;
+            }
+            if (!closed)
+                break;  // Unclosed <script>/<style> discards remainder linearly.
+            continue;
+        }
+
+        if (isStripHtmlBlockTag(tagLower))
+            out.append(QLatin1Char(' '));
+    }
+    return out;
 }
 
 QString localizedJsonString(const QJsonValue &val) {
@@ -378,7 +458,10 @@ OpdsEntry parseOpds2Publication(const QJsonObject &pub, const QUrl &baseUrl, boo
     };
     QList<ImageCandidate> candidates;
     const QJsonArray images = asJsonArray(pub.value(QStringLiteral("images")));
+    int imagesSeen = 0;
     for (const QJsonValue &imgVal : images) {
+        if (imagesSeen++ >= OpdsParser::maxLinksPerEntry)
+            break;
         const QJsonObject imgObj = imgVal.toObject();
         const QString href = OpdsParser::resolveHref(baseUrl, imgObj.value(QStringLiteral("href")).toString());
         if (href.isEmpty())
@@ -404,7 +487,10 @@ OpdsEntry parseOpds2Publication(const QJsonObject &pub, const QUrl &baseUrl, boo
     bool hasBorrowOffer = false;
 
     const QJsonArray links = asJsonArray(pub.value(QStringLiteral("links")));
+    int linksSeen = 0;
     for (const QJsonValue &linkVal : links) {
+        if (linksSeen++ >= OpdsParser::maxLinksPerEntry)
+            break;
         const QJsonObject linkObj = linkVal.toObject();
         const QString rawHref = linkObj.value(QStringLiteral("href")).toString();
         const QString href = OpdsParser::resolveHref(baseUrl, rawHref);
@@ -690,21 +776,36 @@ QString OpdsParser::resolveHref(const QUrl &baseUrl, const QString &href, bool p
             return {};
     }
 
-    QString working = trimmed;
-    QList<QPair<QString, QString>> tokens;
-    if (preserveTemplate || working.contains(QLatin1Char('{'))) {
-        static const QRegularExpression tplRe(QStringLiteral("\\{[^{}]+\\}"));
-        int idx = 0;
-        qsizetype offset = 0;
-        while (true) {
-            const QRegularExpressionMatch m = tplRe.match(working, offset);
-            if (!m.hasMatch())
-                break;
-            const QString placeholder = QStringLiteral("OPDSTPL%1END").arg(idx++);
-            tokens.append({placeholder, m.captured(0)});
-            working.replace(m.capturedStart(), m.capturedLength(), placeholder);
-            offset = m.capturedStart() + placeholder.size();
+    QString working;
+    QStringList tokens;
+    QString sentinelPrefix;
+    if (preserveTemplate || trimmed.contains(QLatin1Char('{'))) {
+        sentinelPrefix = QStringLiteral("OPDSTPL");
+        while (trimmed.contains(sentinelPrefix))
+            sentinelPrefix.append(QLatin1Char('X'));
+
+        working.reserve(trimmed.size());
+        const qsizetype n = trimmed.size();
+        qsizetype i = 0;
+        while (i < n) {
+            if (trimmed[i] == QLatin1Char('{')) {
+                qsizetype j = i + 1;
+                while (j < n && trimmed[j] != QLatin1Char('{') && trimmed[j] != QLatin1Char('}'))
+                    ++j;
+                if (j < n && trimmed[j] == QLatin1Char('}') && j > i + 1) {
+                    const int idx = int(tokens.size());
+                    tokens.append(trimmed.mid(i, j - i + 1));
+                    working.append(sentinelPrefix);
+                    working.append(QString::number(idx));
+                    working.append(QLatin1String("END"));
+                    i = j + 1;
+                    continue;
+                }
+            }
+            working.append(trimmed[i++]);
         }
+    } else {
+        working = trimmed;
     }
 
     const QUrl rawUrl(working);
@@ -719,39 +820,50 @@ QString OpdsParser::resolveHref(const QUrl &baseUrl, const QString &href, bool p
         return {};
 
     QString out = resolved.toString(QUrl::FullyEncoded);
-    for (const auto &[placeholder, original] : tokens)
-        out.replace(placeholder, original);
-    return out;
+    if (tokens.isEmpty())
+        return out;
+
+    // Single-pass O(N) restoration of template placeholders.
+    QString restored;
+    restored.reserve(out.size());
+    qsizetype pos = 0;
+    const qsizetype outLen = out.size();
+    const qsizetype prefixLen = sentinelPrefix.size();
+    while (pos < outLen) {
+        const qsizetype hit = out.indexOf(sentinelPrefix, pos);
+        if (hit < 0) {
+            restored.append(QStringView(out).mid(pos));
+            break;
+        }
+        restored.append(QStringView(out).mid(pos, hit - pos));
+        qsizetype p = hit + prefixLen;
+        qsizetype numStart = p;
+        while (p < outLen && out[p].isDigit())
+            ++p;
+        if (p > numStart && QStringView(out).mid(p).startsWith(QLatin1String("END"))) {
+            bool ok = false;
+            const int idx = QStringView(out).mid(numStart, p - numStart).toInt(&ok);
+            if (ok && idx >= 0 && idx < tokens.size()) {
+                restored.append(tokens[idx]);
+                pos = p + 3;
+                continue;
+            }
+        }
+        restored.append(sentinelPrefix);
+        pos = hit + prefixLen;
+    }
+    return restored;
 }
 
 QString OpdsParser::stripHtmlToPlainText(const QString &html) {
     if (html.isEmpty())
         return {};
 
-    QString text = html;
-    static const QRegularExpression scriptStyleRe(
-        QStringLiteral("<(script|style)\\b[^>]*>.*?</\\1\\s*>"),
-        QRegularExpression::CaseInsensitiveOption | QRegularExpression::DotMatchesEverythingOption);
-    text.remove(scriptStyleRe);
-
-    static const QRegularExpression commentRe(
-        QStringLiteral("<!--.*?-->"), QRegularExpression::DotMatchesEverythingOption);
-    text.remove(commentRe);
-
-    static const QRegularExpression blockRe(
-        QStringLiteral("</?(?:p|div|br|li|tr|h[1-6]|blockquote|section|article)\\b[^>]*>"),
-        QRegularExpression::CaseInsensitiveOption);
-    text.replace(blockRe, QStringLiteral(" "));
-
-    static const QRegularExpression tagRe(QStringLiteral("</?[A-Za-z][A-Za-z0-9:_-]*(?:\\s+[^>]*)?/?>"));
-    text.remove(tagRe);
-
-    text = decodeHtmlEntities(text);
-    // In case an entity-encoded HTML snippet was decoded into tags, strip one more pass.
-    if (text.contains(QLatin1Char('<'))) {
-        text.replace(blockRe, QStringLiteral(" "));
-        text.remove(tagRe);
-    }
+    QString text = stripHtmlLinearPass(html);
+    text = HtmlTokenizer::decodeEntities(text);
+    // In case an entity-encoded HTML snippet was decoded into tags, strip one more linear pass.
+    if (text.contains(QLatin1Char('<')))
+        text = stripHtmlLinearPass(text);
     return text.simplified();
 }
 
@@ -807,10 +919,12 @@ OpdsFeed OpdsParser::parseAtom(const QByteArray &xmlData, const QUrl &baseUrl) {
         QString issuedText;
         QString publishedText;
         bool hasPreferredNav = false;
+        int entryLinksSeen = 0;
 
         while (!xml.atEnd()) {
             const auto token = xml.readNext();
-            if (token == QXmlStreamReader::EndElement && xml.name() == QLatin1String("entry"))
+            if (token == QXmlStreamReader::EndElement &&
+                xml.name().compare(QLatin1String("entry"), Qt::CaseInsensitive) == 0)
                 break;
             if (token != QXmlStreamReader::StartElement)
                 continue;
@@ -834,9 +948,11 @@ OpdsFeed OpdsParser::parseAtom(const QByteArray &xmlData, const QUrl &baseUrl) {
                 QString authorName;
                 while (!xml.atEnd()) {
                     const auto at = xml.readNext();
-                    if (at == QXmlStreamReader::EndElement && xml.name() == QLatin1String("author"))
+                    if (at == QXmlStreamReader::EndElement &&
+                        xml.name().compare(QLatin1String("author"), Qt::CaseInsensitive) == 0)
                         break;
-                    if (at == QXmlStreamReader::StartElement && xml.name() == QLatin1String("name"))
+                    if (at == QXmlStreamReader::StartElement &&
+                        xml.name().compare(QLatin1String("name"), Qt::CaseInsensitive) == 0)
                         authorName = xml.readElementText().trimmed();
                 }
                 appendUnique(entry.authors, authorName);
@@ -870,6 +986,11 @@ OpdsFeed OpdsParser::parseAtom(const QByteArray &xmlData, const QUrl &baseUrl) {
                     entry.thumbnailUrl = resolved;
                 xml.skipCurrentElement();
             } else if (name == QLatin1String("link")) {
+                if (entryLinksSeen >= OpdsParser::maxLinksPerEntry) {
+                    xml.skipCurrentElement();
+                    continue;
+                }
+                ++entryLinksSeen;
                 const QXmlStreamAttributes attrs = xml.attributes();
                 const QString relAttr = attrs.value(QLatin1String("rel")).toString().trimmed();
                 const QString rawHref = attrs.value(QLatin1String("href")).toString().trimmed();
@@ -880,10 +1001,11 @@ OpdsFeed OpdsParser::parseAtom(const QByteArray &xmlData, const QUrl &baseUrl) {
                 QString price;
                 while (!xml.atEnd()) {
                     const auto lt = xml.readNext();
-                    if (lt == QXmlStreamReader::EndElement && xml.name() == QLatin1String("link"))
+                    if (lt == QXmlStreamReader::EndElement &&
+                        xml.name().compare(QLatin1String("link"), Qt::CaseInsensitive) == 0)
                         break;
                     if (lt == QXmlStreamReader::StartElement &&
-                        xml.name().toString().compare(QLatin1String("price"), Qt::CaseInsensitive) == 0) {
+                        xml.name().compare(QLatin1String("price"), Qt::CaseInsensitive) == 0) {
                         const QString currency =
                             xml.attributes().value(QLatin1String("currencycode")).toString().trimmed();
                         const QString amount = xml.readElementText().trimmed();
@@ -1043,14 +1165,17 @@ OpdsFeed OpdsParser::parseAtom(const QByteArray &xmlData, const QUrl &baseUrl) {
             if (href.isEmpty())
                 continue;
 
-            OpdsLink link;
-            link.href = href;
-            link.rel = relAttr;
-            link.type = type;
-            link.title = title;
-            link.templated = templatedAttr || hasTemplateBraces;
-            feed.links.append(link);
+            if (feed.links.size() < OpdsParser::maxFeedLinks) {
+                OpdsLink link;
+                link.href = href;
+                link.rel = relAttr;
+                link.type = type;
+                link.title = title;
+                link.templated = templatedAttr || hasTemplateBraces;
+                feed.links.append(link);
+            }
 
+            const bool isTemplatedLink = templatedAttr || hasTemplateBraces;
             for (const QString &r : rels) {
                 const QString rl = r.toLower();
                 if (rl == QLatin1String("self") && feed.selfUrl.isEmpty()) {
@@ -1063,7 +1188,7 @@ OpdsFeed OpdsParser::parseAtom(const QByteArray &xmlData, const QUrl &baseUrl) {
                     feed.upUrl = href;
                 } else if (rl == QLatin1String("search")) {
                     // Prefer direct templated search URLs; otherwise accept OpenSearch XML discovery links.
-                    const bool directTemplate = link.templated && (type.isEmpty() || isFeedMediaType(type));
+                    const bool directTemplate = isTemplatedLink && (type.isEmpty() || isFeedMediaType(type));
                     const bool openSearch = isOpenSearchMediaType(type);
                     if (directTemplate) {
                         feed.searchUrl = href;
@@ -1076,11 +1201,15 @@ OpdsFeed OpdsParser::parseAtom(const QByteArray &xmlData, const QUrl &baseUrl) {
                     } else if (feed.searchUrl.isEmpty() && isFeedMediaType(type)) {
                         feed.searchUrl = href;
                         feed.searchType = type;
-                        feed.searchTemplated = link.templated;
+                        feed.searchTemplated = isTemplatedLink;
                     }
                 }
             }
         } else if (rootName == QLatin1String("entry")) {
+            if (feed.entries.size() >= OpdsParser::maxFeedEntries) {
+                xml.skipCurrentElement();
+                continue;
+            }
             OpdsEntry entry = readEntry();
             if (!entry.title.isEmpty() || !entry.acquisitions.isEmpty() || !entry.navigationUrl.isEmpty())
                 feed.entries.append(std::move(entry));
@@ -1153,13 +1282,15 @@ OpdsFeed OpdsParser::parseOpds2(const QByteArray &jsonData, const QUrl &baseUrl)
         if (href.isEmpty())
             continue;
 
-        OpdsLink link;
-        link.href = href;
-        link.rel = rels.join(QLatin1Char(' '));
-        link.type = type;
-        link.title = title;
-        link.templated = hasTemplate;
-        feed.links.append(link);
+        if (feed.links.size() < OpdsParser::maxFeedLinks) {
+            OpdsLink link;
+            link.href = href;
+            link.rel = rels.join(QLatin1Char(' '));
+            link.type = type;
+            link.title = title;
+            link.templated = hasTemplate;
+            feed.links.append(link);
+        }
 
         for (const QString &rl : rels) {
             if (rl == QLatin1String("self") && feed.selfUrl.isEmpty()) {
@@ -1191,6 +1322,8 @@ OpdsFeed OpdsParser::parseOpds2(const QByteArray &jsonData, const QUrl &baseUrl)
     // Navigation entries.
     const QJsonArray navArray = asJsonArray(root.value(QStringLiteral("navigation")));
     for (const QJsonValue &navVal : navArray) {
+        if (feed.entries.size() >= OpdsParser::maxFeedEntries)
+            break;
         OpdsEntry entry = parseOpds2NavItem(navVal.toObject(), baseUrl);
         if (!entry.navigationUrl.isEmpty())
             feed.entries.append(std::move(entry));
@@ -1199,6 +1332,8 @@ OpdsFeed OpdsParser::parseOpds2(const QByteArray &jsonData, const QUrl &baseUrl)
     // Publications.
     const QJsonArray pubArray = asJsonArray(root.value(QStringLiteral("publications")));
     for (const QJsonValue &pubVal : pubArray) {
+        if (feed.entries.size() >= OpdsParser::maxFeedEntries)
+            break;
         OpdsEntry entry = parseOpds2Publication(pubVal.toObject(), baseUrl);
         if (!entry.title.isEmpty() || !entry.acquisitions.isEmpty() || !entry.navigationUrl.isEmpty())
             feed.entries.append(std::move(entry));
@@ -1208,13 +1343,18 @@ OpdsFeed OpdsParser::parseOpds2(const QByteArray &jsonData, const QUrl &baseUrl)
     // and expose link-only groups as navigable subsections.
     const QJsonArray groupsArray = asJsonArray(root.value(QStringLiteral("groups")));
     for (const QJsonValue &groupVal : groupsArray) {
+        if (feed.entries.size() >= OpdsParser::maxFeedEntries)
+            break;
         const QJsonObject groupObj = groupVal.toObject();
         const QJsonObject groupMeta = groupObj.value(QStringLiteral("metadata")).toObject();
         const QString groupTitle = stripHtmlToPlainText(localizedJsonString(groupMeta.value(QStringLiteral("title"))));
 
         QString groupSelfUrl;
         const QJsonArray groupLinks = asJsonArray(groupObj.value(QStringLiteral("links")));
+        int glSeen = 0;
         for (const QJsonValue &glVal : groupLinks) {
+            if (glSeen++ >= OpdsParser::maxLinksPerEntry)
+                break;
             const QJsonObject glObj = glVal.toObject();
             const QStringList rels = extractJsonRels(glObj);
             const QString href = resolveHref(baseUrl, glObj.value(QStringLiteral("href")).toString());
@@ -1231,6 +1371,8 @@ OpdsFeed OpdsParser::parseOpds2(const QByteArray &jsonData, const QUrl &baseUrl)
         int addedInGroup = 0;
         const QJsonArray gNav = asJsonArray(groupObj.value(QStringLiteral("navigation")));
         for (const QJsonValue &nv : gNav) {
+            if (feed.entries.size() >= OpdsParser::maxFeedEntries)
+                break;
             OpdsEntry entry = parseOpds2NavItem(nv.toObject(), baseUrl);
             if (!entry.navigationUrl.isEmpty()) {
                 entry.groupTitle = groupTitle;
@@ -1242,6 +1384,8 @@ OpdsFeed OpdsParser::parseOpds2(const QByteArray &jsonData, const QUrl &baseUrl)
 
         const QJsonArray gPubs = asJsonArray(groupObj.value(QStringLiteral("publications")));
         for (const QJsonValue &pv : gPubs) {
+            if (feed.entries.size() >= OpdsParser::maxFeedEntries)
+                break;
             OpdsEntry entry = parseOpds2Publication(pv.toObject(), baseUrl);
             if (!entry.title.isEmpty() || !entry.acquisitions.isEmpty() || !entry.navigationUrl.isEmpty()) {
                 entry.groupTitle = groupTitle;
@@ -1251,7 +1395,8 @@ OpdsFeed OpdsParser::parseOpds2(const QByteArray &jsonData, const QUrl &baseUrl)
             }
         }
 
-        if (addedInGroup == 0 && !groupSelfUrl.isEmpty() && !groupTitle.isEmpty()) {
+        if (addedInGroup == 0 && feed.entries.size() < OpdsParser::maxFeedEntries &&
+            !groupSelfUrl.isEmpty() && !groupTitle.isEmpty()) {
             OpdsEntry navEntry;
             navEntry.title = groupTitle;
             navEntry.navigationUrl = groupSelfUrl;

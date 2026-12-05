@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "gen-og": "node gen-og.mjs",
     "build": "node build.mjs",
     "dev": "npm run build && node dev.mjs",
     "db:migrate:local": "npx cf d1 migrations apply d5f6fdf5-be0b-4b3d-b7c2-faf8a59ad205 --local",

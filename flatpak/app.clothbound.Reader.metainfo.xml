@@ -33,11 +33,11 @@
   <screenshots>
     <screenshot type="default">
       <caption>Reading an EPUB with calm typography and zero-flash spreads</caption>
-      <image width="1440" height="900">https://raw.githubusercontent.com/orcawhisperer/clothbound/v0.5.0/screenshot.png</image>
+      <image width="1440" height="900">https://raw.githubusercontent.com/orcawhisperer/clothbound/v0.5.2/screenshot.png</image>
     </screenshot>
     <screenshot>
       <caption>Local-first library with shelves, collections, and Continue reading</caption>
-      <image width="1280" height="840">https://raw.githubusercontent.com/orcawhisperer/clothbound/v0.5.0/screenshot-library.png</image>
+      <image width="1280" height="840">https://raw.githubusercontent.com/orcawhisperer/clothbound/v0.5.2/screenshot-library.png</image>
     </screenshot>
   </screenshots>
   <categories>

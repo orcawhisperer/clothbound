@@ -5,6 +5,7 @@ pkgrel=1
 pkgdesc='A calm, local-first EPUB and PDF reader with read-aloud, Study Companion, PDF Snip & Explain, and local MCP'
 arch=('x86_64' 'aarch64')
 url='https://clothbound.app'
+# Historical v0.5.2 tarball is MIT-licensed; update to ('GPL-3.0-or-later' 'OFL-1.1') on v0.5.3+.
 license=('MIT' 'OFL-1.1')
 depends=('qt6-base' 'qt6-declarative' 'qt6-wayland' 'qt6-webengine' 'qt6-webchannel' 'qt6-svg'
          'qt6-multimedia' 'libsecret' 'xdg-desktop-portal' 'zlib' 'tar' 'bzip2')
@@ -12,22 +13,22 @@ optdepends=('ffmpeg: keep listened narration small (Opus), and save downloads as
             'sdcv: look words up in your own StarDict dictionaries, offline'
             'ollama: run local text, vision, and embedding models on this computer'
             'llama.cpp: run text, embedding and voice models on this computer')
-makedepends=('cmake' 'gcc' 'make' 'pkgconf')
+makedepends=('cmake' 'ninja')
 options=('!debug' '!lto')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/orcawhisperer/clothbound/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('629cc9d714b61163bfaaae8bf469c5f4142a1942f0c54b05891b09a28b2b7eb0')
 
 build() {
-  local generator="Unix Makefiles"
-  if command -v ninja >/dev/null 2>&1; then
-    generator="Ninja"
-  fi
   cmake -S "$pkgname-$pkgver" -B build \
-    -G "$generator" \
+    -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX=/usr \
     -Wno-dev
-  cmake --build build --parallel "$(nproc)"
+  local build_args=()
+  if [[ -z "${CMAKE_BUILD_PARALLEL_LEVEL:-}" && "${MAKEFLAGS:-}" =~ -j[[:space:]]*([0-9]+) ]]; then
+    build_args+=(--parallel "${BASH_REMATCH[1]}")
+  fi
+  cmake --build build "${build_args[@]}"
 }
 
 package() {

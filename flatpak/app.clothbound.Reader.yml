@@ -13,7 +13,9 @@ finish-args:
   - --socket=fallback-x11
   - --socket=pulseaudio
   - --device=dri
-  - --talk-name=org.freedesktop.secrets
+  # Credentials use the isolated XDG Secret Portal (org.freedesktop.portal.Secret,
+  # implicitly accessible inside Flatpak) instead of exposing the full host keyring
+  # to the QtWebEngine sandbox via --talk-name=org.freedesktop.secrets.
   - --talk-name=org.kde.StatusNotifierWatcher
   - --env=QTWEBENGINEPROCESS_PATH=/app/bin/QtWebEngineProcess
   - --env=QTWEBENGINE_DICTIONARIES_PATH=/app/qtwebengine_dictionaries

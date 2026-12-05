@@ -8,6 +8,7 @@
 #include "testbooks.h"
 
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -19,6 +20,7 @@
 #include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTimer>
 #include <QXmlStreamReader>
 #include <memory>
 #include <zlib.h>
@@ -143,6 +145,10 @@ private slots:
     void xmlDtdRejectedInArxivAtom();
     void articleExtractorDeepDomLinearMetrics();
     void arxivCollisionDisambiguationAndImageBatchLifetime();
+    void urlGuardBlocksImdsUnconditionallyAndEnforcesIpv6Allowlist();
+    void pinnedFetchDeferredStartNoLeakMultiMemberGzipAndHardening();
+    void svgSanitizationAndEpubWriterHardening();
+    void articleExtractorDeepNestingLinearAndXhtmlValidity();
 };
 
 void TestOnlineIngest::urlGuardRejectsUnsafeSchemes() {
@@ -1307,6 +1313,476 @@ void TestOnlineIngest::arxivCollisionDisambiguationAndImageBatchLifetime() {
     QCoreApplication::processEvents();
     importer.cancel();
     QTRY_VERIFY_WITH_TIMEOUT(!importer.busy(), 3000);
+}
+
+void TestOnlineIngest::urlGuardBlocksImdsUnconditionallyAndEnforcesIpv6Allowlist() {
+    // 1. IMDS addresses & hostnames MUST be blocked even when allowLocalNetwork == true!
+    const QStringList imdsAddresses = {
+        QStringLiteral("169.254.169.254"),
+        QStringLiteral("169.254.170.2"),
+        QStringLiteral("100.100.100.200"),
+        QStringLiteral("fd00:ec2::254"),
+        QStringLiteral("::ffff:169.254.169.254"),
+        QStringLiteral("::ffff:100.100.100.200"),
+        QStringLiteral("::ffff:0:169.254.169.254"),
+        QStringLiteral("64:ff9b::169.254.169.254"),
+        QStringLiteral("64:ff9b::100.100.100.200"),
+        QStringLiteral("64:ff9b:1::169.254.169.254"),
+        QStringLiteral("2002:a9fe:a9fe::1"),
+        QStringLiteral("2002:6464:64c8::1"),
+    };
+    for (const QString &ip : imdsAddresses) {
+        const QHostAddress addr(ip);
+        QVERIFY2(!addr.isNull(), qPrintable(ip));
+        QVERIFY2(UrlGuard::isImdsAddress(addr), qPrintable(ip));
+        QVERIFY2(UrlGuard::isPrivateHostAddress(addr), qPrintable(ip));
+    }
+
+    // Legitimate LAN addresses are NOT IMDS.
+    QVERIFY(!UrlGuard::isImdsAddress(QHostAddress(QStringLiteral("127.0.0.1"))));
+    QVERIFY(!UrlGuard::isImdsAddress(QHostAddress(QStringLiteral("192.168.1.50"))));
+    QVERIFY(!UrlGuard::isImdsAddress(QHostAddress(QStringLiteral("10.0.0.5"))));
+    QVERIFY(!UrlGuard::isImdsAddress(QHostAddress(QStringLiteral("fe80::1"))));
+    QVERIFY(!UrlGuard::isImdsAddress(QHostAddress(QStringLiteral("64:ff9b:1::192.168.1.50"))));
+
+    QString reason;
+    const QStringList imdsUrls = {
+        QStringLiteral("http://169.254.169.254/latest/meta-data/"),
+        QStringLiteral("http://100.100.100.200/latest/meta-data/"),
+        QStringLiteral("http://[fd00:ec2::254]/latest/meta-data/"),
+        QStringLiteral("http://[::ffff:169.254.169.254]/latest/meta-data/"),
+        QStringLiteral("http://[::ffff:0:169.254.169.254]/latest/meta-data/"),
+        QStringLiteral("http://[64:ff9b::169.254.169.254]/latest/meta-data/"),
+        QStringLiteral("http://[64:ff9b:1::169.254.169.254]/latest/meta-data/"),
+        QStringLiteral("http://[2002:a9fe:a9fe::1]/latest/meta-data/"),
+        QStringLiteral("http://metadata/computeMetadata/v1/"),
+        QStringLiteral("http://metadata.google.internal/computeMetadata/v1/"),
+        QStringLiteral("http://metadata.google.internal./computeMetadata/v1/"),
+    };
+    for (const QString &raw : imdsUrls) {
+        QVERIFY2(!UrlGuard::isAllowedUrl(QUrl(raw), true, &reason), qPrintable(raw));
+        QVERIFY2(!reason.isEmpty(), qPrintable(raw));
+        QVERIFY2(!UrlGuard::isLocalNetworkUrl(QUrl(raw)), qPrintable(raw));
+    }
+
+    // DNS resolving to IMDS MUST also be blocked in fetchPinnedSync even with allowLocalNetwork == true!
+    const auto resetHooks = qScopeGuard([] {
+        UrlGuard::setHostResolverForTests({});
+        UrlGuard::setConnectAddressOverrideForTests({});
+    });
+    UrlGuard::setHostResolverForTests([](const QString &host, QString *) -> QList<QHostAddress> {
+        if (host == QLatin1String("imds-v4.lan"))
+            return {QHostAddress(QStringLiteral("169.254.169.254"))};
+        if (host == QLatin1String("imds-v6.lan"))
+            return {QHostAddress(QStringLiteral("fd00:ec2::254"))};
+        if (host == QLatin1String("imds-nat64.lan"))
+            return {QHostAddress(QStringLiteral("64:ff9b::169.254.169.254"))};
+        if (host == QLatin1String("imds-6to4.lan"))
+            return {QHostAddress(QStringLiteral("2002:a9fe:a9fe::1"))};
+        return {};
+    });
+    for (const QString &host : {QStringLiteral("imds-v4.lan"), QStringLiteral("imds-v6.lan"),
+                                QStringLiteral("imds-nat64.lan"), QStringLiteral("imds-6to4.lan")}) {
+        PinnedHttpOptions opts;
+        opts.url = QUrl(QStringLiteral("http://%1/latest/meta-data/").arg(host));
+        opts.allowLocalNetwork = true;
+        const PinnedHttpResponse resp = UrlGuard::fetchPinnedSync(opts);
+        QVERIFY2(!resp.ok, qPrintable(host));
+        QVERIFY2(resp.blockedByGuard, qPrintable(host));
+    }
+
+    // 2. Inverted IPv6 allowlist: ONLY IANA Global Unicast (2000::/3) minus special-use exceptions.
+    const QStringList blockedIpv6 = {
+        QStringLiteral("100::1"),
+        QStringLiteral("5f00::1"),
+        QStringLiteral("8000::1"),
+        QStringLiteral("e000::1"),
+        QStringLiteral("64:ff9b::93.184.216.34"),
+        QStringLiteral("64:ff9b:1::93.184.216.34"),
+        QStringLiteral("::ffff:0:93.184.216.34"),
+        QStringLiteral("2001::1"),          // Teredo 2001::/32
+        QStringLiteral("2001:2::1"),        // Benchmarking 2001:2::/48
+        QStringLiteral("2001:10::1"),       // ORCHID 2001:10::/28
+        QStringLiteral("2001:20::1"),       // ORCHIDv2 2001:20::/28
+        QStringLiteral("2001:db8::1"),      // Documentation 2001:db8::/32
+        QStringLiteral("3fff::1"),          // Documentation 3fff::/20 (RFC 9637)
+        QStringLiteral("3fff:fff::1"),      // Upper edge of 3fff::/20
+        QStringLiteral("2002:0a00:0001::1"), // 6to4 embedding 10.0.0.1
+    };
+    for (const QString &ip : blockedIpv6) {
+        const QHostAddress addr(ip);
+        QVERIFY2(!addr.isNull(), qPrintable(ip));
+        QVERIFY2(UrlGuard::isPrivateHostAddress(addr), qPrintable(ip));
+    }
+
+    const QStringList allowedIpv6 = {
+        QStringLiteral("2001:4860:4860::8888"),
+        QStringLiteral("2606:4700:4700::1111"),
+        QStringLiteral("3fff:1000::1"),
+        QStringLiteral("2002:0101:0101::1"),
+    };
+    for (const QString &ip : allowedIpv6) {
+        const QHostAddress addr(ip);
+        QVERIFY2(!addr.isNull(), qPrintable(ip));
+        QVERIFY2(!UrlGuard::isPrivateHostAddress(addr), qPrintable(ip));
+    }
+
+    // 3. Link-local IPv6 %scopeId preserved when allowLocalNetwork == true, blocked when false.
+    const QHostAddress scopedDirect = UrlGuard::parseHostLiteral(QStringLiteral("fe80::1%eth0"));
+    QCOMPARE(scopedDirect.scopeId(), QStringLiteral("eth0"));
+    QVERIFY(scopedDirect.isLinkLocal());
+    const QHostAddress scopedRfc6874 = UrlGuard::parseHostLiteral(QStringLiteral("[fe80::1%25wlan0]"));
+    QCOMPARE(scopedRfc6874.scopeId(), QStringLiteral("wlan0"));
+    QVERIFY(!UrlGuard::isAllowedUrl(QUrl(QStringLiteral("http://[fe80::1%25eth0]:8080/opds")), false));
+    QVERIFY(UrlGuard::isAllowedUrl(QUrl(QStringLiteral("http://[fe80::1%25eth0]:8080/opds")), true));
+}
+
+void TestOnlineIngest::pinnedFetchDeferredStartNoLeakMultiMemberGzipAndHardening() {
+    // 1. Deferred start() prevents sync-completion PinnedHttpRequest leaks when caller stores reqPtr after call.
+    {
+        QObject owner;
+        bool callbackRan = false;
+        bool blocked = false;
+        auto reqPtr = std::make_shared<QPointer<PinnedHttpRequest>>();
+        PinnedHttpOptions opts;
+        opts.url = QUrl(QStringLiteral("http://169.254.169.254/latest/meta-data/"));
+        opts.allowLocalNetwork = true;
+        PinnedHttpRequest *req = UrlGuard::fetchPinned(
+            std::move(opts),
+            [reqPtr, &callbackRan, &blocked](PinnedHttpResponse resp) {
+                callbackRan = true;
+                blocked = resp.blockedByGuard;
+                if (*reqPtr)
+                    (*reqPtr)->deleteLater();
+            },
+            &owner);
+        *reqPtr = req;
+        // Must NOT have completed synchronously before *reqPtr was assigned!
+        QVERIFY(!callbackRan);
+        QVERIFY(!req->isFinished());
+        QPointer<PinnedHttpRequest> aliveWatch(req);
+        QTRY_VERIFY_WITH_TIMEOUT(callbackRan, 2000);
+        QVERIFY(blocked);
+        // deleteLater() inside the callback must actually destroy the request cleanly!
+        QTRY_VERIFY_WITH_TIMEOUT(aliveWatch.isNull(), 2000);
+    }
+
+    // 2. Multi-member concatenated RFC 1952 gzip streams (both single-packet and chunk-split at member boundary).
+    auto gzipMember = [](const QByteArray &plain) -> QByteArray {
+        z_stream zs{};
+        Q_ASSERT(deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) == Z_OK);
+        QByteArray out(qsizetype(deflateBound(&zs, uLong(plain.size()))) + 32, Qt::Uninitialized);
+        zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(plain.data()));
+        zs.avail_in = uInt(plain.size());
+        zs.next_out = reinterpret_cast<Bytef *>(out.data());
+        zs.avail_out = uInt(out.size());
+        Q_ASSERT(deflate(&zs, Z_FINISH) == Z_STREAM_END);
+        out.truncate(qsizetype(zs.total_out));
+        deflateEnd(&zs);
+        return out;
+    };
+
+    const QByteArray part1 = "First concatenated gzip member! ";
+    const QByteArray part2 = "Second concatenated gzip member with more payload.";
+    const QByteArray gz1 = gzipMember(part1);
+    const QByteArray gz2 = gzipMember(part2);
+
+    LocalHttpServer server;
+    server.routes.insert(
+        "/multi-gz",
+        {200, "text/plain", {{"Content-Encoding", "gzip"}}, gz1 + gz2, false});
+    const QByteArray chunkedMultiGz = QByteArray::number(gz1.size(), 16) + "\r\n" + gz1 + "\r\n" +
+                                      QByteArray::number(gz2.size(), 16) + "\r\n" + gz2 + "\r\n0\r\n\r\n";
+    server.routes.insert(
+        "/multi-gz-chunked",
+        {200, "text/plain", {{"Transfer-Encoding", "chunked"}, {"Content-Encoding", "gzip"}}, chunkedMultiGz, true});
+    server.routes.insert("/status-304", {304, "text/html", {}, "", false});
+    server.routes.insert("/status-300", {300, "text/html", {}, "<html>Multiple</html>", false});
+    server.routes.insert("/sample.pdf", {200, "application/pdf", {}, "%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n", false});
+
+    {
+        PinnedHttpOptions opts;
+        opts.url = QUrl(server.origin() + QStringLiteral("/multi-gz"));
+        opts.allowLocalNetwork = true;
+        const PinnedHttpResponse resp = UrlGuard::fetchPinnedSync(opts);
+        QVERIFY2(resp.ok, qPrintable(resp.error));
+        QCOMPARE(resp.body, part1 + part2);
+    }
+    {
+        PinnedHttpOptions opts;
+        opts.url = QUrl(server.origin() + QStringLiteral("/multi-gz-chunked"));
+        opts.allowLocalNetwork = true;
+        const PinnedHttpResponse resp = UrlGuard::fetchPinnedSync(opts);
+        QVERIFY2(resp.ok, qPrintable(resp.error));
+        QCOMPARE(resp.body, part1 + part2);
+    }
+
+    // 3. Cap 1xx interim responses (> 5 rejected, <= 5 accepted) + Slowloris overall wall-clock deadline.
+    QTcpServer rawServer;
+    QVERIFY(rawServer.listen(QHostAddress::LocalHost));
+    QObject::connect(&rawServer, &QTcpServer::newConnection, &rawServer, [&rawServer]() {
+        while (QTcpSocket *sock = rawServer.nextPendingConnection()) {
+            auto buf = std::make_shared<QByteArray>();
+            QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, buf]() {
+                *buf += sock->readAll();
+                const qsizetype end = buf->indexOf("\r\n\r\n");
+                if (end < 0)
+                    return;
+                const QByteArray firstLine = buf->left(buf->indexOf('\n')).trimmed();
+                const QByteArray path = firstLine.split(' ').value(1);
+                if (path == "/too-many-1xx") {
+                    QByteArray raw;
+                    for (int i = 0; i < 6; ++i)
+                        raw += "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n";
+                    raw += "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    sock->write(raw);
+                    sock->disconnectFromHost();
+                } else if (path == "/ok-1xx") {
+                    const QByteArray raw =
+                        "HTTP/1.1 100 Continue\r\n\r\n"
+                        "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n"
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    sock->write(raw);
+                    sock->disconnectFromHost();
+                } else if (path == "/slowloris") {
+                    sock->write("HTTP/1.1 200 OK\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n");
+                    auto *drip = new QTimer(sock);
+                    QObject::connect(drip, &QTimer::timeout, sock, [sock]() {
+                        if (sock->state() == QAbstractSocket::ConnectedState)
+                            sock->write("a", 1);
+                    });
+                    drip->start(40);
+                }
+            });
+            QObject::connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+        }
+    });
+
+    {
+        PinnedHttpOptions opts;
+        opts.url = QUrl(QStringLiteral("http://127.0.0.1:%1/ok-1xx").arg(rawServer.serverPort()));
+        opts.allowLocalNetwork = true;
+        const PinnedHttpResponse okResp = UrlGuard::fetchPinnedSync(opts);
+        QVERIFY2(okResp.ok, qPrintable(okResp.error));
+        QCOMPARE(okResp.body, QByteArrayLiteral("ok"));
+    }
+    {
+        PinnedHttpOptions opts;
+        opts.url = QUrl(QStringLiteral("http://127.0.0.1:%1/too-many-1xx").arg(rawServer.serverPort()));
+        opts.allowLocalNetwork = true;
+        const PinnedHttpResponse badResp = UrlGuard::fetchPinnedSync(opts);
+        QVERIFY(!badResp.ok);
+        QVERIFY(badResp.error.contains(QStringLiteral("1xx")));
+    }
+    {
+        PinnedHttpOptions opts;
+        opts.url = QUrl(QStringLiteral("http://127.0.0.1:%1/slowloris").arg(rawServer.serverPort()));
+        opts.allowLocalNetwork = true;
+        opts.timeoutMs = 2000;        // Idle timeout won't fire because server drips every 40ms
+        opts.overallTimeoutMs = 200;  // Wall-clock deadline MUST terminate Slowloris!
+        const PinnedHttpResponse slowResp = UrlGuard::fetchPinnedSync(opts);
+        QVERIFY(!slowResp.ok);
+        QVERIFY(slowResp.error.contains(QStringLiteral("deadline"), Qt::CaseInsensitive));
+    }
+
+    // 4. WebImporter: non-2xx rejected (300/304), case-insensitive old-style arXiv IDs,
+    //    and destPath cleaned up if addBookFile() fails.
+    QCOMPARE(WebImporter::parseArxivId(QStringLiteral("https://arxiv.org/abs/HEP-TH/9901001")),
+             QStringLiteral("hep-th/9901001"));
+    QCOMPARE(WebImporter::parseArxivId(QStringLiteral("https://arxiv.org/abs/math.gt/0309136V1")),
+             QStringLiteral("math.GT/0309136v1"));
+    QCOMPARE(WebImporter::parseArxivId(QStringLiteral("arXiv:CS.ai/0601001v2")),
+             QStringLiteral("cs.AI/0601001v2"));
+
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+    const QString storageDir = tempDir.filePath(QStringLiteral("storage"));
+    Library library(tempDir.filePath(QStringLiteral("data")), tempDir.filePath(QStringLiteral("cache")));
+    QVERIFY(library.open());
+    WebImporter importer(&library, storageDir);
+    importer.setAllowLocalNetworkForTests(true);
+
+    int bookId = 0;
+    QString kind, err;
+    QVERIFY(!importer.importUrlSync(server.origin() + QStringLiteral("/status-304"), &bookId, &kind, &err));
+    QVERIFY(err.contains(QStringLiteral("304")));
+    QVERIFY(!importer.importUrlSync(server.origin() + QStringLiteral("/status-300"), &bookId, &kind, &err));
+    QVERIFY(err.contains(QStringLiteral("300")));
+
+    // When Library::addBookFile() fails (e.g., read-only DB), WebImporter MUST remove destPath
+    // and leave no orphan file behind in downloads/.
+    {
+        Library roLibrary(tempDir.filePath(QStringLiteral("data")), tempDir.filePath(QStringLiteral("cache")));
+        QVERIFY(roLibrary.openReadOnly());
+        const QString roStorageDir = tempDir.filePath(QStringLiteral("ro-storage"));
+        WebImporter roImporter(&roLibrary, roStorageDir);
+        roImporter.setAllowLocalNetworkForTests(true);
+        QVERIFY(!roImporter.importUrlSync(server.origin() + QStringLiteral("/sample.pdf"), &bookId, &kind, &err));
+        const QDir dlDir(roStorageDir + QStringLiteral("/downloads"));
+        QVERIFY(!dlDir.exists() || dlDir.entryList(QDir::Files).isEmpty());
+    }
+}
+
+void TestOnlineIngest::svgSanitizationAndEpubWriterHardening() {
+    // 1. SVG <style> comment/CDATA split, CSS comments, image-set/cross-fade, external URIs, <use> caps & cycles.
+    const QList<QByteArray> bypassSvgs = {
+        QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\"><style>@im<!--x-->port url(http://evil.example/a.css);</style></svg>"),
+        QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\"><style>rect{fill:ur<![CDATA[l(https://evil.example/beacon)]]>}</style></svg>"),
+        QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\"><style>rect{fill:u/*x*/rl(http://evil.example/a);}</style></svg>"),
+        QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\"><style>rect{background:image-set(\"https://evil.example/a.png\" 1x);}</style></svg>"),
+        QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\"><style>rect{background:image-set(\"local.png\" 1x);}</style></svg>"),
+        QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\"><style>rect{background:cross-fade(50% url(#a), url(#b));}</style></svg>"),
+        QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\"><style>rect{fill:url(//evil.example/beacon);}</style></svg>"),
+        QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\"><style>/* unclosed comment</style></svg>"),
+        QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\"><use id=\"self\" href=\"#self\"/></svg>"),
+        QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\"><g id=\"a\"><use href=\"#b\"/></g><g id=\"b\"><use href=\"#a\"/></g></svg>"),
+    };
+    for (const QByteArray &bad : bypassSvgs)
+        QVERIFY2(!EpubWriter::isSafeSvg(bad), bad.constData());
+
+    // > 64 <use> elements rejected, while small non-cyclic <use> SVG is allowed.
+    QByteArray tooManyUses = "<svg xmlns=\"http://www.w3.org/2000/svg\"><defs><rect id=\"r\" width=\"1\" height=\"1\"/></defs>";
+    for (int i = 0; i < 65; ++i)
+        tooManyUses += "<use href=\"#r\"/>";
+    tooManyUses += "</svg>";
+    QVERIFY(!EpubWriter::isSafeSvg(tooManyUses));
+
+    const QByteArray safeUseSvg =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><defs><rect id=\"r\" width=\"10\" height=\"10\"/></defs>"
+        "<use href=\"#r\" x=\"0\"/><use href=\"#r\" x=\"20\"/></svg>";
+    QVERIFY(EpubWriter::isSafeSvg(safeUseSvg));
+
+    // 2. xmlEscape strips XML 1.0 illegal noncharacters (U+FFFE, U+FFFF) and unpaired surrogates,
+    //    while preserving valid surrogate pairs.
+    QString weird;
+    weird.append(QChar('A'));
+    weird.append(QChar(0xFFFE));
+    weird.append(QChar(0xFFFF));
+    weird.append(QChar(0xD800));  // unpaired high surrogate
+    weird.append(QChar('B'));
+    weird.append(QChar(0xDC00));  // unpaired low surrogate
+    weird.append(QChar(0xD83D));  // valid pair: U+1F4D6 (open book)
+    weird.append(QChar(0xDCD6));
+    weird.append(QChar('C'));
+    const QString escaped = EpubWriter::xmlEscape(weird);
+    QCOMPARE(escaped.size(), 5);  // 'A', 'B', high, low, 'C'
+    QVERIFY(escaped.startsWith(QStringLiteral("AB")));
+    QVERIFY(escaped.endsWith(QStringLiteral("C")));
+    QVERIFY(!escaped.contains(QChar(0xFFFE)));
+    QVERIFY(!escaped.contains(QChar(0xFFFF)));
+
+    // 3. writeArticle rejects reserved OEBPS paths, validates http(s) sourceUrl, and percent-encodes manifest href.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString epubPath = dir.filePath(QStringLiteral("hardened.epub"));
+    EpubArticle art;
+    art.title = QStringLiteral("Hardened EPUB");
+    art.sourceUrl = QStringLiteral("javascript:alert(1)");
+    art.bodyXhtml = QStringLiteral("<p>Clean body.</p>");
+    art.images = {
+        {QStringLiteral("article.xhtml"), QStringLiteral("image/png"), samplePng()},
+        {QStringLiteral("STYLE.CSS"), QStringLiteral("image/png"), samplePng()},
+        {QStringLiteral("images/fig #1.png"), QStringLiteral("image/png"), samplePng()},
+    };
+    QString err;
+    QVERIFY2(EpubWriter::writeArticle(epubPath, art, &err), qPrintable(err));
+    ZipArchive zip(epubPath);
+    QVERIFY(zip.open());
+    const QByteArray opf = zip.read(QStringLiteral("OEBPS/content.opf"));
+    const QByteArray xhtml = zip.read(QStringLiteral("OEBPS/article.xhtml"));
+    QVERIFY(!opf.contains("javascript:"));
+    QVERIFY(!xhtml.contains("javascript:"));
+    QVERIFY(opf.contains("href=\"images/fig%20%231.png\""));
+    QCOMPARE(zip.names().count(QStringLiteral("OEBPS/article.xhtml")), 1);
+    QCOMPARE(zip.names().count(QStringLiteral("OEBPS/style.css")), 1);
+    QVERIFY(zip.contains(QStringLiteral("OEBPS/images/fig #1.png")));
+}
+
+void TestOnlineIngest::articleExtractorDeepNestingLinearAndXhtmlValidity() {
+    // 1. 250-deep nested <blockquote> + 250-deep nested <div class="byline"> MUST stay strictly O(N)
+    //    (formerly ~4.5 GB / ~2.5 GB O(D*N) traps!).
+    QByteArray payload(16 * 1024, 'x');
+    payload = "Alpha beta gamma delta epsilon " + payload + " omega.";
+
+    QByteArray html = "<!doctype html><html><head><title>Linearity Test</title></head><body>";
+    for (int i = 0; i < 250; ++i)
+        html += "<div class=\"byline\">";
+    html += "<article>";
+    for (int i = 0; i < 250; ++i)
+        html += "<blockquote>";
+    html += "<p>" + payload + "</p>";
+    for (int i = 0; i < 250; ++i)
+        html += "</blockquote>";
+    html += "</article>";
+    for (int i = 0; i < 250; ++i)
+        html += "</div>";
+    html += "</body></html>";
+
+    QElapsedTimer timer;
+    timer.start();
+    const ExtractedArticle art = ArticleExtractor::extract(html, QUrl(QStringLiteral("https://example.org/deep-250")));
+    const qint64 elapsedMs = timer.elapsed();
+    QVERIFY2(elapsedMs < 1500, qPrintable(QStringLiteral("250-deep extraction took %1 ms (non-linear!)").arg(elapsedMs)));
+    QVERIFY(art.bodyXhtml.contains(QStringLiteral("Alpha beta gamma")));
+    QVERIFY(art.bodyXhtml.contains(QStringLiteral("omega.")));
+    QString xmlErr;
+    QVERIFY2(isWellFormedXml(("<root>" + art.bodyXhtml + "</root>").toUtf8(), &xmlErr), qPrintable(xmlErr));
+
+    // 2. XHTML nesting fixes: no nested <a>, no orphan <li>/<tr>/<td>, no block inside <p>.
+    const QByteArray messy = R"HTML(<!doctype html><html><head><title>XHTML Nesting</title></head><body>
+      <article>
+        <p>Check <a href="https://example.org/outer">outer <a href="https://example.org/inner">inner</a> link</a> text with enough words for readability scoring.</p>
+        <div><li>Orphan list item outside ul or ol should degrade cleanly to paragraph.</li></div>
+        <div><tr><td>Orphan table cell outside table should not emit raw tr or td.</td></tr></div>
+        <p>Paragraph with nested <span><blockquote><p>block quote inside paragraph</p></blockquote></span> tail.</p>
+      </article>
+    </body></html>)HTML";
+    const ExtractedArticle clean = ArticleExtractor::extract(messy, QUrl(QStringLiteral("https://example.org/messy")));
+    QVERIFY2(isWellFormedXml(("<root>" + clean.bodyXhtml + "</root>").toUtf8(), &xmlErr),
+             qPrintable(xmlErr + "\n" + clean.bodyXhtml));
+    // Verify no nested <a>, no orphan <li>/<tr>/<td>, no <blockquote> inside <p>.
+    QXmlStreamReader xr(("<root>" + clean.bodyXhtml + "</root>").toUtf8());
+    QStringList openTags;
+    while (!xr.atEnd()) {
+        const auto tok = xr.readNext();
+        if (tok == QXmlStreamReader::StartElement) {
+            const QString t = xr.name().toString();
+            if (t == QLatin1String("a"))
+                QVERIFY2(!openTags.contains(QStringLiteral("a")), qPrintable(clean.bodyXhtml));
+            if (t == QLatin1String("li"))
+                QVERIFY2(!openTags.isEmpty() && (openTags.last() == QLatin1String("ul") || openTags.last() == QLatin1String("ol")),
+                         qPrintable(clean.bodyXhtml));
+            if (t == QLatin1String("tr"))
+                QVERIFY2(!openTags.isEmpty() && (openTags.last() == QLatin1String("table") ||
+                                                 openTags.last() == QLatin1String("thead") ||
+                                                 openTags.last() == QLatin1String("tbody")),
+                         qPrintable(clean.bodyXhtml));
+            if (t == QLatin1String("td") || t == QLatin1String("th"))
+                QVERIFY2(!openTags.isEmpty() && openTags.last() == QLatin1String("tr"), qPrintable(clean.bodyXhtml));
+            if (t == QLatin1String("blockquote") || t == QLatin1String("p"))
+                QVERIFY2(!openTags.contains(QStringLiteral("p")), qPrintable(clean.bodyXhtml));
+            openTags.append(t);
+        } else if (tok == QXmlStreamReader::EndElement && !openTags.isEmpty()) {
+            openTags.removeLast();
+        }
+    }
+    QVERIFY(!xr.hasError());
+    QVERIFY(clean.bodyXhtml.contains(QStringLiteral("Orphan list item")));
+    QVERIFY(clean.bodyXhtml.contains(QStringLiteral("Orphan table cell")));
+
+    // 3. Iterative empty <figure> cleanup (nested figures + <figure><p><img/></p><figcaption>).
+    const QString nestedFigs = QStringLiteral(
+        "<p>Keep me.</p>\n"
+        "<figure><figure><img src=\"images/img-001.png\" alt=\"a\"/></figure><figcaption>Outer</figcaption></figure>\n"
+        "<figure><p><img src=\"images/img-002.png\" alt=\"b\"/></p><figcaption>Wrapped</figcaption></figure>\n"
+        "<figure><img src=\"images/img-003.png\" alt=\"c\"/><figcaption>Survives</figcaption></figure>");
+    const QString finalized = ArticleExtractor::finalizeImages(
+        nestedFigs, {{QStringLiteral("images/img-003.png"), QStringLiteral("images/img-003.png")}});
+    QVERIFY(finalized.contains(QStringLiteral("Keep me.")));
+    QVERIFY(finalized.contains(QStringLiteral("Survives")));
+    QVERIFY(!finalized.contains(QStringLiteral("Outer")));
+    QVERIFY(!finalized.contains(QStringLiteral("Wrapped")));
+    QVERIFY2(isWellFormedXml(("<root>" + finalized + "</root>").toUtf8(), &xmlErr), qPrintable(xmlErr));
 }
 
 #ifndef CLOTHBOUND_UNIFIED_TESTS

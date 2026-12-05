@@ -2080,16 +2080,6 @@ html[data-theme="dusk"] .arxiv-badge {
   border-radius: 50%;
   background: var(--local-dot);
 }
-.install-os-pill[data-state="upcoming"] .install-os-dot {
-  background: var(--gold);
-}
-.install-upcoming-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  flex-wrap: wrap;
-  gap: 10px;
-}
 .install-foot {
   margin-top: 22px;
   padding: 16px 20px;
@@ -2103,6 +2093,49 @@ html[data-theme="dusk"] .arxiv-badge {
   gap: 14px;
   font-size: 13.5px;
   color: var(--ink-soft);
+}
+.bookmarklet-tip {
+  margin-top: 14px;
+  padding: 13px 18px;
+  border-radius: 13px;
+  border: 1px dashed var(--border-strong, var(--border));
+  background: var(--surface);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 13.5px;
+  color: var(--ink-soft);
+}
+.bookmarklet-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.bookmarklet-drag {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 13px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface-warm);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: grab;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+.bookmarklet-drag:hover {
+  border-color: var(--accent, var(--ink-muted));
+  background: var(--bg-subtle);
+}
+.bookmarklet-drag:active {
+  cursor: grabbing;
 }
 
 /* ============================================================================
@@ -2767,7 +2800,7 @@ kbd {
 </section>
 
 <!-- =========================================================================
-     3. FEATURE CHAPTERS (4 FOCUSED APPLE-STYLE EDITORIAL BANDS)
+     3. FEATURE CHAPTERS (4 FOCUSED EDITORIAL BANDS)
      ========================================================================= -->
 
 <!-- CHAPTER 01 · CRAFT FIRST -->
@@ -2961,7 +2994,7 @@ kbd {
           </li>
           <li>
             <span class="spec-bullet" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2.5 6.5L5 9l4.5-6"/></svg></span>
-            <span><strong>Zero-Jump Citation &amp; Figure Peek</strong> — Apple Quick-Look style floating preview for references and figures right beside the paragraph you’re reading.</span>
+            <span><strong>Zero-Jump Citation &amp; Figure Peek</strong> — zero-jump floating preview for references and figures right beside the paragraph you’re reading.</span>
           </li>
           <li>
             <span class="spec-bullet" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2.5 6.5L5 9l4.5-6"/></svg></span>
@@ -3112,15 +3145,15 @@ kbd {
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
         </div>
         <h3>Ollama &amp; LM Studio</h3>
-        <p>Automatically detects Ollama, LM Studio, llama.cpp, MLX, and vLLM for private Study Companion and vision snipping.</p>
+        <p>Automatically detects Ollama, LM Studio, llama.cpp, and vLLM for private Study Companion and vision snipping.</p>
       </article>
 
       <article class="trust-card">
         <div class="trust-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
         </div>
-        <h3>Strict $0 Cloud Budget Cap</h3>
-        <p>Bring your own Gemini key if you want cloud voices or vision, with upfront cost previews and a hard $0 strict ceiling.</p>
+        <h3>Hard Monthly Budget Cap (down to $0)</h3>
+        <p>Bring your own API key if you want cloud voices or vision, with upfront cost previews and a configurable monthly ceiling down to $0 strict mode.</p>
       </article>
 
       <article class="trust-card">
@@ -3154,16 +3187,15 @@ kbd {
     </div>
 
     <div class="install-platform-bar reveal">
-      <div class="install-tabs" id="installPlatformTabs" role="tablist" aria-label="Choose your platform">
-        <button type="button" class="install-tab" role="tab" aria-selected="true" data-platform="linux">Linux (Auto)</button>
-        <button type="button" class="install-tab" role="tab" aria-selected="false" data-platform="flatpak">Flatpak</button>
-        <button type="button" class="install-tab" role="tab" aria-selected="false" data-platform="arch">Arch / Omarchy</button>
+      <div class="install-tabs" id="installPlatformTabs" role="tablist" aria-label="Choose your Linux installation method">
+        <button type="button" class="install-tab" role="tab" aria-selected="true" data-platform="flatpak">Flathub (Flatpak)</button>
+        <button type="button" class="install-tab" role="tab" aria-selected="false" data-platform="arch">Arch / Omarchy (AUR)</button>
+        <button type="button" class="install-tab" role="tab" aria-selected="false" data-platform="script">Quick script</button>
         <button type="button" class="install-tab" role="tab" aria-selected="false" data-platform="source">Source</button>
-        <button type="button" class="install-tab" role="tab" aria-selected="false" data-platform="upcoming">macOS &amp; Windows</button>
       </div>
       <div class="install-os-pill" id="installOsPill" data-state="ready">
         <span class="install-os-dot" aria-hidden="true"></span>
-        <span id="installOsText">Linux · Arch &amp; Flatpak ready</span>
+        <span id="installOsText">Built for Linux · Flathub &amp; AUR</span>
       </div>
     </div>
 
@@ -3171,47 +3203,51 @@ kbd {
       <div class="install-card" id="installPrimaryCard">
         <div class="install-meta">
           <div class="install-step">
-            <span class="install-step-num" id="installStepLabel">Step 01 · Linux (Auto-detect: Arch / Omarchy · Flatpak)</span>
+            <span class="install-step-num" id="installStepLabel">Step 01 · Flathub / Flatpak (Ubuntu · Fedora · Debian · Mint · SteamOS)</span>
           </div>
-          <h3 id="installStepTitle">Install v0.5.2</h3>
-          <p class="install-note" id="installStepNote">One command for any Linux desktop — auto-detects <code>pacman</code> on Arch / Omarchy (verified package on x86_64, source build on aarch64) or <code>flatpak</code> on Debian, Ubuntu, Fedora, Mint, and SteamOS (<a href="/install.sh" style="text-decoration:underline;text-underline-offset:3px">read the script</a>).</p>
+          <h3 id="installStepTitle">Install v0.5.2 via Flatpak (app.clothbound.Reader)</h3>
+          <p class="install-note" id="installStepNote">Universal sandboxed Linux bundle with Qt 6, WebEngine, PDF, and live desktop light/dark portal support built in (<a href="https://github.com/orcawhisperer/clothbound/tree/master/flatpak" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">Flatpak guide</a> · <a href="https://github.com/orcawhisperer/clothbound/releases/download/v0.5.2/SHA256SUMS" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">SHA256SUMS</a>). Adds Flathub and the Qt 6.10 runtime automatically if needed.</p>
         </div>
         <div class="cmd-bar" id="installCmdBar">
-          <code><span class="cmd-prompt">$</span><span id="installCmdCode">curl -fsSL https://clothbound.app/install | bash</span></code>
-          <button type="button" class="copy-btn" id="installCopyBtn" data-copy-text="curl -fsSL https://clothbound.app/install | bash">Copy</button>
-        </div>
-        <div class="install-upcoming-actions" id="installUpcomingActions" style="display:none">
-          <a class="btn btn-primary" style="height:36px;padding:0 15px;font-size:13px" href="https://github.com/orcawhisperer/clothbound/releases" rel="noopener noreferrer">Follow GitHub Releases →</a>
-          <a class="btn btn-secondary" style="height:36px;padding:0 15px;font-size:13px" href="../docs/clothbound-prototype.html">Try Interactive Prototype</a>
+          <code><span class="cmd-prompt">$</span><span id="installCmdCode">flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo &amp;&amp; flatpak install --user -y flathub org.kde.Platform//6.10 &amp;&amp; curl -LO https://github.com/orcawhisperer/clothbound/releases/download/v0.5.2/clothbound-0.5.2-x86_64.flatpak &amp;&amp; flatpak install --user -y ./clothbound-0.5.2-x86_64.flatpak</span></code>
+          <button type="button" class="copy-btn" id="installCopyBtn" data-copy-text="flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo && flatpak install --user -y flathub org.kde.Platform//6.10 && curl -LO https://github.com/orcawhisperer/clothbound/releases/download/v0.5.2/clothbound-0.5.2-x86_64.flatpak && flatpak install --user -y ./clothbound-0.5.2-x86_64.flatpak">Copy</button>
         </div>
       </div>
 
       <div class="install-card">
         <div class="install-meta">
           <div class="install-step">
-            <span class="install-step-num">Step 02 · AI Agents</span>
+            <span class="install-step-num">Step 02 · Add Books &amp; Papers</span>
           </div>
-          <h3>Start the local MCP server</h3>
-          <p class="install-note">Standalone WebEngine-free read-only JSON-RPC 2.0 server over stdio (~31 ms startup) for Antigravity, Claude Code, Cursor, and Codex. On Flatpak, run <code>flatpak run --command=clothbound-mcp app.clothbound.Reader</code>.</p>
+          <h3>Index a folder or arXiv paper</h3>
+          <p class="install-note">Point Clothbound at your EPUB/PDF folders or pull an arXiv paper straight into your offline library — your book files are read in place and never modified. Also works via <code>Ctrl+Shift+U</code> in the app.</p>
         </div>
         <div class="cmd-bar">
-          <code><span class="cmd-prompt">$</span>clothbound-mcp</code>
-          <button type="button" class="copy-btn" data-copy-text="clothbound-mcp">Copy</button>
+          <code><span class="cmd-prompt">$</span>clothbound add ~/Books https://arxiv.org/abs/1706.03762</code>
+          <button type="button" class="copy-btn" data-copy-text="clothbound add ~/Books https://arxiv.org/abs/1706.03762">Copy</button>
         </div>
       </div>
 
       <div class="install-card">
         <div class="install-meta">
           <div class="install-step">
-            <span class="install-step-num">Step 03 · Terminal CLI</span>
+            <span class="install-step-num">Step 03 · Headless CLI &amp; Local MCP</span>
           </div>
-          <h3>Query your library headless</h3>
-          <p class="install-note">Instant local SQLite FTS5 search across every EPUB and PDF — no display server required. Also try <code>clothbound-mcp list</code> and <code>clothbound-mcp notes</code>.</p>
+          <h3>Search offline &amp; connect AI agents</h3>
+          <p class="install-note">Query your SQLite FTS5 index headless or launch the read-only stdio MCP server (<code>clothbound-mcp</code>, ~31 ms startup) for Antigravity, Claude Code, Cursor, and Codex. On Flatpak, run <code>flatpak run --command=clothbound-mcp app.clothbound.Reader</code>.</p>
         </div>
         <div class="cmd-bar">
           <code><span class="cmd-prompt">$</span>clothbound-mcp search "attention" --json</code>
           <button type="button" class="copy-btn" data-copy-text='clothbound-mcp search "attention" --json'>Copy</button>
         </div>
+      </div>
+    </div>
+
+    <div class="bookmarklet-tip reveal">
+      <span><strong>1-Click Web &amp; arXiv Clipper:</strong> Drag this bookmarklet to your browser’s bookmarks bar to send any article, PDF, or arXiv page straight to Clothbound via <code class="mono" style="font-size:12px">clothbound://add</code> (always opens with confirmation — never silently fetches).</span>
+      <div class="bookmarklet-actions">
+        <a class="bookmarklet-drag" id="clothboundBookmarklet" href="javascript:void(location.href='clothbound://add?url='+encodeURIComponent(location.href))" draggable="true" title="Drag to your browser’s bookmarks bar">Save to Clothbound</a>
+        <button type="button" class="copy-btn" data-copy-text="javascript:void(location.href='clothbound://add?url='+encodeURIComponent(location.href))">Copy URL</button>
       </div>
     </div>
 
@@ -3782,55 +3818,46 @@ kbd {
   }
 
   /* -----------------------------------------------------------------------
-     8b. OS-Aware Install Platform Selector (Zero Tracking)
+     8b. Linux Install Method Selector (Zero Tracking)
      ----------------------------------------------------------------------- */
   var installTabs = document.getElementById("installPlatformTabs");
   var installStepLabel = document.getElementById("installStepLabel");
   var installStepTitle = document.getElementById("installStepTitle");
   var installStepNote = document.getElementById("installStepNote");
-  var installCmdBar = document.getElementById("installCmdBar");
   var installCmdCode = document.getElementById("installCmdCode");
   var installCopyBtn = document.getElementById("installCopyBtn");
-  var installUpcomingActions = document.getElementById("installUpcomingActions");
   var installOsPill = document.getElementById("installOsPill");
   var installOsText = document.getElementById("installOsText");
-  var heroInstallCta = document.getElementById("heroInstallCta");
 
   var installProfiles = {
-    linux: {
-      label: "Step 01 · Linux (Auto-detect: Arch / Omarchy · Flatpak)",
-      title: "Install v0.5.2",
-      noteHtml: 'One command for any Linux desktop — auto-detects <code>pacman</code> on Arch / Omarchy (verified package on x86_64, source build on aarch64) or <code>flatpak</code> on Debian, Ubuntu, Fedora, Mint, and SteamOS (<a href="/install.sh" style="text-decoration:underline;text-underline-offset:3px">read the script</a>).',
-      cmd: "curl -fsSL https://clothbound.app/install | bash"
-    },
     flatpak: {
-      label: "Step 01 · Flatpak (Debian · Ubuntu · Fedora · Mint · SteamOS)",
+      label: "Step 01 · Flathub / Flatpak (Ubuntu · Fedora · Debian · Mint · SteamOS)",
       title: "Install v0.5.2 via Flatpak (app.clothbound.Reader)",
-      noteHtml: 'Universal sandboxed bundle with Qt 6, WebEngine, PDF, and live desktop light/dark portal support built in (<a href="https://github.com/orcawhisperer/clothbound/tree/master/flatpak" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">Flatpak guide</a> · <a href="https://github.com/orcawhisperer/clothbound/releases/download/v0.5.2/SHA256SUMS" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">SHA256SUMS</a>). Adds Flathub and the Qt 6.10 runtime automatically if needed.',
+      noteHtml: 'Universal sandboxed Linux bundle with Qt 6, WebEngine, PDF, and live desktop light/dark portal support built in (<a href="https://github.com/orcawhisperer/clothbound/tree/master/flatpak" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">Flatpak guide</a> · <a href="https://github.com/orcawhisperer/clothbound/releases/download/v0.5.2/SHA256SUMS" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">SHA256SUMS</a>). Adds Flathub and the Qt 6.10 runtime automatically if needed.',
       cmd: "flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo && flatpak install --user -y flathub org.kde.Platform//6.10 && curl -LO https://github.com/orcawhisperer/clothbound/releases/download/v0.5.2/clothbound-0.5.2-x86_64.flatpak && flatpak install --user -y ./clothbound-0.5.2-x86_64.flatpak"
     },
     arch: {
-      label: "Step 01 · Arch Linux / Omarchy (x86_64)",
-      title: "Install v0.5.2 package directly",
-      noteHtml: 'Direct native Arch package (on <code>aarch64</code>, use <strong>Linux (Auto)</strong> or <code>./bin/install</code>). Verify against <a href="https://github.com/orcawhisperer/clothbound/releases/download/v0.5.2/SHA256SUMS" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">SHA256SUMS</a>.',
-      cmd: "curl -LO https://github.com/orcawhisperer/clothbound/releases/download/v0.5.2/clothbound-0.5.2-1-x86_64.pkg.tar.zst && sudo pacman -U ./clothbound-0.5.2-1-x86_64.pkg.tar.zst"
+      label: "Step 01 · Arch Linux / Omarchy (AUR · x86_64 & aarch64)",
+      title: "Install from AUR or verified release package",
+      noteHtml: 'Install via your AUR helper (<code>yay -S clothbound</code> or <code>paru -S clothbound</code>), or download the prebuilt <code>x86_64</code> <a href="https://github.com/orcawhisperer/clothbound/releases/tag/v0.5.2" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">release package</a> verified against <a href="https://github.com/orcawhisperer/clothbound/releases/download/v0.5.2/SHA256SUMS" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">SHA256SUMS</a>.',
+      cmd: "yay -S clothbound"
+    },
+    script: {
+      label: "Step 01 · Quick Linux Script (Auto-detects Arch / Flatpak)",
+      title: "One-line installer (inspect before running)",
+      noteHtml: 'Prefer inspecting first? <a href="/install.sh" style="text-decoration:underline;text-underline-offset:3px"><strong>Inspect install.sh</strong></a>. Auto-detects <code>pacman</code> on Arch / Omarchy (verified release package on x86_64, source build on aarch64) or <code>flatpak</code> on Debian, Ubuntu, Fedora, Mint, and SteamOS with SHA-256 and Ed25519 signature checks.',
+      cmd: "curl -fsSL https://clothbound.app/install | bash"
     },
     source: {
-      label: "Step 01 · Build from source (CMake 3.24+ · Qt 6)",
+      label: "Step 01 · Build from source (CMake 3.24+ · Ninja · Qt 6)",
       title: "Compile & install locally",
       noteHtml: 'Builds both <code>clothbound</code> and the standalone WebEngine-free <code>clothbound-mcp</code> binary, plus all 50 language catalogs and desktop entry.',
       cmd: "git clone https://github.com/orcawhisperer/clothbound.git && cd clothbound && ./bin/install"
-    },
-    upcoming: {
-      label: "Roadmap · Native Desktop Expansion",
-      title: "macOS & Windows builds are up next",
-      noteHtml: 'Clothbound is built on pure C++20 + Qt 6 with clean platform boundaries. Native Apple Silicon (<code>.dmg</code> / Homebrew) and Windows 11 (<code>winget</code> / MSIX) builds follow our universal Linux Flatpak milestone.',
-      cmd: ""
     }
   };
 
   function selectInstallPlatform(key) {
-    var profile = installProfiles[key] || installProfiles.linux;
+    var profile = installProfiles[key] || installProfiles.flatpak;
     if (installTabs) {
       var btns = installTabs.querySelectorAll("button[data-platform]");
       for (var i = 0; i < btns.length; i++) {
@@ -3840,10 +3867,7 @@ kbd {
     if (installStepLabel) installStepLabel.textContent = profile.label;
     if (installStepTitle) installStepTitle.textContent = profile.title;
     if (installStepNote) installStepNote.innerHTML = profile.noteHtml;
-    var hasCmd = profile.cmd.length > 0;
-    if (installCmdBar) installCmdBar.style.display = hasCmd ? "" : "none";
-    if (installUpcomingActions) installUpcomingActions.style.display = hasCmd ? "none" : "";
-    if (hasCmd && installCmdCode && installCopyBtn) {
+    if (installCmdCode && installCopyBtn) {
       installCmdCode.textContent = profile.cmd;
       installCopyBtn.setAttribute("data-copy-text", profile.cmd);
     }
@@ -3858,27 +3882,32 @@ kbd {
 
     var ua = (navigator.userAgent || "").toLowerCase();
     var plat = ((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "").toLowerCase();
-    var detected = "linux";
-    if (plat.indexOf("mac") !== -1 || ua.indexOf("macintosh") !== -1) {
-      detected = "upcoming";
-      if (installOsPill) installOsPill.setAttribute("data-state", "upcoming");
-      if (installOsText) installOsText.textContent = "Detected macOS · Native .dmg coming next";
-      if (heroInstallCta) heroInstallCta.textContent = "Get Clothbound";
-    } else if (plat.indexOf("win") !== -1 || ua.indexOf("windows") !== -1) {
-      detected = "upcoming";
-      if (installOsPill) installOsPill.setAttribute("data-state", "upcoming");
-      if (installOsText) installOsText.textContent = "Detected Windows · Native build coming next";
-      if (heroInstallCta) heroInstallCta.textContent = "Get Clothbound";
-    } else if (ua.indexOf("ubuntu") !== -1 || ua.indexOf("fedora") !== -1 || ua.indexOf("debian") !== -1 || ua.indexOf("mint") !== -1 || ua.indexOf("suse") !== -1) {
-      detected = "flatpak";
-      if (installOsPill) installOsPill.setAttribute("data-state", "ready");
-      if (installOsText) installOsText.textContent = "Detected Linux · Flatpak ready";
+    var detected = "flatpak";
+    if (installOsPill) installOsPill.setAttribute("data-state", "ready");
+    if (ua.indexOf("arch") !== -1) {
+      detected = "arch";
+      if (installOsText) installOsText.textContent = "Detected Arch Linux · AUR ready";
     } else if (plat.indexOf("linux") !== -1 || ua.indexOf("linux") !== -1) {
-      detected = "linux";
-      if (installOsPill) installOsPill.setAttribute("data-state", "ready");
-      if (installOsText) installOsText.textContent = "Detected Linux · Auto-detects Arch & Flatpak";
+      detected = "flatpak";
+      if (installOsText) installOsText.textContent = "Detected Linux · Flathub & AUR ready";
+    } else {
+      detected = "flatpak";
+      if (installOsText) installOsText.textContent = "Built for Linux · Flathub & AUR";
     }
     selectInstallPlatform(detected);
+  }
+
+  var bookmarkletEl = document.getElementById("clothboundBookmarklet");
+  if (bookmarkletEl) {
+    bookmarkletEl.addEventListener("click", function (ev) {
+      ev.preventDefault();
+      var orig = bookmarkletEl.getAttribute("data-orig-label") || bookmarkletEl.textContent;
+      bookmarkletEl.setAttribute("data-orig-label", orig);
+      bookmarkletEl.textContent = "Drag me to your bookmarks bar ↑";
+      setTimeout(function () {
+        bookmarkletEl.textContent = orig;
+      }, 2200);
+    });
   }
 
   /* -----------------------------------------------------------------------

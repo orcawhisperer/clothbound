@@ -18,9 +18,13 @@ class QTimer;
 struct PinnedHttpOptions {
     QUrl url;
     bool allowLocalNetwork = false;
+    bool allowHttpsDowngrade = false;
     qint64 maxBytes = 10ll * 1024 * 1024;
     int maxRedirects = 5;
     int timeoutMs = 30000;
+    // Overall wall-clock deadline across redirects and Slowloris trickles.
+    // When <= 0, defaults to max(timeoutMs * 4, 120000) ms.
+    int overallTimeoutMs = 0;
     QByteArray userAgent;
     QByteArray acceptHeader;
 
@@ -49,6 +53,7 @@ struct PinnedHttpResponse {
     bool abortedBySink = false;
     bool tooManyRedirects = false;
     bool blockedByGuard = false;
+    bool tlsError = false;
     int httpStatus = 0;
     QUrl finalUrl;
     QString contentType;
@@ -112,7 +117,7 @@ private:
     void finishInflatorAndSucceed();
     void succeed();
     void fail(const QString &error, bool sizeExceeded = false, bool tooManyRedirects = false,
-              bool blockedByGuard = false, bool abortedBySink = false);
+              bool blockedByGuard = false, bool abortedBySink = false, bool tlsError = false);
 
     PinnedHttpOptions m_options;
     Callback m_callback;
@@ -122,9 +127,11 @@ private:
     int m_lookupId = -1;
     QPointer<QAbstractSocket> m_socket;
     QTimer *m_timeoutTimer = nullptr;
+    QTimer *m_deadlineTimer = nullptr;
 
     QUrl m_currentUrl;
     int m_redirectCount = 0;
+    int m_interimResponseCount = 0;
     QString m_currentHost;
     quint16 m_currentPort = 80;
     bool m_currentIsHttps = false;
@@ -168,6 +175,9 @@ public:
 
     static bool isAllowedUrl(const QUrl &url, bool allowLocalNetwork, QString *reason = nullptr);
     static bool isPrivateHostAddress(const QHostAddress &addr);
+    static bool isImdsAddress(const QHostAddress &addr);
+    static bool isImdsHost(const QString &host);
+    // Test-only synchronous DNS validation helper; production requests MUST use fetchPinned().
     static bool validateResolvedHost(const QUrl &url, bool allowLocalNetwork, QString *reason = nullptr);
 
     // Parses a host string if it is an IP literal (IPv4, IPv6, bracketed IPv6,
@@ -187,7 +197,8 @@ public:
     static PinnedHttpRequest *fetchPinned(PinnedHttpOptions options, PinnedHttpRequest::Callback callback,
                                           QObject *parent = nullptr);
     static PinnedHttpResponse fetchPinnedSync(PinnedHttpOptions options,
-                                              const std::atomic_bool *cancelFlag = nullptr);
+                                              const std::atomic_bool *cancelFlag = nullptr,
+                                              const std::atomic_bool *secondaryCancelFlag = nullptr);
 
     // Thread-safe test-only hooks for deterministic offline DNS rebinding and SSRF tests.
     using HostResolverHook = std::function<QList<QHostAddress>(const QString &host, QString *errorOut)>;

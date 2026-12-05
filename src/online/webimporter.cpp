@@ -211,7 +211,8 @@ QString WebImporter::parseArxivId(const QString &rawUrl) {
 
     // Match modern arXiv IDs (YYMM.NNNN[N][vN]) and old-style (archive[.sub]/YYMMNNN[vN]).
     static const QRegularExpression idPattern(
-        QStringLiteral(R"(^((?:\d{4}\.\d{4,5}|[a-z\-]+(?:\.[A-Z]{2})?/\d{7})(?:[vV]\d+)?)$)"));
+        QStringLiteral(R"(^((?:\d{4}\.\d{4,5}|[a-z\-]+(?:\.[a-z]{2})?/\d{7})(?:v\d+)?)$)"),
+        QRegularExpression::CaseInsensitiveOption);
 
     auto normalizeId = [](QString candidate) -> QString {
         candidate = candidate.trimmed();
@@ -223,6 +224,17 @@ QString WebImporter::parseArxivId(const QString &rawUrl) {
         if (!m.hasMatch())
             return {};
         QString id = m.captured(1);
+        const qsizetype slash = id.indexOf(QLatin1Char('/'));
+        if (slash > 0) {
+            QString cat = id.left(slash);
+            const qsizetype dot = cat.indexOf(QLatin1Char('.'));
+            if (dot > 0) {
+                cat = cat.left(dot).toLower() + QLatin1Char('.') + cat.mid(dot + 1).toUpper();
+            } else {
+                cat = cat.toLower();
+            }
+            id = cat + id.mid(slash);
+        }
         const qsizetype vPos = id.lastIndexOf(QLatin1Char('V'));
         if (vPos > 0 && vPos + 1 < id.size() && id[vPos + 1].isDigit())
             id[vPos] = QLatin1Char('v');
@@ -715,7 +727,7 @@ void WebImporter::fetchToMemory(const QUrl &url, qint64 maxBytes, bool trackProg
                 cb(std::move(res));
                 return;
             }
-            if (resp.httpStatus >= 400) {
+            if (resp.httpStatus < 200 || resp.httpStatus >= 300) {
                 res.error = QStringLiteral("Server returned HTTP %1.").arg(resp.httpStatus);
                 cb(std::move(res));
                 return;
@@ -927,7 +939,7 @@ void WebImporter::fetchDirectOrStream(const QUrl &url, qint64 initialMaxBytes, b
                 cb(std::move(res));
                 return;
             }
-            if (resp.httpStatus >= 400) {
+            if (resp.httpStatus < 200 || resp.httpStatus >= 300) {
                 if (state->saveFile) {
                     state->saveFile->cancelWriting();
                     state->saveFile.reset();
@@ -1181,6 +1193,8 @@ void WebImporter::downloadArxivPdf(const QString &arxivId, const QVariantMap &me
 
             const int bookId = m_library->addBookFile(pdfRes.streamedFilePath);
             if (bookId <= 0) {
+                if (m_library->idForPath(pdfRes.streamedFilePath) <= 0)
+                    QFile::remove(pdfRes.streamedFilePath);
                 completeFailure(m_library->errorString().isEmpty()
                                     ? QStringLiteral("Could not add downloaded PDF to the library.")
                                     : m_library->errorString());
@@ -1348,6 +1362,8 @@ void WebImporter::finishDirectBook(const QString &format, const FetchResult &res
 
     const int bookId = m_library->addBookFile(destPath);
     if (bookId <= 0) {
+        if (m_library->idForPath(destPath) <= 0)
+            QFile::remove(destPath);
         completeFailure(m_library->errorString().isEmpty()
                             ? QStringLiteral("Could not add downloaded book to the library.")
                             : m_library->errorString());
@@ -1412,6 +1428,8 @@ void WebImporter::finishWebArticle(const FetchResult &res, int targetCollectionI
 
         const int bookId = m_library->addBookFile(destPath);
         if (bookId <= 0) {
+            if (m_library->idForPath(destPath) <= 0)
+                QFile::remove(destPath);
             completeFailure(m_library->errorString().isEmpty()
                                 ? QStringLiteral("Could not add packaged article to the library.")
                                 : m_library->errorString());

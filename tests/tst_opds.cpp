@@ -1,6 +1,7 @@
 #include <QBuffer>
 #include <QCoreApplication>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -14,6 +15,7 @@
 #include <QQmlEngine>
 #include <QQuickStyle>
 #include <QScopeGuard>
+#include <QSettings>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
@@ -143,6 +145,8 @@ private slots:
     void opdsCoverProviderEnforcesUrlGuardAndRasterCaps();
     void xmlDtdRejectedInOpdsAndOpenSearch();
     void keyringUnlockRaceDoesNotWedgeDownloads();
+    void opdsClientRejectsEmbeddedUserInfoAndCancelsCoversOnTeardown();
+    void opdsParserCapsEntriesLinksLinearHtmlAndCaseInsensitiveAtom();
 };
 
 void OpdsTests::opds1NavigationAndAcquisitionParsing() {
@@ -1382,6 +1386,218 @@ void OpdsTests::keyringUnlockRaceDoesNotWedgeDownloads() {
     QTRY_VERIFY_WITH_TIMEOUT(!client.loading(), 3000);
     QCOMPARE(client.feedTitle(), QStringLiteral("Unlocked Feed"));
     QVERIFY(client.downloadStates().value(dlUrl).toMap().value(QStringLiteral("bookId")).toInt() > 0);
+}
+
+void OpdsTests::opdsClientRejectsEmbeddedUserInfoAndCancelsCoversOnTeardown() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    Library lib(dir.filePath(QStringLiteral("data")), dir.filePath(QStringLiteral("cache")));
+    QVERIFY(lib.open());
+    MemoryKeyStore keys;
+    const QString settingsPath = dir.filePath(QStringLiteral("settings.ini"));
+
+    // 1. addCatalog MUST reject URLs containing embedded userinfo (even for local LAN URLs).
+    {
+        OpdsClient client(&lib, &keys, dir.filePath(QStringLiteral("storage")), settingsPath);
+        const QString badLocalId = client.addCatalog(
+            QStringLiteral("Local Creds"),
+            QStringLiteral("http://alice:PlaintextSecret99!@192.168.1.50:8083/opds"));
+        QVERIFY(badLocalId.isEmpty());
+        QVERIFY(!client.error().isEmpty());
+
+        const QString badPublicId = client.addCatalog(
+            QStringLiteral("Public Creds"),
+            QStringLiteral("https://bob:PublicSecret!@catalog.example.org/opds"));
+        QVERIFY(badPublicId.isEmpty());
+        QVERIFY(!client.error().isEmpty());
+
+        // Plaintext credentials must never hit settings.ini.
+        QFile ini(settingsPath);
+        if (ini.open(QIODevice::ReadOnly)) {
+            const QByteArray raw = ini.readAll();
+            QVERIFY(!raw.contains("PlaintextSecret99!"));
+            QVERIFY(!raw.contains("PublicSecret!"));
+        }
+    }
+
+    // 2. Legacy settings.ini containing URL-embedded userinfo is scrubbed automatically on loadSettings().
+    {
+        QSettings seed(settingsPath, QSettings::IniFormat);
+        seed.beginGroup(QStringLiteral("opds"));
+        seed.setValue(
+            QStringLiteral("customCatalogs"),
+            QByteArrayLiteral(
+                R"([{"id":"custom-legacy","name":"Legacy LAN","url":"http://legacy:LeakedPass42@192.168.1.99:8083/opds","allowLocalNetwork":true}])"));
+        seed.endGroup();
+        seed.sync();
+    }
+    {
+        OpdsClient client(&lib, &keys, dir.filePath(QStringLiteral("storage")), settingsPath);
+        QString loadedUrl;
+        for (const QVariant &v : client.catalogs()) {
+            const QVariantMap m = v.toMap();
+            if (m.value(QStringLiteral("id")).toString() == QLatin1String("custom-legacy"))
+                loadedUrl = m.value(QStringLiteral("url")).toString();
+        }
+        QCOMPARE(loadedUrl, QStringLiteral("http://192.168.1.99:8083/opds"));
+
+        QFile ini(settingsPath);
+        QVERIFY(ini.open(QIODevice::ReadOnly));
+        const QByteArray raw = ini.readAll();
+        QVERIFY(!raw.contains("LeakedPass42"));
+        QVERIFY(!raw.contains("legacy:"));
+    }
+
+    // 3. OpdsCoverProvider cooperatively cancels stalled in-flight runnables on teardown
+    //    (finishing well under the 3s waitForDone timeout / 15s network timeout).
+    QTcpServer stalledServer;
+    QVERIFY(stalledServer.listen(QHostAddress::LocalHost));
+    QList<QPointer<QTcpSocket>> heldSockets;
+    QObject::connect(&stalledServer, &QTcpServer::newConnection, &stalledServer, [&]() {
+        while (QTcpSocket *s = stalledServer.nextPendingConnection())
+            heldSockets.append(s);
+    });
+
+    OpdsClient client(&lib, &keys, dir.filePath(QStringLiteral("storage")), settingsPath);
+    const QString localId = client.addCatalog(
+        QStringLiteral("Stalled LAN"),
+        QStringLiteral("http://127.0.0.1:%1/opds").arg(stalledServer.serverPort()));
+    QVERIFY(!localId.isEmpty());
+
+    QElapsedTimer teardownTimer;
+    std::unique_ptr<QQuickImageResponse> pendingResp;
+    {
+        OpdsCoverProvider provider(&client);
+        const QString providerUrl = OpdsCoverProvider::imageUrl(
+            QStringLiteral("http://127.0.0.1:%1/stalled-cover.png").arg(stalledServer.serverPort()), localId);
+        const QString id = providerUrl.mid(QStringLiteral("image://opdscover/").size());
+        pendingResp.reset(provider.requestImageResponse(id, QSize(120, 180)));
+        QTest::qWait(40);  // Allow worker thread to enter fetchPinnedSync()
+        teardownTimer.start();
+    }
+    const qint64 teardownMs = teardownTimer.elapsed();
+    QVERIFY2(teardownMs < 1500,
+             qPrintable(QStringLiteral("OpdsCoverProvider teardown stalled for %1 ms").arg(teardownMs)));
+    for (const QPointer<QTcpSocket> &s : heldSockets) {
+        if (s)
+            s->close();
+    }
+
+    // 4. OpdsClient::fetchFeed() MUST NOT retry TLS handshake errors (single connection attempt only).
+    QTcpServer tlsRejectServer;
+    QVERIFY(tlsRejectServer.listen(QHostAddress::LocalHost));
+    int tlsConnections = 0;
+    QObject::connect(&tlsRejectServer, &QTcpServer::newConnection, &tlsRejectServer, [&]() {
+        while (QTcpSocket *s = tlsRejectServer.nextPendingConnection()) {
+            ++tlsConnections;
+            // Send a valid TLS 1.2 Fatal Alert: handshake_failure (40) so QSslSocket fails with SslHandshakeFailedError.
+            s->write(QByteArray("\x15\x03\x03\x00\x02\x02\x28", 7));
+            s->flush();
+            s->disconnectFromHost();
+            QObject::connect(s, &QTcpSocket::disconnected, s, &QObject::deleteLater);
+        }
+    });
+    const QString tlsCatId = client.addCatalog(
+        QStringLiteral("Bad TLS LAN"),
+        QStringLiteral("https://127.0.0.1:%1/opds").arg(tlsRejectServer.serverPort()));
+    QVERIFY(!tlsCatId.isEmpty());
+    client.openCatalog(tlsCatId);
+    QTRY_VERIFY_WITH_TIMEOUT(!client.loading(), 3000);
+    QVERIFY(!client.error().isEmpty());
+    QCOMPARE(tlsConnections, 1);
+}
+
+void OpdsTests::opdsParserCapsEntriesLinksLinearHtmlAndCaseInsensitiveAtom() {
+    const QUrl base(QStringLiteral("https://catalog.example.org/opds/feed"));
+
+    // 1. Atom feed capped at OpdsParser::maxFeedEntries (2,000), while preserving trailing <link rel="next">.
+    QByteArray bigAtom = "<?xml version=\"1.0\" encoding=\"utf-8\"?><feed xmlns=\"http://www.w3.org/2005/Atom\">"
+                         "<id>urn:big</id><title>Huge Atom</title>";
+    for (int i = 0; i < OpdsParser::maxFeedEntries + 250; ++i) {
+        bigAtom += "<entry><id>urn:e:" + QByteArray::number(i) + "</id><title>Book " + QByteArray::number(i) +
+                   "</title><link rel=\"http://opds-spec.org/acquisition\" type=\"application/epub+zip\" href=\"/b/" +
+                   QByteArray::number(i) + ".epub\"/></entry>";
+    }
+    bigAtom += "<link rel=\"next\" type=\"application/atom+xml\" href=\"/opds/feed?page=2\"/></feed>";
+
+    const OpdsFeed atomFeed = OpdsParser::parseAtom(bigAtom, base);
+    QVERIFY(atomFeed.isValid());
+    QCOMPARE(atomFeed.entries.size(), OpdsParser::maxFeedEntries);
+    QCOMPARE(atomFeed.nextUrl, QStringLiteral("https://catalog.example.org/opds/feed?page=2"));
+
+    // 2. OPDS 2.0 JSON feed capped at OpdsParser::maxFeedEntries (2,000) and links capped at 64/entry.
+    QByteArray bigJson = R"({"metadata":{"title":"Huge OPDS2"},"publications":[)";
+    for (int i = 0; i < OpdsParser::maxFeedEntries + 200; ++i) {
+        if (i > 0)
+            bigJson += ',';
+        bigJson += R"({"metadata":{"title":"Pub )" + QByteArray::number(i) + R"("},"links":[{"rel":"acquisition","type":"application/epub+zip","href":"/p/)" +
+                   QByteArray::number(i) + R"(.epub"}]})";
+    }
+    bigJson += "]}";
+    const OpdsFeed jsonFeed = OpdsParser::parseOpds2(bigJson, base);
+    QVERIFY(jsonFeed.isValid());
+    QCOMPARE(jsonFeed.entries.size(), OpdsParser::maxFeedEntries);
+
+    QByteArray manyLinksAtom = "<?xml version=\"1.0\" encoding=\"utf-8\"?><feed xmlns=\"http://www.w3.org/2005/Atom\">"
+                               "<id>urn:links</id><title>Many Links</title><entry><id>urn:1</id><title>One</title>";
+    for (int i = 0; i < 100; ++i) {
+        manyLinksAtom += "<link rel=\"http://opds-spec.org/acquisition\" type=\"application/epub+zip\" href=\"/dl/" +
+                         QByteArray::number(i) + ".epub\"/>";
+    }
+    manyLinksAtom += "</entry></feed>";
+    const OpdsFeed linksFeed = OpdsParser::parseAtom(manyLinksAtom, base);
+    QVERIFY(linksFeed.isValid());
+    QCOMPARE(linksFeed.entries.size(), 1);
+    QCOMPARE(linksFeed.entries.first().acquisitions.size(), OpdsParser::maxLinksPerEntry);
+
+    // 3. Case-insensitive Atom tags & <script>/<style> stripped in XHTML summaries.
+    const QByteArray mixedCaseAtom = R"XML(<?xml version="1.0" encoding="utf-8"?>
+<Feed xmlns="http://www.w3.org/2005/Atom">
+  <Id>urn:mixed</Id>
+  <Title>Mixed Case</Title>
+  <Entry>
+    <Id>urn:m:1</Id>
+    <Title>First Entry</Title>
+    <Author><Name>Ada Lovelace</Name></Author>
+    <Summary type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><script>alert("xss")</script><style>body{color:red}</style><p>Clean &amp; calm summary.</p></div></Summary>
+    <Link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/m1.epub"/>
+  </Entry>
+  <Entry>
+    <Id>urn:m:2</Id>
+    <Title>Second Entry</Title>
+    <Link rel="http://opds-spec.org/acquisition" type="application/pdf" href="/m2.pdf"/>
+  </Entry>
+</Feed>)XML";
+    const OpdsFeed mixedFeed = OpdsParser::parseAtom(mixedCaseAtom, base);
+    QVERIFY(mixedFeed.isValid());
+    QCOMPARE(mixedFeed.entries.size(), 2);
+    QCOMPARE(mixedFeed.entries[0].author, QStringLiteral("Ada Lovelace"));
+    QCOMPARE(mixedFeed.entries[0].summary, QStringLiteral("Clean & calm summary."));
+    QVERIFY(!mixedFeed.entries[0].summary.contains(QStringLiteral("alert")));
+    QVERIFY(!mixedFeed.entries[0].summary.contains(QStringLiteral("color:red")));
+    QCOMPARE(mixedFeed.entries[1].title, QStringLiteral("Second Entry"));
+
+    // 4. Linear performance of stripHtmlToPlainText and resolveHref on adversarial inputs.
+    QString evilHtml;
+    evilHtml.reserve(200000);
+    for (int i = 0; i < 8000; ++i)
+        evilHtml += QStringLiteral("<!--unclosed <script>evil &amp; ");
+    evilHtml += QStringLiteral("tail");
+
+    QString manyTemplates = QStringLiteral("/search?");
+    for (int i = 0; i < 1500; ++i)
+        manyTemplates += QStringLiteral("p%1={v%1}&").arg(i);
+
+    QElapsedTimer timer;
+    timer.start();
+    const QString stripped = OpdsParser::stripHtmlToPlainText(evilHtml);
+    const QString resolved = OpdsParser::resolveHref(base, manyTemplates, true);
+    QVERIFY2(timer.elapsed() < 1000,
+             qPrintable(QStringLiteral("Adversarial stripHtml/resolveHref took %1 ms").arg(timer.elapsed())));
+    QVERIFY(stripped.isEmpty());  // Consumed by unclosed <!-- linearly!
+    QVERIFY(resolved.contains(QStringLiteral("{v0}")));
+    QVERIFY(resolved.contains(QStringLiteral("{v1499}")));
 }
 
 #ifndef CLOTHBOUND_UNIFIED_TESTS

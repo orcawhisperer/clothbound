@@ -18,7 +18,9 @@ namespace {
 constexpr qsizetype kMaxHeaderBytes = 64 * 1024;
 constexpr qsizetype kMaxChunkLineBytes = 4096;
 constexpr qint64 kMaxTrailerBytes = 16 * 1024;
+constexpr int kMaxInterimResponses = 5;
 constexpr int kDefaultTimeoutMs = 30000;
+constexpr qint64 kMinOverallDeadlineMs = 120000;
 
 QMutex g_testHookMutex;
 UrlGuard::HostResolverHook g_resolverHook;
@@ -86,18 +88,38 @@ bool isPrivateIpv4(quint32 ip) {
     return false;
 }
 
-bool isImdsAddress(const QHostAddress &addr) {
-    if (addr.isNull())
-        return false;
-    bool ok = false;
-    const quint32 ip = addr.toIPv4Address(&ok);
-    if (ok && (ip & 0xffff0000u) == 0xa9fe0000u)
+quint32 ipv4FromBytes(quint8 a, quint8 b, quint8 c, quint8 d) {
+    return (quint32(a) << 24) | (quint32(b) << 16) | (quint32(c) << 8) | quint32(d);
+}
+
+bool isImdsIpv4(quint32 ip) {
+    // 169.254.0.0/16 (AWS/GCP/Azure/OpenStack/Oracle/ECS link-local IMDS)
+    if ((ip & 0xffff0000u) == 0xa9fe0000u)
+        return true;
+    // 100.100.100.200 (Alibaba Cloud IMDS)
+    if (ip == 0x646464c8u)
         return true;
     return false;
 }
 
-quint32 ipv4FromBytes(quint8 a, quint8 b, quint8 c, quint8 d) {
-    return (quint32(a) << 24) | (quint32(b) << 16) | (quint32(c) << 8) | quint32(d);
+bool isValidIpv6ScopeId(QStringView scope) {
+    if (scope.isEmpty() || scope.size() > 64)
+        return false;
+    for (const QChar ch : scope) {
+        const ushort u = ch.unicode();
+        const bool ok = (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') ||
+                        (u >= '0' && u <= '9') || u == '-' || u == '_' || u == '.' || u == ':';
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+
+QString stripIpv6Zone(QString host) {
+    const qsizetype percent = host.indexOf(QLatin1Char('%'));
+    if (percent > 0 && host.contains(QLatin1Char(':')))
+        host.truncate(percent);
+    return host;
 }
 
 // Parses inet_aton-style numeric IPv4 forms (decimal integer, hex 0x..., octal 0...,
@@ -202,6 +224,7 @@ struct PinnedHttpRequest::StreamInflator {
     bool active = false;
     bool rawDeflateFallbackTried = false;
     bool finishedStream = false;
+    bool awaitingNextMember = false;
     ContentEncoding encoding = ContentEncoding::Identity;
 
     ~StreamInflator() {
@@ -215,6 +238,16 @@ struct PinnedHttpRequest::StreamInflator {
         if (inflateInit2(&zs, windowBits) != Z_OK)
             return false;
         active = true;
+        return true;
+    }
+
+    bool resetForNextGzipMember() {
+        if (!active || encoding != ContentEncoding::Gzip)
+            return false;
+        if (inflateReset2(&zs, 15 + 32) != Z_OK)
+            return false;
+        finishedStream = false;
+        awaitingNextMember = false;
         return true;
     }
 
@@ -244,7 +277,8 @@ PinnedHttpRequest::PinnedHttpRequest(PinnedHttpOptions options, Callback callbac
     : QObject(parent),
       m_options(std::move(options)),
       m_callback(std::move(callback)),
-      m_timeoutTimer(new QTimer(this)) {
+      m_timeoutTimer(new QTimer(this)),
+      m_deadlineTimer(new QTimer(this)) {
     m_timeoutTimer->setSingleShot(true);
     connect(m_timeoutTimer, &QTimer::timeout, this, [this]() {
         if (m_finished)
@@ -258,6 +292,11 @@ PinnedHttpRequest::PinnedHttpRequest(PinnedHttpOptions options, Callback callbac
         }
         fail(QStringLiteral("Network request timed out."));
     });
+    m_deadlineTimer->setSingleShot(true);
+    connect(m_deadlineTimer, &QTimer::timeout, this, [this]() {
+        if (!m_finished)
+            fail(QStringLiteral("Network request exceeded overall deadline."));
+    });
 }
 
 PinnedHttpRequest::~PinnedHttpRequest() {
@@ -268,6 +307,13 @@ void PinnedHttpRequest::start() {
     if (m_started || m_finished)
         return;
     m_started = true;
+    if (m_deadlineTimer) {
+        const qint64 baseMs = m_options.timeoutMs > 0 ? m_options.timeoutMs : kDefaultTimeoutMs;
+        const qint64 deadlineMs = m_options.overallTimeoutMs > 0
+                                      ? qint64(m_options.overallTimeoutMs)
+                                      : std::max<qint64>(baseMs * 4, kMinOverallDeadlineMs);
+        m_deadlineTimer->start(int(std::min<qint64>(deadlineMs, std::numeric_limits<int>::max())));
+    }
     startHop(m_options.url, 0);
 }
 
@@ -281,6 +327,8 @@ void PinnedHttpRequest::abort() {
     }
     if (m_timeoutTimer)
         m_timeoutTimer->stop();
+    if (m_deadlineTimer)
+        m_deadlineTimer->stop();
     detachSocket();
     m_callback = nullptr;
 }
@@ -315,6 +363,7 @@ void PinnedHttpRequest::startHop(const QUrl &rawUrl, int redirectCount) {
     QUrl url = m_options.rewriteHopUrl ? m_options.rewriteHopUrl(rawUrl) : rawUrl;
     m_currentUrl = url;
     m_redirectCount = redirectCount;
+    m_interimResponseCount = 0;
     m_resolvedAddresses.clear();
     m_nextAddressIndex = 0;
     m_requestSent = false;
@@ -356,6 +405,10 @@ void PinnedHttpRequest::startHop(const QUrl &rawUrl, int redirectCount) {
 
     const QHostAddress literal = UrlGuard::parseHostLiteral(m_currentHost);
     if (!literal.isNull()) {
+        if (UrlGuard::isImdsAddress(literal)) {
+            fail(QStringLiteral("Cloud metadata (IMDS) addresses are always blocked."), false, false, true);
+            return;
+        }
         if (!m_options.allowLocalNetwork && UrlGuard::isPrivateHostAddress(literal)) {
             fail(QStringLiteral("Private, loopback, and link-local IP addresses are blocked."), false, false, true);
             return;
@@ -372,6 +425,14 @@ void PinnedHttpRequest::startHop(const QUrl &rawUrl, int redirectCount) {
             const QString detail = errorStr.isEmpty() ? QStringLiteral("host lookup failed") : errorStr;
             fail(QStringLiteral("Could not resolve host “%1” (%2).").arg(m_currentHost, detail));
             return;
+        }
+        for (const QHostAddress &addr : addresses) {
+            if (UrlGuard::isImdsAddress(addr)) {
+                fail(QStringLiteral("Host “%1” resolved to a blocked cloud metadata (IMDS) address.")
+                         .arg(m_currentHost),
+                     false, false, true);
+                return;
+            }
         }
         if (!m_options.allowLocalNetwork) {
             for (const QHostAddress &addr : addresses) {
@@ -442,7 +503,7 @@ void PinnedHttpRequest::connectToNextValidatedAddress() {
         auto *ssl = new QSslSocket(this);
         ssl->setProxy(QNetworkProxy::NoProxy);
         ssl->setPeerVerifyMode(QSslSocket::VerifyPeer);
-        const QString verifyName = stripBracketsAndTrailingDots(m_currentHost);
+        const QString verifyName = stripIpv6Zone(stripBracketsAndTrailingDots(m_currentHost));
         ssl->setPeerVerifyName(verifyName);
         m_socket = ssl;
 
@@ -457,7 +518,7 @@ void PinnedHttpRequest::connectToNextValidatedAddress() {
                 return;
             const QString msg = errors.isEmpty() ? QStringLiteral("TLS certificate verification failed.")
                                                  : errors.first().errorString();
-            fail(msg);
+            fail(msg, false, false, false, false, true);
         });
         connect(ssl, &QIODevice::readyRead, this, &PinnedHttpRequest::onSocketReadyRead);
         connect(ssl, &QAbstractSocket::disconnected, this, &PinnedHttpRequest::onSocketDisconnected);
@@ -503,7 +564,7 @@ void PinnedHttpRequest::sendHttpRequest() {
         return;
     }
 
-    QByteArray hostHeader = m_currentHost.toUtf8();
+    QByteArray hostHeader = stripIpv6Zone(stripBracketsAndTrailingDots(m_currentHost)).toUtf8();
     if (hostHeader.contains(':') && !hostHeader.startsWith('['))
         hostHeader = '[' + hostHeader + ']';
     const bool nonDefaultPort = (m_currentIsHttps && m_currentPort != 443) ||
@@ -605,15 +666,19 @@ void PinnedHttpRequest::onSocketError(int socketError) {
         onSocketDisconnected();
         return;
     }
-    // Retry next already-validated IP from the same DNS lookup if connection failed before sending.
-    if (!m_requestSent && m_nextAddressIndex < m_resolvedAddresses.size()) {
+    const bool isTlsErr = (err == QAbstractSocket::SslHandshakeFailedError ||
+                           err == QAbstractSocket::SslInvalidUserDataError ||
+                           err == QAbstractSocket::SslInternalError);
+    // Retry next already-validated IP from the same DNS lookup if connection failed before sending
+    // (never silently retry TLS verification/handshake errors).
+    if (!isTlsErr && !m_requestSent && m_nextAddressIndex < m_resolvedAddresses.size()) {
         connectToNextValidatedAddress();
         return;
     }
     const QString msg = (m_socket && !m_socket->errorString().isEmpty())
                             ? m_socket->errorString()
                             : QStringLiteral("Network connection failed.");
-    fail(msg);
+    fail(msg, false, false, false, false, isTlsErr);
 }
 
 bool PinnedHttpRequest::parseHeadersIfReady() {
@@ -660,9 +725,18 @@ bool PinnedHttpRequest::parseHeadersIfReady() {
             return false;
         }
 
-        // Skip 1xx interim responses (e.g. 100 Continue, 103 Early Hints).
-        if (statusCode >= 100 && statusCode < 200 && statusCode != 101)
+        // Skip bounded 1xx interim responses (e.g. 100 Continue, 103 Early Hints); reject 101.
+        if (statusCode == 101) {
+            fail(QStringLiteral("Server returned unexpected HTTP 101 Switching Protocols."));
+            return false;
+        }
+        if (statusCode >= 100 && statusCode < 200) {
+            if (++m_interimResponseCount > kMaxInterimResponses) {
+                fail(QStringLiteral("Server sent too many interim 1xx HTTP responses."));
+                return false;
+            }
             continue;
+        }
 
         m_httpStatus = statusCode;
         m_responseHeaders.clear();
@@ -739,6 +813,12 @@ bool PinnedHttpRequest::parseHeadersIfReady() {
             }
             const QUrl target = QUrl::fromEncoded(locationHeader, QUrl::TolerantMode);
             const QUrl nextUrl = target.isRelative() ? m_currentUrl.resolved(target) : target;
+            if (m_currentIsHttps && !m_options.allowHttpsDowngrade &&
+                nextUrl.scheme().compare(QLatin1String("http"), Qt::CaseInsensitive) == 0) {
+                fail(QStringLiteral("Refusing insecure redirect downgrade from HTTPS to HTTP."),
+                     false, false, true);
+                return false;
+            }
             startHop(nextUrl, m_redirectCount + 1);
             return false;
         }
@@ -867,13 +947,17 @@ bool PinnedHttpRequest::processBodyBuffer() {
             finishInflatorAndSucceed();
             return false;
         }
-        const qsizetype take = qsizetype(std::min<qint64>(qint64(m_rawBuffer.size()), remaining));
+        const qsizetype bufSize = m_rawBuffer.size();
+        const qsizetype take = qsizetype(std::min<qint64>(qint64(bufSize), remaining));
         if (take > 0) {
-            const QByteArray chunk = (take == m_rawBuffer.size()) ? std::move(m_rawBuffer) : m_rawBuffer.left(take);
-            if (take < m_rawBuffer.size())
-                m_rawBuffer.remove(0, take);
-            else
+            QByteArray chunk;
+            if (take == bufSize) {
+                chunk = std::move(m_rawBuffer);
                 m_rawBuffer.clear();
+            } else {
+                chunk = m_rawBuffer.left(take);
+                m_rawBuffer.remove(0, take);
+            }
             if (!deliverWireBytes(chunk.constData(), chunk.size()))
                 return false;
         }
@@ -907,7 +991,7 @@ bool PinnedHttpRequest::deliverWireBytes(const char *data, qsizetype len) {
     if (m_encoding == ContentEncoding::Identity || !m_inflator)
         return emitDecodedBytes(data, len);
 
-    if (m_inflator->finishedStream)
+    if (m_inflator->finishedStream && !m_inflator->awaitingNextMember)
         return true;
 
     constexpr qsizetype kOutBufSize = 32768;
@@ -917,6 +1001,13 @@ bool PinnedHttpRequest::deliverWireBytes(const char *data, qsizetype len) {
     qsizetype inRemaining = len;
 
     while (inRemaining > 0 && !m_finished) {
+        if (m_inflator->awaitingNextMember) {
+            if (!m_inflator->resetForNextGzipMember()) {
+                fail(QStringLiteral("Failed to decompress concatenated gzip stream."));
+                return false;
+            }
+        }
+
         const uInt step = uInt(std::min<qsizetype>(inRemaining, qsizetype(std::numeric_limits<uInt>::max() / 2)));
         m_inflator->zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(inPtr));
         m_inflator->zs.avail_in = step;
@@ -931,6 +1022,19 @@ bool PinnedHttpRequest::deliverWireBytes(const char *data, qsizetype len) {
                     return false;
             }
             if (rc == Z_STREAM_END) {
+                if (m_encoding == ContentEncoding::Gzip) {
+                    if (m_inflator->zs.avail_in > 0) {
+                        // RFC 1952 permits concatenated multi-member gzip streams.
+                        if (!m_inflator->resetForNextGzipMember()) {
+                            fail(QStringLiteral("Failed to decompress concatenated gzip stream."));
+                            return false;
+                        }
+                        continue;
+                    }
+                    m_inflator->finishedStream = true;
+                    m_inflator->awaitingNextMember = true;
+                    break;
+                }
                 m_inflator->finishedStream = true;
                 return true;
             }
@@ -1018,6 +1122,8 @@ void PinnedHttpRequest::succeed() {
     m_finished = true;
     if (m_timeoutTimer)
         m_timeoutTimer->stop();
+    if (m_deadlineTimer)
+        m_deadlineTimer->stop();
     detachSocket();
 
     PinnedHttpResponse resp;
@@ -1038,7 +1144,7 @@ void PinnedHttpRequest::succeed() {
 }
 
 void PinnedHttpRequest::fail(const QString &error, bool sizeExceeded, bool tooManyRedirects,
-                             bool blockedByGuard, bool abortedBySink) {
+                             bool blockedByGuard, bool abortedBySink, bool tlsError) {
     if (m_finished)
         return;
     m_finished = true;
@@ -1048,6 +1154,8 @@ void PinnedHttpRequest::fail(const QString &error, bool sizeExceeded, bool tooMa
     }
     if (m_timeoutTimer)
         m_timeoutTimer->stop();
+    if (m_deadlineTimer)
+        m_deadlineTimer->stop();
     detachSocket();
     m_body.clear();
     m_rawBuffer.clear();
@@ -1058,6 +1166,7 @@ void PinnedHttpRequest::fail(const QString &error, bool sizeExceeded, bool tooMa
     resp.abortedBySink = abortedBySink;
     resp.tooManyRedirects = tooManyRedirects;
     resp.blockedByGuard = blockedByGuard;
+    resp.tlsError = tlsError;
     resp.httpStatus = m_httpStatus;
     resp.finalUrl = m_currentUrl;
     resp.contentType = m_contentType;
@@ -1084,14 +1193,25 @@ QHostAddress UrlGuard::parseHostLiteral(const QString &rawHost) {
         while (host.endsWith(QLatin1Char('.')))
             host.chop(1);
     }
-    // Strip IPv6 zone identifier (e.g. fe80::1%eth0) before parsing.
+    // Preserve IPv6 zone identifier (e.g. fe80::1%eth0 or RFC 6874 fe80::1%25eth0)
+    // so link-local addresses remain connectable when allowLocalNetwork is enabled.
+    QString scopeId;
     const qsizetype percent = host.indexOf(QLatin1Char('%'));
-    if (percent > 0 && host.contains(QLatin1Char(':')))
+    if (percent > 0 && host.contains(QLatin1Char(':'))) {
+        if (host.mid(percent, 3) == QLatin1String("%25")) {
+            scopeId = QUrl::fromPercentEncoding(host.mid(percent + 3).toUtf8());
+        } else {
+            scopeId = host.mid(percent + 1);
+        }
         host.truncate(percent);
+    }
 
     QHostAddress addr;
-    if (addr.setAddress(host))
+    if (addr.setAddress(host)) {
+        if (addr.protocol() == QAbstractSocket::IPv6Protocol && isValidIpv6ScopeId(scopeId))
+            addr.setScopeId(scopeId);
         return addr;
+    }
 
     quint32 legacyV4 = 0;
     if (parseLegacyIpv4(host, &legacyV4))
@@ -1136,7 +1256,7 @@ bool UrlGuard::isLocalNetworkUrl(const QUrl &url) {
         return false;
 
     // Never auto-classify cloud metadata endpoints as self-hosted local OPDS servers.
-    if (host == QLatin1String("metadata") || host == QLatin1String("metadata.google.internal"))
+    if (isImdsHost(host))
         return false;
 
     const QHostAddress literal = parseHostLiteral(host);
@@ -1154,6 +1274,81 @@ bool UrlGuard::isLocalNetworkUrl(const QUrl &url) {
     // Single-label LAN hostnames (e.g. http://calibre:8083/opds).
     if (!host.contains(QLatin1Char('.')))
         return true;
+    return false;
+}
+
+bool UrlGuard::isImdsHost(const QString &rawHost) {
+    const QString host = stripBracketsAndTrailingDots(rawHost).toLower();
+    if (host.isEmpty())
+        return false;
+    return host == QLatin1String("metadata") ||
+           host == QLatin1String("metadata.google.internal") ||
+           host == QLatin1String("metadata.goog");
+}
+
+bool UrlGuard::isImdsAddress(const QHostAddress &addr) {
+    if (addr.isNull())
+        return false;
+
+    const auto proto = addr.protocol();
+    if (proto == QAbstractSocket::IPv4Protocol) {
+        bool ok = false;
+        const quint32 ip = addr.toIPv4Address(&ok);
+        return ok && isImdsIpv4(ip);
+    }
+
+    if (proto == QAbstractSocket::IPv6Protocol) {
+        bool hasMappedV4 = false;
+        const quint32 mappedV4 = addr.toIPv4Address(&hasMappedV4);
+        if (hasMappedV4 && isImdsIpv4(mappedV4))
+            return true;
+
+        const Q_IPV6ADDR b = addr.toIPv6Address();
+        const auto allZero = [&](int from, int count) {
+            for (int i = from; i < from + count; ++i)
+                if (b[i] != 0)
+                    return false;
+            return true;
+        };
+
+        // AWS EC2 IPv6 IMDS: fd00:ec2::254
+        if (b[0] == 0xfd && b[1] == 0x00 && b[2] == 0x0e && b[3] == 0xc2 &&
+            allZero(4, 10) && b[14] == 0x02 && b[15] == 0x54)
+            return true;
+
+        // Deprecated IPv4-compatible ::/96
+        if (allZero(0, 12) && isImdsIpv4(ipv4FromBytes(b[12], b[13], b[14], b[15])))
+            return true;
+
+        // IPv4-mapped ::ffff:0:0/96
+        if (allZero(0, 10) && b[10] == 0xff && b[11] == 0xff &&
+            isImdsIpv4(ipv4FromBytes(b[12], b[13], b[14], b[15])))
+            return true;
+
+        // IPv4-translated ::ffff:0:0:0/96 (SIIT)
+        if (allZero(0, 8) && b[8] == 0xff && b[9] == 0xff && b[10] == 0 && b[11] == 0 &&
+            isImdsIpv4(ipv4FromBytes(b[12], b[13], b[14], b[15])))
+            return true;
+
+        // NAT64 well-known prefix 64:ff9b::/96
+        if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && allZero(4, 8) &&
+            isImdsIpv4(ipv4FromBytes(b[12], b[13], b[14], b[15])))
+            return true;
+
+        // NAT64 local-use prefix 64:ff9b:1::/48 (RFC 8215 / RFC 6052 /96, /64, /56, /48 embeddings)
+        if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && b[4] == 0x00 && b[5] == 0x01) {
+            if (isImdsIpv4(ipv4FromBytes(b[12], b[13], b[14], b[15])) ||
+                isImdsIpv4(ipv4FromBytes(b[9], b[10], b[11], b[12])) ||
+                isImdsIpv4(ipv4FromBytes(b[7], b[9], b[10], b[11])) ||
+                isImdsIpv4(ipv4FromBytes(b[6], b[7], b[9], b[10])))
+                return true;
+        }
+
+        // 6to4 2002::/16 -> embedded IPv4 in bytes 2..5
+        if (b[0] == 0x20 && b[1] == 0x02 && isImdsIpv4(ipv4FromBytes(b[2], b[3], b[4], b[5])))
+            return true;
+    }
+
     return false;
 }
 
@@ -1186,48 +1381,39 @@ bool UrlGuard::isPrivateHostAddress(const QHostAddress &addr) {
             return true;
         };
 
-        // ::/128 (unspecified) and ::1/128 (loopback) and deprecated IPv4-compatible ::/96
-        if (allZero(0, 12))
-            return true;
         // IPv4-mapped ::ffff:0:0/96 (belt-and-suspenders alongside toIPv4Address)
         if (allZero(0, 10) && b[10] == 0xff && b[11] == 0xff)
             return isPrivateIpv4(ipv4FromBytes(b[12], b[13], b[14], b[15]));
-        // IPv4-translated ::ffff:0:0:0/96
-        if (allZero(0, 8) && b[8] == 0xff && b[9] == 0xff && b[10] == 0 && b[11] == 0)
-            return isPrivateIpv4(ipv4FromBytes(b[12], b[13], b[14], b[15]));
-        // NAT64 well-known prefix 64:ff9b::/96 -> inspect embedded IPv4
-        if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && allZero(4, 8))
-            return isPrivateIpv4(ipv4FromBytes(b[12], b[13], b[14], b[15]));
-        // NAT64 local-use prefix 64:ff9b:1::/48
-        if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && b[4] == 0x00 && b[5] == 0x01)
+
+        // Default-deny allowlist for IPv6: only IANA Global Unicast (2000::/3) is public.
+        // Everything outside 2000::/3 (::/128, ::1, ::/96, ::ffff:0:0:0/96, 64:ff9b::/96,
+        // 64:ff9b:1::/48, 100::/64, fc00::/7, fe80::/10, fec0::/10, ff00::/8, unallocated) is private.
+        if ((b[0] & 0xe0) != 0x20)
             return true;
-        // 6to4 2002::/16 -> inspect embedded IPv4 in bytes 2..5
+
+        // Special-use exclusions inside 2000::/3:
+        // 6to4 2002::/16 -> allow only when embedded IPv4 is public.
         if (b[0] == 0x20 && b[1] == 0x02)
             return isPrivateIpv4(ipv4FromBytes(b[2], b[3], b[4], b[5]));
-        // Discard-only 100::/64
-        if (b[0] == 0x01 && allZero(1, 7))
-            return true;
         // Teredo 2001:0000::/32
         if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x00)
             return true;
         // Benchmarking 2001:0002::/48
         if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x02 && b[4] == 0x00 && b[5] == 0x00)
             return true;
+        // ORCHID 2001:0010::/28
+        if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && (b[3] & 0xf0) == 0x10)
+            return true;
+        // ORCHIDv2 2001:0020::/28
+        if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && (b[3] & 0xf0) == 0x20)
+            return true;
         // Documentation 2001:db8::/32
         if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == 0xb8)
             return true;
-        // Unique Local Addresses fc00::/7
-        if ((b[0] & 0xfe) == 0xfc)
+        // Documentation 3fff::/20 (RFC 9637)
+        if (b[0] == 0x3f && b[1] == 0xff && (b[2] & 0xf0) == 0x00)
             return true;
-        // Link-local fe80::/10
-        if (b[0] == 0xfe && (b[1] & 0xc0) == 0x80)
-            return true;
-        // Deprecated site-local fec0::/10
-        if (b[0] == 0xfe && (b[1] & 0xc0) == 0xc0)
-            return true;
-        // Multicast ff00::/8
-        if (b[0] == 0xff)
-            return true;
+
         return false;
     }
 
@@ -1258,6 +1444,14 @@ bool UrlGuard::isAllowedUrl(const QUrl &url, bool allowLocalNetwork, QString *re
     if (url.port() != -1 && (url.port() < 1 || url.port() > 65535))
         return setReason(reason, QStringLiteral("URL contains an invalid port."));
 
+    // Unconditionally block cloud metadata (IMDS) hostnames and IP addresses, even when allowLocalNetwork == true.
+    if (isImdsHost(host))
+        return setReason(reason, QStringLiteral("Cloud metadata (IMDS) endpoints are always blocked."));
+
+    const QHostAddress literal = parseHostLiteral(host);
+    if (!literal.isNull() && isImdsAddress(literal))
+        return setReason(reason, QStringLiteral("Cloud metadata (IMDS) addresses are always blocked."));
+
     const bool hasCredentials = !url.userName().isEmpty() || !url.password().isEmpty() ||
                                 url.authority(QUrl::FullyEncoded).contains(QLatin1Char('@'));
     if (hasCredentials && !allowLocalNetwork)
@@ -1267,7 +1461,6 @@ bool UrlGuard::isAllowedUrl(const QUrl &url, bool allowLocalNetwork, QString *re
         if (isBlockedLocalHostname(host))
             return setReason(reason, QStringLiteral("Local and internal host names are blocked."));
 
-        const QHostAddress literal = parseHostLiteral(host);
         if (!literal.isNull() && isPrivateHostAddress(literal))
             return setReason(reason, QStringLiteral("Private, loopback, and link-local IP addresses are blocked."));
     }
@@ -1278,16 +1471,26 @@ bool UrlGuard::isAllowedUrl(const QUrl &url, bool allowLocalNetwork, QString *re
 bool UrlGuard::validateResolvedHost(const QUrl &url, bool allowLocalNetwork, QString *reason) {
     if (!isAllowedUrl(url, allowLocalNetwork, reason))
         return false;
-    if (allowLocalNetwork)
-        return true;
 
     const QString host = url.host(QUrl::FullyEncoded).trimmed();
     const QHostAddress literal = parseHostLiteral(host);
     if (!literal.isNull()) {
-        if (isPrivateHostAddress(literal))
+        if (isImdsAddress(literal))
+            return setReason(reason, QStringLiteral("Cloud metadata (IMDS) addresses are always blocked."));
+        if (!allowLocalNetwork && isPrivateHostAddress(literal))
             return setReason(reason, QStringLiteral("Private, loopback, and link-local IP addresses are blocked."));
         return true;
     }
+
+    auto checkAddresses = [&](const QList<QHostAddress> &addrs) -> bool {
+        for (const QHostAddress &addr : addrs) {
+            if (isImdsAddress(addr))
+                return setReason(reason, QStringLiteral("Host “%1” resolved to a blocked cloud metadata (IMDS) address.").arg(host));
+            if (!allowLocalNetwork && isPrivateHostAddress(addr))
+                return setReason(reason, QStringLiteral("Host “%1” resolved to a blocked private or local network address.").arg(host));
+        }
+        return true;
+    };
 
     if (const auto hook = currentResolverHook()) {
         QString errStr;
@@ -1296,10 +1499,13 @@ bool UrlGuard::validateResolvedHost(const QUrl &url, bool allowLocalNetwork, QSt
             const QString detail = errStr.isEmpty() ? QStringLiteral("host lookup failed") : errStr;
             return setReason(reason, QStringLiteral("Could not resolve host “%1” (%2).").arg(host, detail));
         }
-        for (const QHostAddress &addr : addrs) {
-            if (isPrivateHostAddress(addr))
-                return setReason(reason, QStringLiteral("Host “%1” resolved to a blocked private or local network address.").arg(host));
-        }
+        return checkAddresses(addrs);
+    }
+
+    if (allowLocalNetwork) {
+        const QHostInfo info = QHostInfo::fromName(host);
+        if (info.error() == QHostInfo::NoError && !info.addresses().isEmpty())
+            return checkAddresses(info.addresses());
         return true;
     }
 
@@ -1309,23 +1515,27 @@ bool UrlGuard::validateResolvedHost(const QUrl &url, bool allowLocalNetwork, QSt
         return setReason(reason, QStringLiteral("Could not resolve host “%1” (%2).").arg(host, detail));
     }
 
-    for (const QHostAddress &addr : info.addresses()) {
-        if (isPrivateHostAddress(addr))
-            return setReason(reason, QStringLiteral("Host “%1” resolved to a blocked private or local network address.").arg(host));
-    }
-    return true;
+    return checkAddresses(info.addresses());
 }
 
 PinnedHttpRequest *UrlGuard::fetchPinned(PinnedHttpOptions options, PinnedHttpRequest::Callback callback,
                                          QObject *parent) {
     auto *req = new PinnedHttpRequest(std::move(options), std::move(callback), parent);
-    req->start();
+    // Defer start() to the next event loop turn so callers can always store the returned
+    // pointer before any synchronous failure/completion callback runs (preventing pointer leaks).
+    QTimer::singleShot(0, req, &PinnedHttpRequest::start);
     return req;
 }
 
-PinnedHttpResponse UrlGuard::fetchPinnedSync(PinnedHttpOptions options, const std::atomic_bool *cancelFlag) {
+PinnedHttpResponse UrlGuard::fetchPinnedSync(PinnedHttpOptions options, const std::atomic_bool *cancelFlag,
+                                             const std::atomic_bool *secondaryCancelFlag) {
+    auto isCancelled = [cancelFlag, secondaryCancelFlag]() {
+        return (cancelFlag && cancelFlag->load(std::memory_order_acquire)) ||
+               (secondaryCancelFlag && secondaryCancelFlag->load(std::memory_order_acquire));
+    };
+
     PinnedHttpResponse result;
-    if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+    if (isCancelled()) {
         result.error = QStringLiteral("Request cancelled.");
         return result;
     }
@@ -1339,10 +1549,10 @@ PinnedHttpResponse UrlGuard::fetchPinnedSync(PinnedHttpOptions options, const st
     });
 
     QTimer cancelPoll;
-    if (cancelFlag) {
+    if (cancelFlag || secondaryCancelFlag) {
         cancelPoll.setInterval(25);
         QObject::connect(&cancelPoll, &QTimer::timeout, &loop, [&]() {
-            if (cancelFlag->load(std::memory_order_relaxed)) {
+            if (isCancelled()) {
                 req.abort();
                 result = {};
                 result.error = QStringLiteral("Request cancelled.");

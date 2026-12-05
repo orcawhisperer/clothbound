@@ -140,7 +140,7 @@ jobs:
             cd /tmp/release-files
             sha256sum clothbound-*.pkg.tar.zst clothbound-*-x86_64.flatpak > SHA256SUMS
             src_tar="clothbound-${ver}.tar.gz"
-            curl -fsSL -o "${src_tar}" "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz"
+            curl --proto '=https' --tlsv1.2 -fsSL -o "${src_tar}" "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz"
             sha256sum "${src_tar}" >> SHA256SUMS
             rm -f "${src_tar}"
             cat SHA256SUMS
@@ -157,6 +157,67 @@ jobs:
           print("Release notes bytes:", len(body))
           '
 
+      - name: Sign SHA256SUMS with minisign
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+          MINISIGN_PUBLIC_KEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
+          REQUIRE_RELEASE_SIGNING: ${{ vars.REQUIRE_RELEASE_SIGNING }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MINISIGN_SECRET_KEY:-}" ]; then
+            if [ "${REQUIRE_RELEASE_SIGNING:-}" = "true" ]; then
+              echo "::error::MINISIGN_SECRET_KEY secret is required for signed tag releases but is not configured."
+              exit 1
+            fi
+            echo "::warning::MINISIGN_SECRET_KEY secret is not configured; publishing unsigned SHA256SUMS. Configure MINISIGN_SECRET_KEY (and optional MINISIGN_PASSWORD) in repository secrets and pin the public key in site/install.sh to enable cryptographic release verification."
+            exit 0
+          fi
+
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq minisign
+
+          keyfile=$(mktemp)
+          chmod 600 "$keyfile"
+          trap 'rm -f "$keyfile"' EXIT
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$keyfile"
+
+          printf '%s\n' "${MINISIGN_PASSWORD:-}" | minisign -S \
+            -s "$keyfile" \
+            -m /tmp/release-files/SHA256SUMS \
+            -x /tmp/release-files/SHA256SUMS.minisig \
+            -t "clothbound ${GITHUB_REF_NAME}"
+
+          # Emit raw 64-byte Ed25519 signature (over BLAKE2b-512(SHA256SUMS) for prehashed "ED"
+          # or raw SHA256SUMS for legacy "Ed") alongside SHA256SUMS.minisig for OpenSSL fallback.
+          python3 -c '
+          import base64, pathlib
+          lines = pathlib.Path("/tmp/release-files/SHA256SUMS.minisig").read_text(encoding="utf-8").splitlines()
+          if len(lines) < 2:
+              raise SystemExit("Unexpected minisig format")
+          raw = base64.b64decode(lines[1].strip())
+          if len(raw) != 74 or raw[:2] not in (b"ED", b"Ed"):
+              raise SystemExit(f"Unexpected minisig header/length: {len(raw)} {raw[:2]!r}")
+          pathlib.Path("/tmp/release-files/SHA256SUMS.sig").write_bytes(raw[10:74])
+          '
+
+          if [ -n "${MINISIGN_PUBLIC_KEY:-}" ]; then
+            minisign -Vm /tmp/release-files/SHA256SUMS \
+              -x /tmp/release-files/SHA256SUMS.minisig \
+              -P "$MINISIGN_PUBLIC_KEY"
+            pub_der=$(mktemp)
+            b2_hash=$(mktemp)
+            trap 'rm -f "$keyfile" "$pub_der" "$b2_hash"' EXIT
+            (
+              printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00'
+              printf '%s' "$MINISIGN_PUBLIC_KEY" | base64 -d | dd bs=1 skip=10 count=32 2>/dev/null
+            ) > "$pub_der"
+            openssl dgst -blake2b512 -binary -out "$b2_hash" /tmp/release-files/SHA256SUMS
+            openssl pkeyutl -verify -pubin -keyform DER -inkey "$pub_der" -rawin \
+              -in "$b2_hash" -sigfile /tmp/release-files/SHA256SUMS.sig
+          fi
+          ls -lh /tmp/release-files/SHA256SUMS*
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
@@ -165,4 +226,4 @@ jobs:
           files: |
             /tmp/release-files/clothbound-*.pkg.tar.zst
             /tmp/release-files/clothbound-*-x86_64.flatpak
-            /tmp/release-files/SHA256SUMS
+            /tmp/release-files/SHA256SUMS*

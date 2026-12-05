@@ -4,6 +4,7 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
+#include <QHash>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
@@ -11,6 +12,7 @@
 #include <QUrl>
 #include <QUuid>
 #include <QXmlStreamReader>
+#include <functional>
 #include <limits>
 #include <zlib.h>
 
@@ -263,10 +265,24 @@ QString buildArticleCss() {
 QString EpubWriter::xmlEscape(QStringView text) {
     QString out;
     out.reserve(text.size() + 16);
-    for (const QChar ch : text) {
+    const qsizetype n = text.size();
+    for (qsizetype i = 0; i < n; ++i) {
+        const QChar ch = text[i];
         const ushort u = ch.unicode();
-        // Strip XML 1.0 illegal control characters.
+        // Strip XML 1.0 illegal control characters, noncharacters (U+FFFE/U+FFFF),
+        // and unpaired UTF-16 surrogates.
         if (u < 0x20 && u != 0x09 && u != 0x0A && u != 0x0D)
+            continue;
+        if (u == 0xFFFE || u == 0xFFFF)
+            continue;
+        if (QChar::isHighSurrogate(u)) {
+            if (i + 1 < n && QChar::isLowSurrogate(text[i + 1].unicode())) {
+                out.append(ch);
+                out.append(text[++i]);
+            }
+            continue;
+        }
+        if (QChar::isLowSurrogate(u))
             continue;
         switch (u) {
         case '&': out.append(QLatin1String("&amp;")); break;
@@ -284,6 +300,9 @@ bool EpubWriter::isSafeSvg(const QByteArray &svgBytes) {
     if (svgBytes.trimmed().isEmpty())
         return false;
 
+    constexpr int kMaxUseElements = 64;
+    constexpr qsizetype kMaxStyleBytes = 512 * 1024;
+
     static const QSet<QString> blockedTags{
         QStringLiteral("script"),       QStringLiteral("foreignobject"), QStringLiteral("iframe"),
         QStringLiteral("object"),       QStringLiteral("embed"),         QStringLiteral("applet"),
@@ -300,6 +319,29 @@ bool EpubWriter::isSafeSvg(const QByteArray &svgBytes) {
     static const QRegularExpression cssUrlRe(QStringLiteral(R"(url\s*\(([^)]*)\))"),
                                              QRegularExpression::CaseInsensitiveOption);
 
+    auto stripCssComments = [](QStringView raw, bool *okOut) -> QString {
+        *okOut = true;
+        if (!raw.contains(QLatin1String("/*")))
+            return raw.toString();
+        QString out;
+        out.reserve(raw.size());
+        const qsizetype n = raw.size();
+        qsizetype i = 0;
+        while (i < n) {
+            if (i + 1 < n && raw[i] == QLatin1Char('/') && raw[i + 1] == QLatin1Char('*')) {
+                const qsizetype close = raw.indexOf(QLatin1String("*/"), i + 2);
+                if (close < 0) {
+                    *okOut = false;  // Unclosed CSS comment: fail closed.
+                    return {};
+                }
+                i = close + 2;
+                continue;
+            }
+            out.append(raw[i++]);
+        }
+        return out;
+    };
+
     auto compactLower = [](QStringView raw) -> QString {
         QString out;
         out.reserve(raw.size());
@@ -313,15 +355,26 @@ bool EpubWriter::isSafeSvg(const QByteArray &svgBytes) {
     auto hasDangerousCssOrUri = [&](QStringView raw, bool isCss) -> bool {
         if (isCss && raw.contains(QLatin1Char('\\')))
             return true;  // Reject CSS backslash escape obfuscation.
-        const QString compact = compactLower(raw);
+        QString cleaned;
+        QStringView effective = raw;
+        if (isCss) {
+            bool commentsOk = true;
+            cleaned = stripCssComments(raw, &commentsOk);
+            if (!commentsOk)
+                return true;
+            effective = cleaned;
+        }
+        const QString compact = compactLower(effective);
         if (compact.contains(QLatin1String("javascript:")) || compact.contains(QLatin1String("vbscript:")) ||
             compact.contains(QLatin1String("data:")) || compact.contains(QLatin1String("@import")) ||
             compact.contains(QLatin1String("expression(")) || compact.contains(QLatin1String("-moz-binding")) ||
-            compact.contains(QLatin1String("behavior:")))
+            compact.contains(QLatin1String("behavior:")) || compact.contains(QLatin1String("image-set(")) ||
+            compact.contains(QLatin1String("cross-fade(")) || compact.contains(QLatin1String("http:")) ||
+            compact.contains(QLatin1String("https:")) || compact.contains(QLatin1String("//")))
             return true;
         if (compact.contains(QLatin1String("url("))) {
             // Only allow internal fragment paint-server references like url(#grad1).
-            const QString rawStr = raw.toString();
+            const QString rawStr = effective.toString();
             auto it = cssUrlRe.globalMatch(rawStr);
             if (!it.hasNext())
                 return true;
@@ -347,7 +400,11 @@ bool EpubWriter::isSafeSvg(const QByteArray &svgBytes) {
     reader.setEntityExpansionLimit(0);
 #endif
     bool seenRoot = false;
-    bool inStyle = false;
+    int styleDepth = 0;
+    QString styleBuffer;
+    int useCount = 0;
+    QStringList ancestorIds;
+    QHash<QString, QSet<QString>> useGraph;
 
     while (!reader.atEnd()) {
         const auto token = reader.readNext();
@@ -364,14 +421,26 @@ bool EpubWriter::isSafeSvg(const QByteArray &svgBytes) {
             }
             if (blockedTags.contains(tag))
                 return false;
-            if (tag == QLatin1String("style"))
-                inStyle = true;
+            if (tag == QLatin1String("style")) {
+                if (styleDepth == 0)
+                    styleBuffer.clear();
+                ++styleDepth;
+            }
+            if (tag == QLatin1String("use")) {
+                if (++useCount > kMaxUseElements)
+                    return false;
+            }
 
             const auto attrs = reader.attributes();
+            QString elemId;
+            QString useTargetId;
             for (const QXmlStreamAttribute &attr : attrs) {
                 const QString local = attr.name().toString().toLower();
                 const QString qualified = attr.qualifiedName().toString().toLower();
                 const QString val = attr.value().toString().trimmed();
+
+                if (local == QLatin1String("id") || qualified == QLatin1String("xml:id"))
+                    elemId = val;
 
                 if (local.startsWith(QLatin1String("on")))
                     return false;
@@ -382,6 +451,11 @@ bool EpubWriter::isSafeSvg(const QByteArray &svgBytes) {
                     local == QLatin1String("poster") || local == QLatin1String("ping")) {
                     if (!val.isEmpty() && !safeFragmentRe.match(val).hasMatch())
                         return false;
+                    if (tag == QLatin1String("use") &&
+                        (local == QLatin1String("href") || qualified == QLatin1String("xlink:href")) &&
+                        val.startsWith(QLatin1Char('#'))) {
+                        useTargetId = val.mid(1);
+                    }
                 }
 
                 if (local == QLatin1String("style")) {
@@ -391,16 +465,63 @@ bool EpubWriter::isSafeSvg(const QByteArray &svgBytes) {
                     return false;
                 }
             }
+
+            ancestorIds.append(elemId);
+            if (tag == QLatin1String("use") && !useTargetId.isEmpty()) {
+                for (const QString &ancId : std::as_const(ancestorIds)) {
+                    if (!ancId.isEmpty())
+                        useGraph[ancId].insert(useTargetId);
+                }
+            }
         } else if (token == QXmlStreamReader::EndElement) {
-            if (reader.name().toString().compare(QLatin1String("style"), Qt::CaseInsensitive) == 0)
-                inStyle = false;
-        } else if (token == QXmlStreamReader::Characters && inStyle) {
-            if (hasDangerousCssOrUri(reader.text(), true))
+            if (!ancestorIds.isEmpty())
+                ancestorIds.removeLast();
+            if (reader.name().toString().compare(QLatin1String("style"), Qt::CaseInsensitive) == 0) {
+                if (styleDepth > 0) {
+                    --styleDepth;
+                    if (styleDepth == 0) {
+                        if (hasDangerousCssOrUri(styleBuffer, true))
+                            return false;
+                        styleBuffer.clear();
+                    }
+                }
+            }
+        } else if (token == QXmlStreamReader::Characters && styleDepth > 0) {
+            // Buffer all Characters and CDATA chunks across XML comments until </style>.
+            if (styleBuffer.size() + reader.text().size() > kMaxStyleBytes)
+                return false;
+            styleBuffer.append(reader.text());
+        }
+    }
+
+    if (!seenRoot || reader.hasError() || styleDepth != 0)
+        return false;
+
+    // Reject cyclic <use> references (direct self-loops and indirect multi-hop cycles).
+    if (!useGraph.isEmpty()) {
+        QHash<QString, int> color;  // 0 = unvisited, 1 = visiting, 2 = done
+        std::function<bool(const QString &)> hasCycle = [&](const QString &node) -> bool {
+            color[node] = 1;
+            const auto it = useGraph.constFind(node);
+            if (it != useGraph.cend()) {
+                for (const QString &next : *it) {
+                    const int c = color.value(next, 0);
+                    if (c == 1)
+                        return true;
+                    if (c == 0 && hasCycle(next))
+                        return true;
+                }
+            }
+            color[node] = 2;
+            return false;
+        };
+        for (auto it = useGraph.cbegin(); it != useGraph.cend(); ++it) {
+            if (color.value(it.key(), 0) == 0 && hasCycle(it.key()))
                 return false;
         }
     }
 
-    return seenRoot && !reader.hasError();
+    return true;
 }
 
 QByteArray EpubWriter::buildCoverSvg(const QString &title, const QString &author, const QString &siteName) {
@@ -503,12 +624,42 @@ bool EpubWriter::writeArticle(const QString &outputPath, const EpubArticle &arti
         return false;
     }
 
+    // Validate article.sourceUrl strictly as http:// or https:// so untrusted schemes
+    // (e.g. javascript:, file:) are never emitted into <dc:source> or <a href="...">.
+    QString sourceUrl;
+    {
+        const QUrl parsedSource(article.sourceUrl.trimmed());
+        const QString scheme = parsedSource.scheme().toLower();
+        if (parsedSource.isValid() && (scheme == QLatin1String("http") || scheme == QLatin1String("https")) &&
+            !parsedSource.host().trimmed().isEmpty()) {
+            sourceUrl = parsedSource.toString(QUrl::FullyEncoded);
+        }
+    }
+
     const QString title = article.title.simplified().isEmpty() ? QStringLiteral("Untitled Article") : article.title.simplified();
     const QString author = article.author.simplified();
-    const QString publisher = article.publisher.simplified().isEmpty() ? displayHost(article.sourceUrl) : article.publisher.simplified();
+    const QString publisher = article.publisher.simplified().isEmpty() ? displayHost(sourceUrl) : article.publisher.simplified();
     const QString language = article.language.simplified().isEmpty() ? QStringLiteral("en") : article.language.simplified();
-    const QString date = article.publishedDate.simplified();
-    const QString sourceUrl = article.sourceUrl.trimmed();
+    QString date = article.publishedDate.simplified();
+    if (!date.isEmpty()) {
+        static const QRegularExpression isoDateRe(
+            QStringLiteral(R"(^\d{4}(?:-\d{2}(?:-\d{2}(?:[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:?\d{2})?)?)?)?$)"));
+        if (!isoDateRe.match(date).hasMatch()) {
+            const QDateTime dt = QDateTime::fromString(date, Qt::ISODate);
+            if (dt.isValid()) {
+                date = dt.toUTC().toString(QStringLiteral("yyyy-MM-dd'T'HH:mm:ss'Z'"));
+            } else {
+                static const QRegularExpression ymdRe(QStringLiteral(R"(\b(\d{4}-\d{2}-\d{2})\b)"));
+                static const QRegularExpression yearRe(QStringLiteral(R"(\b((?:19|20)\d{2})\b)"));
+                if (const auto m = ymdRe.match(date); m.hasMatch())
+                    date = m.captured(1);
+                else if (const auto m = yearRe.match(date); m.hasMatch())
+                    date = m.captured(1);
+                else
+                    date.clear();
+            }
+        }
+    }
     const QString description = article.description.simplified();
     const QString identifier = article.identifier.trimmed().isEmpty()
                                    ? QStringLiteral("urn:uuid:") + QUuid::createUuid().toString(QUuid::WithoutBraces)
@@ -538,18 +689,28 @@ bool EpubWriter::writeArticle(const QString &outputPath, const EpubArticle &arti
         "  </rootfiles>\n"
         "</container>\n");
 
-    // Sanitize image assets and deduplicate archive paths.
+    // Sanitize image assets, reject reserved OEBPS package paths, and deduplicate archive paths.
+    static const QSet<QString> kReservedOebpsPaths{
+        QStringLiteral("content.opf"),
+        QStringLiteral("nav.xhtml"),
+        QStringLiteral("toc.ncx"),
+        QStringLiteral("style.css"),
+        QStringLiteral("cover.svg"),
+        QStringLiteral("article.xhtml"),
+    };
     QList<EpubImageAsset> cleanImages;
-    QStringList seenImagePaths;
+    QSet<QString> seenImagePaths;
     for (const EpubImageAsset &img : article.images) {
         const QString rel = sanitizeRelativePath(img.path);
-        if (rel.isEmpty() || img.data.isEmpty() || seenImagePaths.contains(rel))
+        const QString relLower = rel.toLower();
+        if (rel.isEmpty() || img.data.isEmpty() || kReservedOebpsPaths.contains(relLower) ||
+            seenImagePaths.contains(relLower))
             continue;
         const bool isSvg = img.mediaType.compare(QLatin1String("image/svg+xml"), Qt::CaseInsensitive) == 0 ||
-                           rel.endsWith(QLatin1String(".svg"), Qt::CaseInsensitive);
+                           relLower.endsWith(QLatin1String(".svg"));
         if (isSvg && !isSafeSvg(img.data))
             continue;
-        seenImagePaths.append(rel);
+        seenImagePaths.insert(relLower);
         EpubImageAsset copy = img;
         copy.path = rel;
         if (copy.mediaType.trimmed().isEmpty())
@@ -598,9 +759,10 @@ bool EpubWriter::writeArticle(const QString &outputPath, const EpubArticle &arti
 
     for (qsizetype i = 0; i < cleanImages.size(); ++i) {
         const EpubImageAsset &img = cleanImages[i];
+        const QString encodedHref = QString::fromLatin1(QUrl::toPercentEncoding(img.path, "/-._~"));
         opf += QStringLiteral("    <item id=\"img-%1\" href=\"%2\" media-type=\"%3\"/>\n")
                    .arg(i + 1)
-                   .arg(xmlEscape(img.path), xmlEscape(img.mediaType));
+                   .arg(xmlEscape(encodedHref), xmlEscape(img.mediaType));
     }
 
     opf += QStringLiteral(
