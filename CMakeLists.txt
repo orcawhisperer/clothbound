@@ -103,7 +103,7 @@ else()
     find_package(Qt6 REQUIRED COMPONENTS ${_qt6_components})
 endif()
 
-if(COMMAND qt_policy)
+if(TARGET Qt6::Qml AND COMMAND qt_policy)
     if(Qt6_VERSION VERSION_GREATER_EQUAL "6.5.0")
         qt_policy(SET QTP0001 NEW)
     endif()
