@@ -35,18 +35,18 @@ if [ $# -gt 0 ]; then
 fi
 
 # A novel (EPUB) and an academic paper (PDF) from the seeded library.
-BOOK="library.allBooks().find(b => /Ann Veronica/.test(b.title)) || library.allBooks().find(b => b.format === 'epub') || library.allBooks()[0]"
+R="readerLoader.loadedReader"
+BOOK="AppLibrary.allBooks().find(b => /Ann Veronica/.test(b.title)) || AppLibrary.allBooks().find(b => b.format === 'epub') || AppLibrary.allBooks()[0]"
 OPEN="const _b = ($BOOK); if (_b) win.openBook(_b.id)"
 # Past the cover and front matter, to a page of text.
-TEXT="readerLoader.item.goTo({chapter: 6, instant: true})"
+TEXT="if ($R) $R.goTo({chapter: 6, instant: true})"
 
-PDF_BOOK="library.allBooks().find(b => b.format === 'pdf') || library.allBooks()[0]"
+PDF_BOOK="AppLibrary.allBooks().find(b => b.format === 'pdf') || AppLibrary.allBooks()[0]"
 OPEN_PDF="const _p = ($PDF_BOOK); if (_p) win.openBook(_p.id)"
-PDF_PAGE="if (reader.format === 'pdf' && reader.chapterCount > 1) readerLoader.item.goTo({chapter: 1, instant: true})"
-PDF_SNIP="if (readerLoader.item && readerLoader.item.pdfSurface) readerLoader.item.pdfSurface.snipMode = true"
-PDF_SHELF="library.works.clearFilters(); library.works.formatFilter = 'pdf'"
-NARRATOR_OFFLINE="if (readerLoader.item && readerLoader.item.voicePanel) { readerLoader.item.voicePanel.switchSource('builtin'); if (typeof readerLoader.item.voicePanel.showOffline === 'function') readerLoader.item.voicePanel.showOffline(); }"
-R="readerLoader.item"
+PDF_PAGE="if ($R && AppReader.format === 'pdf' && AppReader.chapterCount > 1) $R.goTo({chapter: 1, instant: true})"
+PDF_SNIP="if ($R && $R.pdfSurface) $R.pdfSurface.snipMode = true"
+PDF_SHELF="AppLibrary.works.clearFilters(); AppLibrary.works.formatFilter = 'pdf'"
+NARRATOR_OFFLINE="if ($R) { $R.showVoices(true); if ($R.voicePanel && $R.voicePanel.loaded) $R.voicePanel.loaded.switchSource('builtin'); }"
 
 failed=0
 export CLOTHBOUND_SHOT_QUIET=1
@@ -77,10 +77,10 @@ for mode in dark light; do
         shoot_themed "$mode" "palette-$mode" "$@" -- --run "commandPalette.show()"
         shoot_themed "$mode" "settings-$mode" "$@" -- --run "win.showAiSettings()"
         shoot_themed "$mode" "settings-general-$mode" "$@" -- --run "settingsView.show('general')"
-        shoot_themed "$mode" "reader-$mode" "$@" -- --delay 2500 --step 2500 --run "$OPEN" --run "$TEXT" --run "$R.showChrome()"
-        shoot_themed "$mode" "companion-$mode" "$@" -- --delay 2500 --step 2500 --run "$OPEN" --run "$TEXT" --run "$R.showCompanion('ask')"
-        shoot_themed "$mode" "narrator-$mode" "$@" -- --delay 2500 --step 2500 --run "$OPEN" --run "$TEXT" --run "$R.showVoices()"
-        shoot_themed "$mode" "appearance-$mode" "$@" -- --delay 2500 --step 2500 --run "$OPEN" --run "$TEXT" --run "$R.showAppearance()"
+        shoot_themed "$mode" "reader-$mode" "$@" -- --delay 2500 --step 2500 --run "$OPEN" --run "$TEXT" --run "if ($R) $R.showChrome()"
+        shoot_themed "$mode" "companion-$mode" "$@" -- --delay 2500 --step 2500 --run "$OPEN" --run "$TEXT" --run "if ($R) $R.showCompanion('ask', false)"
+        shoot_themed "$mode" "narrator-$mode" "$@" -- --delay 2500 --step 2500 --run "$OPEN" --run "$TEXT" --run "if ($R) $R.showVoices(false)"
+        shoot_themed "$mode" "appearance-$mode" "$@" -- --delay 2500 --step 2500 --run "$OPEN" --run "$TEXT" --run "if ($R) $R.showAppearance()"
         shoot_themed "$mode" "help-$mode" "$@" -- --run "win.helpVisible = true"
     fi
 
@@ -90,14 +90,14 @@ for mode in dark light; do
         --setting "reading/theme=$read_theme" \
         --setting "reading/pdfCrop=true" \
         --setting "reading/pdfOriginalColors=false" \
-        "$@" -- --delay 2500 --step 2500 --run "$OPEN_PDF" --run "$PDF_PAGE" --run "$R.showChrome()"
+        "$@" -- --delay 2500 --step 2500 --run "$OPEN_PDF" --run "$PDF_PAGE" --run "if ($R) $R.showChrome()"
 
     # 2. PDF Snip region selector paired with docked Study Companion drawer.
     shoot_themed "$mode" "showcase-pdf-snip-companion-$mode" \
         --setting "reading/theme=$read_theme" \
         --setting "reading/pdfCrop=true" \
         --setting "reading/pdfOriginalColors=false" \
-        "$@" -- --delay 2500 --step 2500 --run "$OPEN_PDF" --run "$PDF_PAGE" --run "$R.showCompanion('ask')" --run "$PDF_SNIP"
+        "$@" -- --delay 2500 --step 2500 --run "$OPEN_PDF" --run "$PDF_PAGE" --run "if ($R) $R.showCompanion('ask', false)" --run "$PDF_SNIP"
 
     # 3. Papers & PDFs library shelf showcasing dark-styled PDF cover cards.
     shoot_themed "$mode" "showcase-library-pdf-$mode" \
@@ -105,7 +105,7 @@ for mode in dark light; do
 
     # 4. Narrator Offline/M4B drawer (built-in offline voices) & Listening/M4B export panel.
     shoot_themed "$mode" "showcase-narrator-m4b-$mode" \
-        "$@" -- --delay 2500 --step 2500 --run "$OPEN" --run "$TEXT" --run "$R.showVoices()" --run "$NARRATOR_OFFLINE"
+        "$@" -- --delay 2500 --step 2500 --run "$OPEN" --run "$TEXT" --run "$NARRATOR_OFFLINE"
     shoot_themed "$mode" "showcase-listening-m4b-$mode" \
         "$@" -- --run "settingsView.show('listening')"
 done

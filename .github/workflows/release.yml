@@ -189,11 +189,19 @@ jobs:
           trap 'rm -f "$keyfile"' EXIT
           printf '%s\n' "$MINISIGN_SECRET_KEY" > "$keyfile"
 
-          printf '%s\n' "${MINISIGN_PASSWORD:-}" | minisign -S \
-            -s "$keyfile" \
-            -m /tmp/release-files/SHA256SUMS \
-            -x /tmp/release-files/SHA256SUMS.minisig \
-            -t "clothbound ${GITHUB_REF_NAME}"
+          if [ -n "${MINISIGN_PASSWORD:-}" ]; then
+            printf '%s\n' "$MINISIGN_PASSWORD" | minisign -S \
+              -s "$keyfile" \
+              -m /tmp/release-files/SHA256SUMS \
+              -x /tmp/release-files/SHA256SUMS.minisig \
+              -t "clothbound ${GITHUB_REF_NAME}"
+          else
+            minisign -S \
+              -s "$keyfile" \
+              -m /tmp/release-files/SHA256SUMS \
+              -x /tmp/release-files/SHA256SUMS.minisig \
+              -t "clothbound ${GITHUB_REF_NAME}" </dev/null
+          fi
 
           # Emit raw 64-byte Ed25519 signature (over BLAKE2b-512(SHA256SUMS) for prehashed "ED"
           # or raw SHA256SUMS for legacy "Ed") alongside SHA256SUMS.minisig for OpenSSL fallback.
@@ -208,20 +216,27 @@ jobs:
           pathlib.Path("/tmp/release-files/SHA256SUMS.sig").write_bytes(raw[10:74])
           '
 
-          if [ -n "${MINISIGN_PUBLIC_KEY:-}" ]; then
+          verify_pubkey="${MINISIGN_PUBLIC_KEY:-RWRa7wCjUt40bl89RJ5/T3OjtVaa1mb6Fd32tcLxIH4aSbAdYCQ5viGo}"
+          if [ -n "$verify_pubkey" ]; then
             minisign -Vm /tmp/release-files/SHA256SUMS \
               -x /tmp/release-files/SHA256SUMS.minisig \
-              -P "$MINISIGN_PUBLIC_KEY"
+              -P "$verify_pubkey"
             pub_der=$(mktemp)
             b2_hash=$(mktemp)
             trap 'rm -f "$keyfile" "$pub_der" "$b2_hash"' EXIT
             (
               printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00'
-              printf '%s' "$MINISIGN_PUBLIC_KEY" | base64 -d | dd bs=1 skip=10 count=32 2>/dev/null
+              printf '%s' "$verify_pubkey" | base64 -d | dd bs=1 skip=10 count=32 2>/dev/null
             ) > "$pub_der"
-            openssl dgst -blake2b512 -binary -out "$b2_hash" /tmp/release-files/SHA256SUMS
-            openssl pkeyutl -verify -pubin -keyform DER -inkey "$pub_der" -rawin \
-              -in "$b2_hash" -sigfile /tmp/release-files/SHA256SUMS.sig
+            sig_alg=$(awk 'NR == 2 { gsub(/\r$/, ""); print; exit }' /tmp/release-files/SHA256SUMS.minisig | base64 -d | dd bs=1 count=2 2>/dev/null)
+            if [ "$sig_alg" = "ED" ]; then
+              openssl dgst -blake2b512 -binary -out "$b2_hash" /tmp/release-files/SHA256SUMS
+              openssl pkeyutl -verify -pubin -keyform DER -inkey "$pub_der" -rawin \
+                -in "$b2_hash" -sigfile /tmp/release-files/SHA256SUMS.sig
+            else
+              openssl pkeyutl -verify -pubin -keyform DER -inkey "$pub_der" -rawin \
+                -in /tmp/release-files/SHA256SUMS -sigfile /tmp/release-files/SHA256SUMS.sig
+            fi
           fi
           ls -lh /tmp/release-files/SHA256SUMS*
 

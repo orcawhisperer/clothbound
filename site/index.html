@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="Clothbound is a fast, local-first Qt6 EPUB and PDF reader for Linux &amp; Omarchy with OPDS catalogs, PDF Snip &amp; Peek, offline voices, Study Companion, and MCP.">
+<meta name="description" content="Clothbound is a fast, local-first Qt6 EPUB and PDF reader for Linux &amp; Omarchy with multi-provider Cloud &amp; local AI, Syncthing + KOReader sync, PDF Snip &amp; Peek, offline voices &amp; M4B export, and local MCP.">
 <meta name="robots" content="index,follow,max-image-preview:large">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#FAF8F4" media="(prefers-color-scheme: light)">
@@ -12,17 +12,17 @@
 <meta property="og:locale" content="en_US">
 <meta property="og:site_name" content="Clothbound">
 <meta property="og:title" content="Clothbound — Native EPUB &amp; PDF Reader for Linux &amp; Omarchy">
-<meta property="og:description" content="A calm, local-first Qt6 EPUB &amp; PDF reader for Linux and Omarchy with zero-flash spreads, save-from-URL articles, OPDS catalogs, Study Companion, PDF Snip &amp; Explain, and a built-in local MCP server.">
+<meta property="og:description" content="A calm, local-first Qt6 EPUB &amp; PDF reader for Linux, Flatpak, and Omarchy with C++ AOT QML speed, multi-provider Cloud &amp; local AI, Syncthing + KOReader sync, PDF Snip &amp; Explain, offline M4B export, and local MCP.">
 <meta property="og:url" content="https://clothbound.app/">
 <meta property="og:image" content="https://clothbound.app/og-card.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Clothbound v0.5.2 — Native Qt6 EPUB and PDF reader for Linux and Omarchy">
+<meta property="og:image:alt" content="Clothbound v0.6.0 — Native Qt6 EPUB and PDF reader for Linux and Omarchy">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Clothbound — Native EPUB &amp; PDF Reader for Linux &amp; Omarchy">
-<meta name="twitter:description" content="A calm, local-first Qt6 EPUB &amp; PDF reader for Linux and Omarchy with Study Companion, PDF Snip &amp; Explain, OPDS catalogs, natural read-aloud, and local MCP.">
+<meta name="twitter:description" content="A calm, local-first Qt6 EPUB &amp; PDF reader for Linux, Flatpak, and Omarchy with multi-provider Cloud &amp; local AI, Syncthing + KOReader sync, PDF Snip &amp; Explain, offline M4B export, and local MCP.">
 <meta name="twitter:image" content="https://clothbound.app/og-card.png">
-<meta name="twitter:image:alt" content="Clothbound v0.5.2 — Native Qt6 EPUB and PDF reader for Linux and Omarchy">
+<meta name="twitter:image:alt" content="Clothbound v0.6.0 — Native Qt6 EPUB and PDF reader for Linux and Omarchy">
 <link rel="canonical" href="https://clothbound.app/">
 <title>Clothbound — Native EPUB &amp; PDF Reader for Linux &amp; Omarchy</title>
 <link rel="icon" type="image/svg+xml" href="./favicon.svg">
@@ -33,15 +33,15 @@
   "@type": "SoftwareApplication",
   "name": "Clothbound",
   "headline": "Native EPUB & PDF Reader for Linux & Omarchy",
-  "description": "A calm, local-first Qt6 EPUB and PDF reader for Linux, Wayland, and Omarchy with zero-flash spreads, save-from-URL articles, OPDS 1.2/2.0 catalogs, PDF Snip & Explain, Quick-Look citation peek, offline neural voices with background Library playback, an adaptive Story & Study Companion, and a standalone WebEngine-free local MCP server.",
+  "description": "A calm, local-first Qt6 EPUB and PDF reader for Linux, Wayland, Flatpak, and Omarchy with real C++ AOT-compiled QML, multi-provider Cloud AI (OpenAI, Anthropic, Gemini, OpenRouter) alongside local Ollama/LM Studio, Syncthing/Nextcloud/Git & KOReader .sdr portable sync, non-destructive metadata/cover editing, offline narration pre-download & M4B audiobook export, PDF Snip & Explain, IVF-Q8 SIMD semantic search, Ed25519-signed releases, and a standalone WebEngine-free local MCP server.",
   "url": "https://clothbound.app/",
-  "downloadUrl": "https://github.com/orcawhisperer/clothbound/releases/tag/v0.5.2",
+  "downloadUrl": "https://github.com/orcawhisperer/clothbound/releases/tag/v0.6.0",
   "installUrl": "https://clothbound.app/#install",
   "codeRepository": "https://github.com/orcawhisperer/clothbound",
   "license": "https://www.gnu.org/licenses/gpl-3.0.html",
-  "softwareVersion": "0.5.2",
+  "softwareVersion": "0.6.0",
   "applicationCategory": "UtilitiesApplication",
-  "operatingSystem": "Linux, Arch Linux, Omarchy, Wayland",
+  "operatingSystem": "Linux, Arch Linux, Omarchy, Flatpak, Wayland",
   "image": "https://clothbound.app/og-card.png",
   "screenshot": "https://clothbound.app/og-card.png",
   "offers": {
@@ -50,13 +50,13 @@
     "priceCurrency": "USD"
   },
   "featureList": [
-    "Zero-flash EPUB spreads and theme-recolored academic PDF reading with viewport tiling and cursor-focal zoom",
-    "Live Omarchy theme, 50 interface languages, and Hyprland corner rounding sync (Rounded / Sharp overrides)",
-    "Add from URL offline article archival and cached OPDS 1.2/2.0 catalog browsing",
-    "PDF Preset View Modes (Fit page, Fit width, Actual), Visual Snip & Explain, and Quick-Look citation peek",
-    "Offline neural read-aloud voices (Kokoro, Pocket TTS, Piper), continuous Library mini-player, and M4B audiobook export",
-    "Adaptive Story & Study Companion with GPU-lockstep docking, Smart Scope, and offline LaTeX math",
-    "Standalone WebEngine-free read-only local stdio MCP server (clothbound-mcp)"
+    "Real C++ AOT-compiled Qt6/QML interface, zero-flash EPUB spreads, dark-styled PDF covers, and theme-recolored academic PDF reading with viewport tiling and cursor-focal zoom",
+    "Multi-provider Cloud AI (OpenAI, Anthropic, Gemini, OpenRouter) alongside local Ollama, LM Studio, llama.cpp, and vLLM for Study Companion and PDF Visual Snip & Explain",
+    "Portable folder sync & backup (Syncthing, Nextcloud, Git) with tombstone merges and opt-in KOReader .sdr sidecar bridge",
+    "Non-destructive inline metadata & custom cover editing, clothbound://add browser capture with confirmation dialog, Labs quarantine, and cached OPDS 1.2/2.0 catalogs",
+    "Offline neural read-aloud voices (Kokoro, Pocket TTS, Piper), narration pre-download, M4B audiobook export, and continuous Library mini-player",
+    "Flatpak XDG Secret & SaveFile/Folder portals (Obsidian .md, Readwise .csv, .m4b), Ed25519-signed SHA256SUMS releases, WebChannel isolation, and SSRF UrlGuard",
+    "int8 IVF-Q8 SIMD semantic search (1.25 ms across 18k passages), standalone WebEngine-free local stdio MCP server (clothbound-mcp), and 50 languages with RTL polish"
   ]
 }
 </script>
@@ -2481,10 +2481,10 @@ kbd {
     <div class="hero-copy">
       <div class="eyebrow">
         <span class="eyebrow-dot" aria-hidden="true"></span>
-        <span>v0.5.2 · Native Qt6 · Linux, Flatpak &amp; Omarchy · Local-First</span>
+        <span>v0.6.0 · Native Qt6 AOT · Linux, Flatpak &amp; Omarchy · Local-First</span>
       </div>
       <h1>Read deeply. Think clearly.</h1>
-      <p class="hero-sub">A calm, fast EPUB and PDF reader for Linux — zero-flash page turns, smart PDF fit presets, save-from-URL articles &amp; OPDS catalogs, natural read-aloud, an adaptive Study Companion, and a built-in local MCP server.</p>
+      <p class="hero-sub">A calm, C++ AOT-compiled EPUB and PDF reader for Linux — zero-flash spreads, multi-provider Cloud &amp; local AI, Syncthing + KOReader sync, offline narration pre-download &amp; M4B export, PDF Snip &amp; Explain, and a standalone local MCP server.</p>
       <div class="hero-ctas">
         <a class="btn btn-primary" id="heroInstallCta" href="#install">Install for Linux</a>
         <a class="btn btn-secondary" href="../docs/clothbound-prototype.html">Explore Interactive Prototype</a>
@@ -2709,7 +2709,7 @@ kbd {
             <aside class="demo-comp-side" aria-label="Snip vision analysis">
               <div class="demo-comp-head">
                 <strong style="font-size:12.5px">Snip &amp; Explain</strong>
-                <button type="button" class="vision-pill-btn is-local" id="demoVisionToggle" title="Switch between local Ollama VLM and Gemini Vision">
+                <button type="button" class="vision-pill-btn is-local" id="demoVisionToggle" title="Switch between local Ollama VLMs and OpenAI, Anthropic, Gemini, or OpenRouter Vision">
                   <span class="status-dot local" id="demoVisionDot" aria-hidden="true"></span>
                   <span id="demoVisionLabel">Ollama · Qwen2.5-VL</span>
                 </button>
@@ -2809,28 +2809,28 @@ kbd {
     <div class="chapter-grid reveal">
       <div class="chapter-copy">
         <div class="chapter-kicker-label"><span>01</span> Craft First</div>
-        <h2>Paper stillness.<br>Native Qt6 speed.</h2>
-        <p>Every surface is tuned for long, uninterrupted reading. Pages turn cleanly without white flashes or layout stutter, controls step out of the way, and your window adapts live to your Omarchy desktop palette and corner rounding.</p>
+        <h2>Paper stillness.<br>Native C++ AOT speed.</h2>
+        <p>Every surface is ahead-of-time compiled to native C++ (<code class="mono" style="font-size:13.5px">ClothboundCore</code>) and tuned for long, uninterrupted Linux reading. Pages turn without flashes or layout stutter, books stay untouched on disk, and your window adapts live to Omarchy palettes, XDG Desktop Portals, and corner rounding.</p>
         <ul class="spec-list">
           <li>
             <span class="spec-bullet" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2.5 6.5L5 9l4.5-6"/></svg></span>
-            <span><strong>Zero-flash double-buffered spreads</strong> — crisp EPUB columns and theme-recolored PDF pages with smooth directional glides.</span>
+            <span><strong>Zero-flash spreads &amp; non-destructive library craft</strong> — edit title, author, series, and custom covers inline without modifying your files, alongside dark-styled PDF cover cards and tactile hardcover page-turn sound.</span>
           </li>
           <li>
             <span class="spec-bullet" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2.5 6.5L5 9l4.5-6"/></svg></span>
-            <span><strong>Tactile hardcover page-turn sound</strong> — mastered Public Domain paper flip with an instant <code class="mono" style="font-size:12.5px">Aa</code> toggle that auto-mutes while listening.</span>
+            <span><strong>Offline narration pre-download &amp; M4B audiobook export</strong> — cache chapters or full books from the <code class="mono" style="font-size:12.5px">V</code> Narrator drawer or <code class="mono" style="font-size:12.5px">clothbound export-m4b</code>, with a 44px floating pill, Library mini-player, and Labs quarantine for experimental audio.</span>
           </li>
           <li>
             <span class="spec-bullet" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2.5 6.5L5 9l4.5-6"/></svg></span>
-            <span><strong>Adaptive 44px floating narration pill &amp; Library mini-player</strong> — expands smoothly for scrubbing, speed, and sleep timer, and keeps playing seamlessly when you browse back to your Library.</span>
+            <span><strong>Browser capture (<code class="mono" style="font-size:12.5px">clothbound://add</code>) &amp; OPDS catalogs</strong> — clip web articles or arXiv papers with an explicit confirmation dialog (<code class="mono" style="font-size:12.5px">Ctrl+Shift+U</code>), protected by IP-pinned SSRF <code class="mono" style="font-size:12.5px">UrlGuard</code>, plus cached OPDS 1.2/2.0 catalogs.</span>
           </li>
           <li>
             <span class="spec-bullet" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2.5 6.5L5 9l4.5-6"/></svg></span>
-            <span><strong>Online-to-offline reading &amp; OPDS catalogs</strong> — paste any web article, arXiv / alphaXiv paper, or direct EPUB/PDF URL (<code class="mono" style="font-size:12.5px">Ctrl+Shift+U</code>) and browse Standard Ebooks, Unglue.it, Open Library, or your own OPDS servers offline.</span>
+            <span><strong>Portable Sync &amp; KOReader <code class="mono" style="font-size:12.5px">.sdr</code> bridge</strong> — sync progress, highlights, and notes across Linux machines via Syncthing, Nextcloud, or Git with tombstone merges and mirrored Markdown, plus opt-in KOReader sidecar sync.</span>
           </li>
           <li>
             <span class="spec-bullet" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2.5 6.5L5 9l4.5-6"/></svg></span>
-            <span><strong>Live desktop matching, Rounded / Sharp corners &amp; 50 languages</strong> — follows Omarchy themes and Hyprland rounding automatically (or override in Settings) across 50 interface languages.</span>
+            <span><strong>Linux Desktop Portals, Rounded / Sharp corners &amp; 50 languages</strong> — live Omarchy &amp; XDG light/dark matching, Flatpak Secret &amp; SaveFile/Folder portals, and 50 fully translated languages with RTL polish.</span>
           </li>
         </ul>
       </div>
@@ -2901,11 +2901,11 @@ kbd {
           </div>
 
           <div class="craft-chips">
-            <span class="meta-chip">Zero-flash double buffer</span>
-            <span class="meta-chip">PDF Fit presets (0 / W / 1)</span>
-            <span class="meta-chip">Add from URL &amp; OPDS</span>
-            <span class="meta-chip">M4B audiobook export</span>
-            <span class="meta-chip">Ctrl+K Command Palette</span>
+            <span class="meta-chip">C++ AOT QML</span>
+            <span class="meta-chip">Dark PDF covers</span>
+            <span class="meta-chip">Inline metadata &amp; covers</span>
+            <span class="meta-chip">Offline pre-download &amp; M4B</span>
+            <span class="meta-chip">Syncthing &amp; KOReader sync</span>
           </div>
         </div>
       </div>
@@ -2920,19 +2920,19 @@ kbd {
       <div class="chapter-copy">
         <div class="chapter-kicker-label"><span>02</span> Adaptive Companion</div>
         <h2>Quiet intelligence that knows what you’re reading.</h2>
-        <p>Open a novel and Clothbound stays strictly spoiler-free. Open a textbook or research paper and the same <code class="mono" style="font-size:13px">C</code> drawer shifts seamlessly into Study mode — with structured briefs, tracked mathematical notation, offline LaTeX math, and shelf-wide synthesis.</p>
+        <p>Open a novel and Clothbound stays strictly spoiler-free. Open a textbook or research paper and the same <code class="mono" style="font-size:13px">C</code> drawer shifts seamlessly into Study mode — powered by local <strong>Ollama / llama.cpp / LM Studio</strong> or your own <strong>OpenAI, Anthropic, Gemini, or OpenRouter</strong> API key, with offline LaTeX math and <code class="mono" style="font-size:13px">int8</code> IVF-Q8 shelf synthesis.</p>
         <ul class="spec-list">
           <li>
             <span class="spec-bullet" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2.5 6.5L5 9l4.5-6"/></svg></span>
-            <span><strong>Story Mode for novels</strong> — spoiler-free <em>Previously…</em> recaps and <em>Who’s Who</em> character profiles capped strictly at your current page.</span>
+            <span><strong>Multi-Provider Cloud &amp; Local AI</strong> — connect <strong>OpenAI, Anthropic, Gemini, or OpenRouter</strong> (keys sealed in your Linux keyring / Flatpak XDG Secret Portal) or run 100% offline on Ollama, llama.cpp, LM Studio, and vLLM.</span>
           </li>
           <li>
             <span class="spec-bullet" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2.5 6.5L5 9l4.5-6"/></svg></span>
-            <span><strong>Study Mode for textbooks &amp; papers</strong> — whole-document <em>Brief</em>, tracked <em>Glossary &amp; Notation</em> with first-definition jumps, and offline LaTeX equations.</span>
+            <span><strong>Story Mode &amp; Study Mode</strong> — spoiler-free <em>Previously…</em> recaps and <em>Who’s Who</em> for novels; structured <em>Brief</em>, tracked <em>Glossary &amp; Notation</em>, and offline LaTeX equations for textbooks &amp; papers.</span>
           </li>
           <li>
             <span class="spec-bullet" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2.5 6.5L5 9l4.5-6"/></svg></span>
-            <span><strong>Cross-book “This Shelf” scope &amp; Listen aloud</strong> — synthesize claims across an entire collection and hear any companion reply read aloud with one click.</span>
+            <span><strong>IVF-Q8 “This Shelf” scope &amp; Listen aloud</strong> — <code class="mono" style="font-size:12.5px">1.25 ms</code> SIMD semantic retrieval across 18,000 passages synthesizes claims across an entire collection, with 1-click reply read-aloud.</span>
           </li>
         </ul>
       </div>
@@ -2986,11 +2986,11 @@ kbd {
       <div class="chapter-copy">
         <div class="chapter-kicker-label"><span>03</span> Research PDFs</div>
         <h2>Equations, figures, and citations — without losing your place.</h2>
-        <p>Academic PDFs shouldn’t force constant jumping between pages and reference lists. Clothbound pairs visual region snipping with Quick-Look peeks and automatic bibliographic detection, running on Gemini or local Ollama vision models.</p>
+        <p>Academic PDFs shouldn’t force constant jumping between pages and reference lists. Clothbound pairs visual region snipping with Quick-Look peeks and automatic bibliographic detection, running on OpenAI, Anthropic, Gemini, OpenRouter, or local Ollama vision models.</p>
         <ul class="spec-list">
           <li>
             <span class="spec-bullet" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2.5 6.5L5 9l4.5-6"/></svg></span>
-            <span><strong>Visual Snip &amp; Explain (<code class="mono" style="font-size:12.5px">X</code>)</strong> — drag over any equation, chart, or table to explain, copy LaTeX, or extract tables via Gemini or local Ollama VLMs (<strong>Gemma 3</strong> / <strong>Qwen2.5-VL</strong>).</span>
+            <span><strong>Visual Snip &amp; Explain (<code class="mono" style="font-size:12.5px">X</code>)</strong> — drag over any equation, chart, or table to explain, copy LaTeX, or extract tables via <strong>OpenAI, Anthropic, Gemini, OpenRouter</strong>, or local Ollama VLMs (<strong>Gemma 3</strong> / <strong>Qwen2.5-VL</strong>).</span>
           </li>
           <li>
             <span class="spec-bullet" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2.5 6.5L5 9l4.5-6"/></svg></span>
@@ -3033,9 +3033,11 @@ kbd {
             <div class="vlm-strip">
               <span>Snip (<kbd>X</kbd>) Vision Routing</span>
               <div style="display:flex;gap:6px;flex-wrap:wrap">
-                <span class="meta-chip" style="height:24px;font-size:11px">Gemini Vision</span>
-                <span class="meta-chip" style="height:24px;font-size:11px">Ollama · Gemma 3</span>
-                <span class="meta-chip" style="height:24px;font-size:11px">Qwen2.5-VL</span>
+                <span class="meta-chip" style="height:24px;font-size:11px">OpenAI</span>
+                <span class="meta-chip" style="height:24px;font-size:11px">Anthropic</span>
+                <span class="meta-chip" style="height:24px;font-size:11px">Gemini</span>
+                <span class="meta-chip" style="height:24px;font-size:11px">OpenRouter</span>
+                <span class="meta-chip" style="height:24px;font-size:11px">Ollama VLMs</span>
               </div>
             </div>
           </div>
@@ -3052,7 +3054,7 @@ kbd {
       <div class="chapter-copy">
         <div class="chapter-kicker-label"><span>04</span> Local MCP Server</div>
         <h2>A private knowledge hub for your coding &amp; research agents.</h2>
-        <p>Point <strong>Antigravity</strong>, <strong>Claude Code</strong>, <strong>Cursor</strong>, or <strong>Codex</strong> directly at standalone WebEngine-free <code class="mono" style="font-size:13.5px">clothbound-mcp</code> (~31 ms startup). Your agents can search passages, inspect book outlines, read verbatim pages, and quote your margin notes over pure local stdio — with zero open ports and zero cloud uploads.</p>
+        <p>Point <strong>Antigravity</strong>, <strong>Claude Code</strong>, <strong>Cursor</strong>, or <strong>Codex</strong> directly at standalone WebEngine-free <code class="mono" style="font-size:13.5px">clothbound-mcp</code> (~31 ms startup). Backed by <code class="mono" style="font-size:13px">int8</code> IVF-Q8 SIMD search (<code class="mono" style="font-size:13px">1.25 ms</code> across 18k passages), your agents can search passages, inspect book outlines, read verbatim pages, and quote margin notes over pure local stdio — with zero open ports and zero cloud uploads.</p>
         <div class="mcp-tools-grid" aria-label="Six read-only MCP tools">
           <div class="mcp-tool-card">
             <code>list_books</code>
@@ -3064,7 +3066,7 @@ kbd {
           </div>
           <div class="mcp-tool-card">
             <code>search_passages</code>
-            <span>Hybrid semantic + BM25 cited passage retrieval.</span>
+            <span>IVF-Q8 SIMD semantic + BM25 cited passage retrieval.</span>
           </div>
           <div class="mcp-tool-card">
             <code>get_book_outline</code>
@@ -3136,40 +3138,40 @@ kbd {
         <div class="trust-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>
         </div>
-        <h3>Local Neural Voices</h3>
-        <p>Free, private narration synthesized right on your machine with Kokoro, Pocket TTS, and Piper across 42 languages.</p>
+        <h3>Offline Voices &amp; M4B Export</h3>
+        <p>Free, private narration synthesized on your machine with Kokoro, Pocket TTS, and Piper across 42 languages — with chapter/book pre-download and M4B export (<code class="mono" style="font-size:12.5px">V</code> drawer or <code class="mono" style="font-size:12.5px">clothbound export-m4b</code>).</p>
       </article>
 
       <article class="trust-card">
         <div class="trust-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
         </div>
-        <h3>Ollama &amp; LM Studio</h3>
-        <p>Automatically detects Ollama, LM Studio, llama.cpp, and vLLM for private Study Companion and vision snipping.</p>
+        <h3>Local &amp; Multi-Provider Cloud AI</h3>
+        <p>Auto-detects Ollama, LM Studio, llama.cpp, and vLLM, or connects OpenAI, Anthropic, Gemini, and OpenRouter with keys isolated in your system keyring or Flatpak XDG Secret Portal.</p>
       </article>
 
       <article class="trust-card">
         <div class="trust-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
         </div>
-        <h3>Hard Monthly Budget Cap (down to $0)</h3>
-        <p>Bring your own API key if you want cloud voices or vision, with upfront cost previews and a configurable monthly ceiling down to $0 strict mode.</p>
+        <h3>Hard Budget Cap &amp; Labs Quarantine</h3>
+        <p>Bring your own API key with upfront cost previews and a hard monthly ceiling down to $0 strict mode, while experimental audio features stay safely quarantined in Settings › Labs.</p>
       </article>
 
       <article class="trust-card">
         <div class="trust-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M4.93 4.93l14.14 14.14"/></svg>
         </div>
-        <h3>Zero Telemetry</h3>
-        <p>No accounts, no trackers, no background sync. Annotations stay in local SQLite and export cleanly to Obsidian Markdown.</p>
+        <h3>Portable Sync &amp; Zero Telemetry</h3>
+        <p>No accounts or cloud lock-in. Sync via Syncthing, Nextcloud, or Git JSON + Markdown with tombstone merges, opt-in KOReader <code class="mono" style="font-size:12.5px">.sdr</code> sync, and Flatpak SaveFile export to Obsidian <code class="mono" style="font-size:12.5px">.md</code> &amp; Readwise <code class="mono" style="font-size:12.5px">.csv</code>.</p>
       </article>
 
       <article class="trust-card">
         <div class="trust-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
         </div>
-        <h3>GPL-3.0 &amp; OFL-1.1 Open Source</h3>
-        <p>Transparent Qt6/C++ source code under GPL-3.0-or-later, shipping bundled Literata and Inter fonts under SIL OFL-1.1.</p>
+        <h3>Ed25519 Signed &amp; Hardened GPL-3.0</h3>
+        <p>Transparent Qt6/C++ source under GPL-3.0-or-later (OFL-1.1 fonts), Ed25519-signed <code class="mono" style="font-size:12.5px">SHA256SUMS</code> (<code class="mono" style="font-size:12.5px">minisign</code> + OpenSSL fallback), WebChannel surface isolation, and SSRF <code class="mono" style="font-size:12.5px">UrlGuard</code>.</p>
       </article>
     </div>
   </div>
@@ -3205,12 +3207,12 @@ kbd {
           <div class="install-step">
             <span class="install-step-num" id="installStepLabel">Step 01 · Flathub / Flatpak (Ubuntu · Fedora · Debian · Mint · SteamOS)</span>
           </div>
-          <h3 id="installStepTitle">Install v0.5.2 via Flatpak (app.clothbound.Reader)</h3>
-          <p class="install-note" id="installStepNote">Universal sandboxed Linux bundle with Qt 6, WebEngine, PDF, and live desktop light/dark portal support built in (<a href="https://github.com/orcawhisperer/clothbound/tree/master/flatpak" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">Flatpak guide</a> · <a href="https://github.com/orcawhisperer/clothbound/releases/download/v0.5.2/SHA256SUMS" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">SHA256SUMS</a>). Adds Flathub and the Qt 6.10 runtime automatically if needed.</p>
+          <h3 id="installStepTitle">Install v0.6.0 via Flatpak (app.clothbound.Reader)</h3>
+          <p class="install-note" id="installStepNote">Universal sandboxed Linux bundle with Qt 6, WebEngine, PDF, XDG Secret &amp; SaveFile portals, and live desktop light/dark portal support built in (<a href="https://github.com/orcawhisperer/clothbound/tree/master/flatpak" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">Flatpak guide</a> · <a href="https://github.com/orcawhisperer/clothbound/releases/download/v0.6.0/SHA256SUMS" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">SHA256SUMS</a> · Ed25519 signed). Adds Flathub and the Qt 6.10 runtime automatically if needed.</p>
         </div>
         <div class="cmd-bar" id="installCmdBar">
-          <code><span class="cmd-prompt">$</span><span id="installCmdCode">flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo &amp;&amp; flatpak install --user -y flathub org.kde.Platform//6.10 &amp;&amp; curl -LO https://github.com/orcawhisperer/clothbound/releases/download/v0.5.2/clothbound-0.5.2-x86_64.flatpak &amp;&amp; flatpak install --user -y ./clothbound-0.5.2-x86_64.flatpak</span></code>
-          <button type="button" class="copy-btn" id="installCopyBtn" data-copy-text="flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo && flatpak install --user -y flathub org.kde.Platform//6.10 && curl -LO https://github.com/orcawhisperer/clothbound/releases/download/v0.5.2/clothbound-0.5.2-x86_64.flatpak && flatpak install --user -y ./clothbound-0.5.2-x86_64.flatpak">Copy</button>
+          <code><span class="cmd-prompt">$</span><span id="installCmdCode">flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo &amp;&amp; flatpak install --user -y flathub org.kde.Platform//6.10 &amp;&amp; curl -LO https://github.com/orcawhisperer/clothbound/releases/download/v0.6.0/clothbound-0.6.0-x86_64.flatpak &amp;&amp; flatpak install --user -y ./clothbound-0.6.0-x86_64.flatpak</span></code>
+          <button type="button" class="copy-btn" id="installCopyBtn" data-copy-text="flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo && flatpak install --user -y flathub org.kde.Platform//6.10 && curl -LO https://github.com/orcawhisperer/clothbound/releases/download/v0.6.0/clothbound-0.6.0-x86_64.flatpak && flatpak install --user -y ./clothbound-0.6.0-x86_64.flatpak">Copy</button>
         </div>
       </div>
 
@@ -3234,7 +3236,7 @@ kbd {
             <span class="install-step-num">Step 03 · Headless CLI &amp; Local MCP</span>
           </div>
           <h3>Search offline &amp; connect AI agents</h3>
-          <p class="install-note">Query your SQLite FTS5 index headless or launch the read-only stdio MCP server (<code>clothbound-mcp</code>, ~31 ms startup) for Antigravity, Claude Code, Cursor, and Codex. On Flatpak, run <code>flatpak run --command=clothbound-mcp app.clothbound.Reader</code>.</p>
+          <p class="install-note">Query your SQLite FTS5 &amp; IVF-Q8 index headless, run portable <code>clothbound sync</code> or <code>clothbound export-m4b</code>, or launch the read-only stdio MCP server (<code>clothbound-mcp</code>, ~31 ms startup) for Antigravity, Claude Code, Cursor, and Codex. On Flatpak, run <code>flatpak run --command=clothbound-mcp app.clothbound.Reader</code>.</p>
         </div>
         <div class="cmd-bar">
           <code><span class="cmd-prompt">$</span>clothbound-mcp search "attention" --json</code>
@@ -3613,7 +3615,10 @@ kbd {
   var visionModes = [
     { label: "Ollama · Qwen2.5-VL", local: true },
     { label: "Ollama · Gemma 3", local: true },
-    { label: "Gemini 2.5 Flash", local: false }
+    { label: "OpenAI · GPT-4.1", local: false },
+    { label: "Anthropic · Claude", local: false },
+    { label: "Gemini 2.5 Flash", local: false },
+    { label: "OpenRouter · Vision", local: false }
   ];
   var visionIdx = 0;
   if (visionBtn && visionDot && visionLbl) {
@@ -3832,14 +3837,14 @@ kbd {
   var installProfiles = {
     flatpak: {
       label: "Step 01 · Flathub / Flatpak (Ubuntu · Fedora · Debian · Mint · SteamOS)",
-      title: "Install v0.5.2 via Flatpak (app.clothbound.Reader)",
-      noteHtml: 'Universal sandboxed Linux bundle with Qt 6, WebEngine, PDF, and live desktop light/dark portal support built in (<a href="https://github.com/orcawhisperer/clothbound/tree/master/flatpak" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">Flatpak guide</a> · <a href="https://github.com/orcawhisperer/clothbound/releases/download/v0.5.2/SHA256SUMS" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">SHA256SUMS</a>). Adds Flathub and the Qt 6.10 runtime automatically if needed.',
-      cmd: "flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo && flatpak install --user -y flathub org.kde.Platform//6.10 && curl -LO https://github.com/orcawhisperer/clothbound/releases/download/v0.5.2/clothbound-0.5.2-x86_64.flatpak && flatpak install --user -y ./clothbound-0.5.2-x86_64.flatpak"
+      title: "Install v0.6.0 via Flatpak (app.clothbound.Reader)",
+      noteHtml: 'Universal sandboxed Linux bundle with Qt 6, WebEngine, PDF, XDG Secret &amp; SaveFile portals, and live desktop light/dark portal support built in (<a href="https://github.com/orcawhisperer/clothbound/tree/master/flatpak" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">Flatpak guide</a> · <a href="https://github.com/orcawhisperer/clothbound/releases/download/v0.6.0/SHA256SUMS" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">SHA256SUMS</a> · Ed25519 signed). Adds Flathub and the Qt 6.10 runtime automatically if needed.',
+      cmd: "flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo && flatpak install --user -y flathub org.kde.Platform//6.10 && curl -LO https://github.com/orcawhisperer/clothbound/releases/download/v0.6.0/clothbound-0.6.0-x86_64.flatpak && flatpak install --user -y ./clothbound-0.6.0-x86_64.flatpak"
     },
     arch: {
       label: "Step 01 · Arch Linux / Omarchy (AUR · x86_64 & aarch64)",
-      title: "Install from AUR or verified release package",
-      noteHtml: 'Install via your AUR helper (<code>yay -S clothbound</code> or <code>paru -S clothbound</code>), or download the prebuilt <code>x86_64</code> <a href="https://github.com/orcawhisperer/clothbound/releases/tag/v0.5.2" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">release package</a> verified against <a href="https://github.com/orcawhisperer/clothbound/releases/download/v0.5.2/SHA256SUMS" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">SHA256SUMS</a>.',
+      title: "Install from AUR or Ed25519-verified release package",
+      noteHtml: 'Install via your AUR helper (<code>yay -S clothbound</code> or <code>paru -S clothbound</code>), or download the prebuilt <code>x86_64</code> <a href="https://github.com/orcawhisperer/clothbound/releases/tag/v0.6.0" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">release package</a> verified against Ed25519-signed <a href="https://github.com/orcawhisperer/clothbound/releases/download/v0.6.0/SHA256SUMS" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">SHA256SUMS</a>.',
       cmd: "yay -S clothbound"
     },
     script: {

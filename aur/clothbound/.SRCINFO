@@ -1,11 +1,11 @@
 pkgbase = clothbound
 	pkgdesc = A calm, local-first EPUB and PDF reader with read-aloud, Study Companion, PDF Snip & Explain, and local MCP
-	pkgver = 0.5.2
+	pkgver = 0.6.0
 	pkgrel = 1
 	url = https://clothbound.app
 	arch = x86_64
 	arch = aarch64
-	license = MIT
+	license = GPL-3.0-or-later
 	license = OFL-1.1
 	makedepends = cmake
 	makedepends = ninja
@@ -27,7 +27,7 @@ pkgbase = clothbound
 	optdepends = llama.cpp: run text, embedding and voice models on this computer
 	options = !debug
 	options = !lto
-	source = clothbound-0.5.2.tar.gz::https://github.com/orcawhisperer/clothbound/archive/refs/tags/v0.5.2.tar.gz
-	sha256sums = 629cc9d714b61163bfaaae8bf469c5f4142a1942f0c54b05891b09a28b2b7eb0
+	source = clothbound-0.6.0.tar.gz::https://github.com/orcawhisperer/clothbound/archive/refs/tags/v0.6.0.tar.gz
+	sha256sums = SKIP
 
 pkgname = clothbound

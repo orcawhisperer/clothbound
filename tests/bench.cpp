@@ -12,6 +12,8 @@
 #include "library/libraryindex.h"
 #include "library/librarymodel.h"
 #include "library/marks.h"
+#include "library/syncbridge.h"
+#include "online/articleextractor.h"
 #include "testbooks.h"
 
 #include <QBuffer>
@@ -25,6 +27,7 @@
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QImage>
+#include <QPair>
 #include <QPainter>
 #include <QPdfWriter>
 #include <QSet>
@@ -32,6 +35,7 @@
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QTemporaryDir>
+#include <QUrl>
 #include <QUuid>
 #include <algorithm>
 #include <cmath>
@@ -39,6 +43,7 @@
 #include <cstring>
 #include <memory>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -1204,6 +1209,512 @@ void benchLibraryIndexScale(const QString &dir) {
     }
 }
 
+void benchPassageIndexIvf18k(const QString &dir) {
+    const QString dbPath = dir + QStringLiteral("/passage_ivf_18k.sqlite");
+    const QString model = QStringLiteral("local/nomic-embed-text");
+    constexpr int numBooks = 360;
+    constexpr int passagesPerBook = 50;  // 360 * 50 = 18,000 > kIvfThreshold (16,384)
+    constexpr int totalRows = numBooks * passagesPerBook;
+    static_assert(totalRows > PassageIndex::kIvfThreshold);
+    constexpr int dim = 768;
+    constexpr int numTopics = 80;
+    constexpr int topK = 10;
+    constexpr int warmQueries = 12;
+
+    auto randomUnit = [](std::mt19937 &rng) {
+        std::normal_distribution<float> dist(0.0f, 1.0f);
+        QList<float> v(dim);
+        double normSq = 0.0;
+        for (int i = 0; i < dim; ++i) {
+            const float x = dist(rng);
+            v[i] = x;
+            normSq += double(x) * double(x);
+        }
+        const float inv = normSq > 0.0 ? float(1.0 / std::sqrt(normSq)) : 1.0f;
+        for (int i = 0; i < dim; ++i)
+            v[i] *= inv;
+        return v;
+    };
+
+    auto mixUnit = [](const QList<float> &anchor, const QList<float> &noise, float alpha) {
+        const float beta = std::sqrt(std::max(0.0f, 1.0f - alpha * alpha));
+        QList<float> out(dim);
+        double normSq = 0.0;
+        for (int i = 0; i < dim; ++i) {
+            const float x = alpha * anchor[i] + beta * noise[i];
+            out[i] = x;
+            normSq += double(x) * double(x);
+        }
+        const float inv = normSq > 0.0 ? float(1.0 / std::sqrt(normSq)) : 1.0f;
+        for (int i = 0; i < dim; ++i)
+            out[i] *= inv;
+        return out;
+    };
+
+    std::mt19937 rng(0x06001800u);
+    QList<QList<float>> topics;
+    topics.reserve(numTopics);
+    for (int t = 0; t < numTopics; ++t)
+        topics.append(randomUnit(rng));
+
+    // Flat normalized dequantized vectors for exact brute-force ground-truth recall@10.
+    std::vector<float> flatDequant;
+    flatDequant.reserve(size_t(totalRows) * size_t(dim));
+    std::vector<QPair<int, int>> rowKeys;
+    rowKeys.reserve(size_t(totalRows));
+
+    const QString connName = QStringLiteral("bench-ivf18k-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    {
+        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connName);
+        db.setDatabaseName(dbPath);
+        if (!db.open()) {
+            fprintf(stderr, "Failed to open passage_ivf_18k.sqlite\n");
+            QSqlDatabase::removeDatabase(connName);
+            return;
+        }
+        {
+            QSqlQuery pragma(db);
+            pragma.exec(QStringLiteral("PRAGMA journal_mode = WAL"));
+            pragma.exec(QStringLiteral("PRAGMA synchronous = NORMAL"));
+        }
+        PassageIndex schemaInit(nullptr, connName);
+        Q_UNUSED(schemaInit);
+
+        db.transaction();
+        QSqlQuery ins(db);
+        ins.prepare(QStringLiteral(
+            "INSERT INTO passage_vectors (book_id, model, passage, vector) VALUES (?, ?, ?, ?)"));
+        std::uniform_real_distribution<float> mixDist(0.42f, 0.88f);
+        for (int b = 1; b <= numBooks; ++b) {
+            const int baseTopic = (b - 1) % numTopics;
+            for (int p = 0; p < passagesPerBook; ++p) {
+                const int topic = (p % 5 == 0) ? ((baseTopic + p) % numTopics) : baseTopic;
+                const QList<float> vec = mixUnit(topics[topic], randomUnit(rng), mixDist(rng));
+                const QByteArray q8Blob = PassageIndex::quantize(vec);
+                // Unique (bookId, chapter=p) per passage matches rankLibrary's per-chapter deduplication 1:1.
+                const QString key = QStringLiteral("%1:0:1000:%2")
+                                        .arg(p)
+                                        .arg(b * 100 + p, 8, 16, QLatin1Char('0'));
+                ins.addBindValue(b);
+                ins.addBindValue(model);
+                ins.addBindValue(key);
+                ins.addBindValue(q8Blob);
+                if (!ins.exec()) {
+                    fprintf(stderr, "ins(ivf18k) failed: %s\n", qPrintable(ins.lastError().text()));
+                    db.rollback();
+                    db.close();
+                    QSqlDatabase::removeDatabase(connName);
+                    return;
+                }
+                const QList<float> deq = PassageIndex::normalize(PassageIndex::dequantize(q8Blob));
+                flatDequant.insert(flatDequant.end(), deq.cbegin(), deq.cend());
+                rowKeys.emplace_back(b, p);
+            }
+        }
+        db.commit();
+        {
+            QSqlQuery ckpt(db);
+            ckpt.exec(QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)"));
+        }
+        db.close();
+    }
+    QSqlDatabase::removeDatabase(connName);
+
+    PassageIndex::clearLibrarySlabCache();
+
+    // 1. Cold rankLibrary() builds the contiguous Q8 slab + k-means IVF coarse index.
+    const QList<float> coldQuery = mixUnit(topics[0], randomUnit(rng), 0.90f);
+    QElapsedTimer coldTimer;
+    coldTimer.start();
+    const QList<PassageIndex::LibraryHit> coldHits =
+        PassageIndex::rankLibrary(dbPath, model, coldQuery, topK, PassageIndex::minSemanticScore);
+    const double coldMs = double(coldTimer.nsecsElapsed()) / 1e6;
+    const QByteArray coldNote =
+        QStringLiteral("(18k x 768 Q8 slab + k-means IVF, hits=%1)").arg(coldHits.size()).toUtf8();
+    printRow("passageIndex.ivf18k cold (build)", coldMs, "ms", coldNote.constData());
+
+    // 2. Warm rankLibrary() latency + recall@10 against exact brute-force dot product.
+    std::vector<double> warmTimes;
+    warmTimes.reserve(warmQueries);
+    std::vector<std::pair<double, QPair<int, int>>> exact;
+    exact.reserve(size_t(totalRows));
+    int recallHits = 0;
+
+    for (int qi = 0; qi < warmQueries; ++qi) {
+        const QList<float> q = mixUnit(topics[((qi + 1) * 7) % numTopics], randomUnit(rng), 0.90f);
+
+        exact.clear();
+        for (size_t r = 0; r < rowKeys.size(); ++r) {
+            const float *row = flatDequant.data() + r * size_t(dim);
+            double dot = 0.0;
+            for (int d = 0; d < dim; ++d)
+                dot += double(q[d]) * double(row[d]);
+            exact.emplace_back(dot, rowKeys[r]);
+        }
+        std::partial_sort(exact.begin(), exact.begin() + topK, exact.end(),
+                          [](const auto &a, const auto &b) {
+                              return a.first != b.first ? a.first > b.first : a.second < b.second;
+                          });
+        QSet<QPair<int, int>> truth;
+        for (int k = 0; k < topK; ++k)
+            truth.insert(exact[size_t(k)].second);
+
+        QElapsedTimer t;
+        t.start();
+        const QList<PassageIndex::LibraryHit> ivfHits =
+            PassageIndex::rankLibrary(dbPath, model, q, topK, PassageIndex::minSemanticScore);
+        warmTimes.push_back(double(t.nsecsElapsed()) / 1e6);
+
+        for (const auto &h : ivfHits) {
+            if (truth.contains({h.bookId, h.chapter}))
+                ++recallHits;
+        }
+    }
+
+    const double recallAt10 = double(recallHits) / double(warmQueries * topK);
+    if (recallAt10 < 0.95) {
+        fprintf(stderr, "WARNING: passageIndex.ivf18k recall@10=%.4f (< 0.95)\n", recallAt10);
+    }
+    const QByteArray warmNote = QStringLiteral("(median of %1, recall@10=%2%, 18k x 768)")
+                                    .arg(warmQueries)
+                                    .arg(recallAt10 * 100.0, 0, 'f', 1)
+                                    .toUtf8();
+    printRow("passageIndex.ivf18k warm (18k Q8)", median(warmTimes), "ms/query", warmNote.constData());
+
+    PassageIndex::clearLibrarySlabCache();
+}
+
+void benchSyncBridge(const QString &dir) {
+    constexpr int numBooks = 100;
+    constexpr int marksPerBook = 5;  // 500 annotations total
+    constexpr int totalMarks = numBooks * marksPerBook;
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+
+    auto seedLibrary = [&](const QString &dataDir, const QString &cacheDir, bool withMarks, qint64 openedOffsetSecs,
+                           qint64 secondsReadBase) -> bool {
+        Library seed(dataDir, cacheDir);
+        if (!seed.open()) {
+            fprintf(stderr, "Failed to open SyncBridge seed library at %s\n", qPrintable(dataDir));
+            return false;
+        }
+        QSqlDatabase db = seed.database();
+        QSqlQuery tx(db);
+        tx.exec(QStringLiteral("BEGIN TRANSACTION"));
+
+        QSqlQuery insBook(db);
+        insBook.prepare(QStringLiteral(
+            "INSERT INTO books (path, format, size, mtime, title, sort_title, author, sort_author, "
+            "publisher, year, language, series, series_index, work_key, chapters, pages, length, cover, "
+            "added_at, opened_at, finished_at, progress, position, seconds_read, missing, hidden, loose, "
+            "want_at, listened_at, fingerprint) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Harbor Press', ?, 'en', ?, ?, ?, 10, ?, 150000, '', "
+            "?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?)"));
+
+        for (int i = 1; i <= numBooks; ++i) {
+            const bool isPdf = (i % 4 == 0);
+            const QString fmt = isPdf ? QStringLiteral("pdf") : QStringLiteral("epub");
+            const QString title = QStringLiteral("Sync Monograph Vol. %1").arg(i);
+            const QString author = QStringLiteral("Author %1").arg(i % 25);
+            const QString series = (i % 5 == 0) ? QStringLiteral("Field Series %1").arg(i % 8) : QString();
+            const qint64 openedAt = now - openedOffsetSecs - i * 10;
+            const qint64 finishedAt = (withMarks && i <= 20) ? (openedAt + 5) : 0;
+            const double progress = finishedAt > 0 ? 1.0 : (withMarks ? 0.45 + (i % 5) * 0.08 : 0.12);
+            const QString pos = QStringLiteral(R"({"chapter":2,"offset":%1,"title":"Chapter Two"})").arg(100 + i * 8);
+            const QString fp = QStringLiteral("benchsyncfp%1").arg(i, 12, 16, QLatin1Char('0'));
+
+            insBook.addBindValue(QStringLiteral("/fake/sync_%1/book_%2.%3")
+                                     .arg(withMarks ? QStringLiteral("a") : QStringLiteral("b"))
+                                     .arg(i)
+                                     .arg(fmt));
+            insBook.addBindValue(fmt);
+            insBook.addBindValue(240000 + i * 512);
+            insBook.addBindValue(now - i * 3600);
+            insBook.addBindValue(title);
+            insBook.addBindValue(title.toLower());
+            insBook.addBindValue(author);
+            insBook.addBindValue(author.toLower());
+            insBook.addBindValue(1990 + (i % 35));
+            insBook.addBindValue(series);
+            insBook.addBindValue(series.isEmpty() ? 0.0 : double((i % 5) + 1));
+            insBook.addBindValue(QStringLiteral("syncwork-%1").arg(i));
+            insBook.addBindValue(isPdf ? 220 : 0);
+            insBook.addBindValue(now - 7200 - i);
+            insBook.addBindValue(openedAt);
+            insBook.addBindValue(finishedAt);
+            insBook.addBindValue(progress);
+            insBook.addBindValue(pos);
+            insBook.addBindValue(secondsReadBase + i * 30);
+            insBook.addBindValue(fp);
+            if (!insBook.exec()) {
+                fprintf(stderr, "insBook(sync) failed: %s\n", qPrintable(insBook.lastError().text()));
+                tx.exec(QStringLiteral("ROLLBACK"));
+                return false;
+            }
+        }
+
+        if (withMarks) {
+            for (int c = 1; c <= 5; ++c) {
+                QSqlQuery ic(db);
+                ic.prepare(QStringLiteral("INSERT INTO collections (name, created_at) VALUES (?, ?)"));
+                ic.addBindValue(QStringLiteral("Sync Shelf %1").arg(c));
+                ic.addBindValue(now - c * 100);
+                ic.exec();
+                QSqlQuery link(db);
+                link.prepare(QStringLiteral("INSERT INTO book_collections (book_id, collection_id, added_at) VALUES (?, ?, ?)"));
+                for (int b = c; b <= numBooks; b += 5) {
+                    link.addBindValue(b);
+                    link.addBindValue(c);
+                    link.addBindValue(now);
+                    link.exec();
+                }
+            }
+
+            QSqlQuery insAnn(db);
+            insAnn.prepare(QStringLiteral(
+                "INSERT INTO annotations (book_id, kind, chapter, start, finish, text, note, color, label, "
+                "created_at, updated_at, prefix, suffix, uuid) "
+                "VALUES (?, 'highlight', ?, ?, ?, ?, ?, 'yellow', ?, ?, ?, 'Before context ', ' after context.', ?)"));
+            for (int b = 1; b <= numBooks; ++b) {
+                for (int m = 0; m < marksPerBook; ++m) {
+                    const QString quote =
+                        QStringLiteral("Highlighted passage %1 from monograph volume %2.").arg(m + 1).arg(b);
+                    const QString note = (m % 2 == 0)
+                                             ? QStringLiteral("Margin note %1 on structure and evidence.").arg(m + 1)
+                                             : QString();
+                    const QString label = QStringLiteral("Chapter %1").arg(m + 1);
+                    const qint64 ts = now - b * 60 - m;
+                    const QString uuid = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                    insAnn.addBindValue(b);
+                    insAnn.addBindValue(m);
+                    insAnn.addBindValue(100 + m * 200);
+                    insAnn.addBindValue(180 + m * 200);
+                    insAnn.addBindValue(quote);
+                    insAnn.addBindValue(note);
+                    insAnn.addBindValue(label);
+                    insAnn.addBindValue(ts);
+                    insAnn.addBindValue(ts);
+                    insAnn.addBindValue(uuid);
+                    if (!insAnn.exec()) {
+                        fprintf(stderr, "insAnn(sync) failed: %s\n", qPrintable(insAnn.lastError().text()));
+                        tx.exec(QStringLiteral("ROLLBACK"));
+                        return false;
+                    }
+                }
+            }
+        }
+
+        tx.exec(QStringLiteral("COMMIT"));
+        return true;
+    };
+
+    const QString dataA = dir + QStringLiteral("/sync_a_data");
+    const QString cacheA = dir + QStringLiteral("/sync_a_cache");
+    const QString dataB = dir + QStringLiteral("/sync_b_data");
+    const QString cacheB = dir + QStringLiteral("/sync_b_cache");
+    if (!seedLibrary(dataA, cacheA, true, 60, 1200) || !seedLibrary(dataB, cacheB, false, 86400, 300))
+        return;
+
+    Library libA(dataA, cacheA);
+    Library libB(dataB, cacheB);
+    if (!libA.open() || !libB.open()) {
+        fprintf(stderr, "Failed to reopen SyncBridge benchmark libraries\n");
+        return;
+    }
+
+    SyncBridge bridgeA(&libA);
+    bridgeA.setAutoSync(false);
+    bridgeA.setMirrorMarkdown(true);
+    bridgeA.setKoreaderEnabled(false);
+    bridgeA.setDeviceId(QStringLiteral("bench-device-a"));
+
+    // 1. Export all 100 books (JSON + mirrored Markdown) across 3 fresh sync folders.
+    std::vector<double> exportTimes;
+    QString primarySyncDir;
+    int exportedBooks = 0;
+    int mdWritten = 0;
+    for (int run = 0; run < 3; ++run) {
+        const QString syncDir = dir + QStringLiteral("/sync_out_%1").arg(run);
+        if (run == 0)
+            primarySyncDir = syncDir;
+        QElapsedTimer t;
+        t.start();
+        const QVariantMap res = bridgeA.exportAll(syncDir);
+        exportTimes.push_back(double(t.nsecsElapsed()) / 1e6);
+        exportedBooks = res.value(QStringLiteral("exported")).toInt();
+        mdWritten = res.value(QStringLiteral("markdownWritten")).toInt();
+        if (!res.value(QStringLiteral("ok")).toBool() || exportedBooks != numBooks) {
+            fprintf(stderr, "WARNING: syncBridge.exportAll ok=%d exported=%d err=%s\n",
+                    int(res.value(QStringLiteral("ok")).toBool()), exportedBooks,
+                    qPrintable(res.value(QStringLiteral("error")).toString()));
+        }
+    }
+    const QByteArray exportNote =
+        QStringLiteral("(median of 3, json+md, exported=%1, md=%2)").arg(exportedBooks).arg(mdWritten).toUtf8();
+    printRow("syncBridge.exportAll (100bk, 500m)", median(exportTimes), "ms", exportNote.constData());
+
+    // 2. Cold import/merge into Device B (100 books, +500 annotations, LWW reading state + per-device time).
+    SyncBridge bridgeB(&libB);
+    bridgeB.setAutoSync(false);
+    bridgeB.setMirrorMarkdown(true);
+    bridgeB.setKoreaderEnabled(false);
+    bridgeB.setDeviceId(QStringLiteral("bench-device-b"));
+
+    QElapsedTimer coldImportTimer;
+    coldImportTimer.start();
+    const QVariantMap coldRes = bridgeB.importAll(primarySyncDir);
+    const double coldImportMs = double(coldImportTimer.nsecsElapsed()) / 1e6;
+    const int importedBooks = coldRes.value(QStringLiteral("imported")).toInt();
+    const int marksAdded = coldRes.value(QStringLiteral("marksAdded")).toInt();
+    if (!coldRes.value(QStringLiteral("ok")).toBool() || importedBooks != numBooks || marksAdded != totalMarks) {
+        fprintf(stderr, "WARNING: syncBridge.importAll cold ok=%d imported=%d marksAdded=%d (expected %d/%d)\n",
+                int(coldRes.value(QStringLiteral("ok")).toBool()), importedBooks, marksAdded, numBooks, totalMarks);
+    }
+    const QByteArray coldImportNote =
+        QStringLiteral("(%1 books merged, +%2 marks)").arg(importedBooks).arg(marksAdded).toUtf8();
+    printRow("syncBridge.importAll (cold merge)", coldImportMs, "ms", coldImportNote.constData());
+
+    // 3. Steady-state idempotent re-import across 3 runs.
+    std::vector<double> steadyTimes;
+    for (int run = 0; run < 3; ++run) {
+        QElapsedTimer t;
+        t.start();
+        const QVariantMap res = bridgeB.importAll(primarySyncDir);
+        steadyTimes.push_back(double(t.nsecsElapsed()) / 1e6);
+        if (!res.value(QStringLiteral("ok")).toBool() || res.value(QStringLiteral("marksAdded")).toInt() != 0) {
+            fprintf(stderr, "WARNING: syncBridge.importAll steady-state unexpected delta\n");
+        }
+    }
+    printRow("syncBridge.importAll (steady-state)", median(steadyTimes), "ms", "(median of 3, 100bk/500m idempotent)");
+}
+
+void benchArticleExtractor() {
+    // Synthesize a realistic ~500 KB HTML5 page with inline CSS/JS, nav chrome, sidebar,
+    // HTML comments, nested sections, figures, blockquotes, prose paragraphs, and comments.
+    QByteArray html;
+    html.reserve(560 * 1024);
+    html.append(
+        "<!DOCTYPE html><html lang=\"en\"><head>"
+        "<meta charset=\"utf-8\">"
+        "<title>Field Notes on Linear-Time Document Extraction — Linux Craft Journal</title>"
+        "<meta name=\"author\" content=\"Clara Vermeer\">"
+        "<meta property=\"og:site_name\" content=\"Linux Craft Journal\">"
+        "<meta property=\"article:published_time\" content=\"2026-12-06T08:00:00Z\">"
+        "<link rel=\"canonical\" href=\"https://journal.example.org/articles/linear-extraction\">"
+        "<style>");
+    for (int i = 0; i < 160; ++i) {
+        html.append(".rule-");
+        html.append(QByteArray::number(i));
+        html.append("{display:block;margin:12px 0;padding:8px 16px;color:#26221d;background:#faf8f4;}\n");
+    }
+    html.append("</style><script>");
+    for (int i = 0; i < 120; ++i) {
+        html.append("window.__metric_");
+        html.append(QByteArray::number(i));
+        html.append(" = function(a, b) { return (a + b) * ");
+        html.append(QByteArray::number(i + 1));
+        html.append("; };\n");
+    }
+    html.append(
+        "</script></head><body>"
+        "<header class=\"site-header\"><nav class=\"primary-nav\"><ul>");
+    for (int i = 0; i < 24; ++i) {
+        html.append("<li><a href=\"/section/");
+        html.append(QByteArray::number(i));
+        html.append("\">Section ");
+        html.append(QByteArray::number(i));
+        html.append("</a></li>");
+    }
+    html.append(
+        "</ul></nav></header>"
+        "<!-- promotional banner chrome skipped by extractor -->"
+        "<aside class=\"sidebar newsletter-box\"><h3>Subscribe</h3><p>Weekly dispatches and archive links.</p><ul>");
+    for (int i = 0; i < 30; ++i) {
+        html.append("<li><a href=\"/popular/");
+        html.append(QByteArray::number(i));
+        html.append("\">Related link item ");
+        html.append(QByteArray::number(i));
+        html.append("</a></li>");
+    }
+    html.append("</ul></aside><main><article class=\"article-body\"><h1>Field Notes on Linear-Time Document Extraction</h1>");
+
+    int sec = 0;
+    while (html.size() < 495 * 1024) {
+        ++sec;
+        html.append("<section id=\"sec-");
+        html.append(QByteArray::number(sec));
+        html.append("\"><h2>");
+        html.append(QByteArray::number(sec));
+        html.append(". Streaming Tokenization and Structural Scoring</h2>");
+        html.append("<!-- section comment marker ");
+        html.append(QByteArray::number(sec));
+        html.append(" -->");
+        for (int p = 0; p < 6; ++p) {
+            html.append("<p>In section ");
+            html.append(QByteArray::number(sec));
+            html.append(" paragraph ");
+            html.append(QByteArray::number(p + 1));
+            html.append(
+                ", careful single-pass scanning avoids quadratic backtracking across deeply nested markup. "
+                "When readers archive <em>long-form essays</em>, <strong>technical monographs</strong>, and "
+                "<a href=\"https://journal.example.org/ref/");
+            html.append(QByteArray::number(sec * 10 + p));
+            html.append(
+                "\">cited references</a>, preserving semantic headings, blockquotes, and <code>inline code</code> "
+                "produces calm offline EPUB chapters without pulling external scripts or tracking beacons.</p>");
+        }
+        if (sec % 3 == 0) {
+            html.append(
+                "<blockquote><p>Predictable linear-time parsing keeps interactive archival instantaneous even on "
+                "sprawling multi-hundred-kilobyte web essays.</p></blockquote>"
+                "<figure><img src=\"/images/diagram-");
+            html.append(QByteArray::number(sec));
+            html.append(".png\" alt=\"Pipeline diagram ");
+            html.append(QByteArray::number(sec));
+            html.append("\"><figcaption>Figure ");
+            html.append(QByteArray::number(sec));
+            html.append(": Single-pass token stream into sanitized XHTML.</figcaption></figure>");
+        }
+        html.append("</section>");
+    }
+
+    html.append("</article></main><section id=\"comments\" class=\"comments-area\"><h2>Reader Comments</h2>");
+    for (int c = 0; c < 40; ++c) {
+        html.append("<div class=\"comment-item\"><p>Comment ");
+        html.append(QByteArray::number(c + 1));
+        html.append(": Great write-up on parser complexity and XHTML sanitization! Reply · Share · Flag</p></div>");
+    }
+    html.append("</section><footer class=\"site-footer\"><p>Copyright Linux Craft Journal · Privacy · Terms</p></footer></body></html>");
+
+    const QUrl pageUrl(QStringLiteral("https://journal.example.org/articles/linear-extraction"));
+    const ExtractedArticle warm = ArticleExtractor::extract(html, pageUrl);
+    if (warm.title.isEmpty() || warm.bodyXhtml.isEmpty() || warm.wordCount < 1000) {
+        fprintf(stderr, "WARNING: articleExtractor warm output unexpected (title='%s' words=%d)\n",
+                qPrintable(warm.title), warm.wordCount);
+    }
+
+    constexpr int iters = 15;
+    std::vector<double> times;
+    times.reserve(iters);
+    for (int i = 0; i < iters; ++i) {
+        QElapsedTimer t;
+        t.start();
+        const ExtractedArticle art = ArticleExtractor::extract(html, pageUrl);
+        Q_UNUSED(art);
+        times.push_back(double(t.nsecsElapsed()) / 1e6);
+    }
+
+    const double medMs = median(times);
+    const double kb = double(html.size()) / 1024.0;
+    const double mbPerSec = medMs > 0.0 ? (double(html.size()) / (1024.0 * 1024.0)) / (medMs / 1000.0) : 0.0;
+    const QByteArray note = QStringLiteral("(median of %1, %2 MiB/s, %3 KB, %4 words)")
+                                .arg(iters)
+                                .arg(mbPerSec, 0, 'f', 1)
+                                .arg(kb, 0, 'f', 0)
+                                .arg(warm.wordCount)
+                                .toUtf8();
+    printRow("articleExtractor.extract (500 KB)", medMs, "ms/doc", note.constData());
+}
+
 }  // namespace
 
 int main(int argc, char *argv[]) {
@@ -1225,5 +1736,9 @@ int main(int argc, char *argv[]) {
     benchPassageIndex10k(tmp.path());
     benchVoicePacks(tmp.path());
     benchLibraryIndexScale(tmp.path());
+    printf("=== Clothbound v0.6.0 Subsystem Benchmarks ===\n");
+    benchPassageIndexIvf18k(tmp.path());
+    benchSyncBridge(tmp.path());
+    benchArticleExtractor();
     return 0;
 }

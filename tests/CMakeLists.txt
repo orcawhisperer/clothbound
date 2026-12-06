@@ -210,6 +210,10 @@ if(CLOTHBOUND_BUILD_BENCH)
         "${CMAKE_SOURCE_DIR}/src/audio/speech.cpp"
         "${CMAKE_SOURCE_DIR}/src/audio/voicepacks.h"
         "${CMAKE_SOURCE_DIR}/src/audio/voicepacks.cpp"
+        "${CMAKE_SOURCE_DIR}/src/online/articleextractor.h"
+        "${CMAKE_SOURCE_DIR}/src/online/articleextractor.cpp"
+        "${CMAKE_SOURCE_DIR}/src/online/epubwriter.h"
+        "${CMAKE_SOURCE_DIR}/src/online/epubwriter.cpp"
     )
 
     set_target_properties(clothbound_bench PROPERTIES

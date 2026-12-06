@@ -2,6 +2,29 @@
 
 All notable changes to Clothbound are documented in this file.
 
+## [0.6.0] — 2026-12-06
+
+Major Linux Product & Engineering release bringing multi-provider Cloud AI, portable Syncthing/Nextcloud/Git + KOReader `.sdr` sync, non-destructive metadata and cover editing, offline narration pre-download & M4B audiobook export, Flatpak XDG Secret & SaveFile portals, real C++ AOT-compiled QML, IVF-Q8 SIMD semantic search, and Ed25519-signed releases under `GPL-3.0-or-later`.
+
+### Added
+- **Multi-Provider Cloud AI (BYOK) & Vision Snip Routing**: Unified provider support for **OpenAI, Anthropic, Gemini, and OpenRouter** alongside local **Ollama, LM Studio, llama.cpp, and vLLM** — covering Story & Study Companion, shelf-wide synthesis, and **PDF Visual Snip & Explain (`X`)** with per-provider cost previews and hard monthly budget ceilings down to `$0`.
+- **Portable Folder Sync & Backup (`SyncBridge`) + Opt-In KOReader `.sdr` Bridge**: Content-fingerprinted JSON & mirrored Markdown folder sync (`Syncthing`, `Nextcloud`, `Dropbox`, `Git`) with LWW reading progress, per-device reading-time G-Counters (zero double-counting), collection set-union, metadata override sync, UUID-keyed marks with deletion tombstones, and a pure-C++ zero-eval Lua table parser/writer for opt-in **KOReader `.sdr`** sidecars (plus headless `clothbound sync` CLI).
+- **Non-Destructive Metadata & Custom Cover Editing (Schema v7)**: Inline editing for title, author, series, series index, and custom cover art directly inside Book Details (`book_overrides` table — your EPUB and PDF files are never modified), paired with dark-styled PDF cover cards across the library.
+- **Offline Narration Pre-Download & M4B Audiobook Export**: Added an expandable **Offline & M4B** drawer in the Narrator panel (`V`) for chapter, next-5, or whole-book narration caching with live duration/cost estimates, Pause/Resume/Cancel, Flatpak-safe SaveFile export, and a headless `clothbound export-m4b` CLI subcommand.
+- **Browser Clipper (`clothbound://add?url=...`) & Labs Quarantine**: Registered `x-scheme-handler/clothbound` deep-link capture that always opens an explicit confirmation sheet before fetching any URL, and moved experimental Full-Cast and Voice Design toggles behind **Settings › Labs**.
+- **Flatpak XDG Secret & SaveFile/Folder Portals**: Added `org.freedesktop.portal.Secret`-backed HKDF + AES-256-GCM key storage inside Flatpak sandboxes alongside native SaveFile/Folder portal pickers for Obsidian `.md`, Readwise `.csv`, `.m4b` audiobooks, and sync folders.
+
+### Performance & Architecture
+- **Real C++ AOT-Compiled QML (`ClothboundCore`)**: Migrated all QML surfaces to typed `ClothboundCore` `QML_FOREIGN` singletons, decomposed Library/Reader/Audio/Settings QML modules, enabled real `qmlcachegen` C++ ahead-of-time compilation with strict `qmllint` cleanliness, introduced `AppContext` RAII ownership, and enforced zero non-AOT `@Qt_6_PRIVATE_API` symbols.
+- **IVF-Q8 SIMD Semantic Search**: Added coarse k-means IVF-Q8 + exact SIMD rerank above 16,384 passages (`~1.25 ms` warm queries across 18,000 passages with >97% recall@10) with cached contiguous `int8` library slabs and consolidated read-only SQLite access.
+- **Strictly O(N) Parsers & Expanded Benchmarks**: Rewrote HTML/article/SSE/Markdown parsing hot paths (`ArticleExtractor`, `HtmlTokenizer`, `MathFormatter`, `SseParser`) to strictly linear O(N) streaming, added 8 libFuzzer harnesses in CI, and expanded `tests/bench.cpp` with IVF-Q8 18k, `SyncBridge`, and 500 KB `ArticleExtractor` benchmarks.
+- **50 Translated Languages & RTL Polish**: Synchronized all 50 interface translation catalogs (`0` missing, `0` orphan) with mirrored RTL layout refinements.
+
+### Security & Hardening
+- **Ed25519-Signed Releases (`minisign` + OpenSSL Fallback)**: Pinned the release signing public key (`6E34DE52A300EF5A`) in `site/install.sh` and CI release workflows (`SHA256SUMS.minisig` + raw `SHA256SUMS.sig` with automatic CI self-verification).
+- **WebChannel Surface Isolation & SSRF Hardening**: Isolated EPUB `QWebChannel` calls behind a narrow `SurfaceBridge`, hardened `UrlGuard` IP-pinned DNS-rebinding & SSRF checks, and closed FTS5 commit-window races.
+- **Zero-Race Concurrency & GPL-3.0-or-later License**: Resolved remaining ThreadSanitizer concurrency warnings across audio, QML Loader teardown, and library indexing, and transitioned Clothbound packages (including AUR) to `GPL-3.0-or-later` (bundled Literata & Inter fonts remain `OFL-1.1`).
+
 ## [0.5.2] — 2026-11-26
 
 Linux & Flatpak reliability and reading-layout polish release introducing drag-resizable library and reader side panels, a pruning cycle-safe library scanner built for Flatpak document-portal mounts, and a Flatpak folder-picker fix.

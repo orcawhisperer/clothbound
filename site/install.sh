@@ -15,7 +15,7 @@
 #            for the current user with flatpak.
 #
 # Environment:
-#   CLOTHBOUND_VERSION=0.5.2            install a specific release instead of the latest
+#   CLOTHBOUND_VERSION=0.6.0            install a specific release instead of the latest
 #   CLOTHBOUND_METHOD=pacman|flatpak    force a specific install method
 #   CLOTHBOUND_DRY_RUN=1                download and verify, but install nothing
 #   CLOTHBOUND_MINISIGN_PUBKEY=...      override pinned minisign release signing public key
@@ -31,10 +31,9 @@ main() {
   local repo="orcawhisperer/clothbound"
   local dry="${CLOTHBOUND_DRY_RUN:-0}"
 
-  # Pinned minisign release signing public key (base64, generated via `minisign -G`).
-  # Maintainer: set this constant to the repository's public key once MINISIGN_SECRET_KEY
-  # is configured in GitHub Actions for v0.5.3+ signed releases.
-  local default_minisign_pubkey=""
+  # Pinned minisign release signing public key (Ed25519, key ID 6E34DE52A300EF5A).
+  # Verifies SHA256SUMS.minisig / SHA256SUMS.sig on v0.6.0+ signed releases.
+  local default_minisign_pubkey="RWRa7wCjUt40bl89RJ5/T3OjtVaa1mb6Fd32tcLxIH4aSbAdYCQ5viGo"
   local minisign_pubkey="${CLOTHBOUND_MINISIGN_PUBKEY:-$default_minisign_pubkey}"
   local require_sig="${CLOTHBOUND_REQUIRE_SIGNATURE:-0}"
 

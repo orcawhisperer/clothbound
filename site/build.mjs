@@ -60,7 +60,7 @@ const protoSeoTags = `<meta name="description" content="Explore Clothbound's int
 <meta property="og:description" content="Explore all 18 interactive screens of Clothbound — a native Qt6 EPUB &amp; PDF reader for Linux and Omarchy.">
 <meta property="og:url" content="https://clothbound.app/prototype">
 <meta property="og:image" content="https://clothbound.app/og-card.png">
-<meta property="og:image:alt" content="Clothbound v0.5.2 — Native Qt6 EPUB and PDF reader for Linux and Omarchy">
+<meta property="og:image:alt" content="Clothbound v0.6.0 — Native Qt6 EPUB and PDF reader for Linux and Omarchy">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Clothbound — Interactive 18-Board Design Prototype">
 <meta name="twitter:description" content="Explore all 18 interactive screens of Clothbound — a native Qt6 EPUB &amp; PDF reader for Linux and Omarchy.">
@@ -107,7 +107,7 @@ if (fs.existsSync(flathubVerifySrc)) {
 }
 
 // 2b. robots.txt, sitemap.xml, and llms.txt for search engines and AI discovery
-const lastmod = "2026-11-29";
+const lastmod = "2026-12-06";
 fs.writeFileSync(
   path.join(distDir, "robots.txt"),
   "User-agent: *\nAllow: /\nSitemap: https://clothbound.app/sitemap.xml\n"
@@ -135,23 +135,24 @@ fs.writeFileSync(
   path.join(distDir, "llms.txt"),
   `# Clothbound
 
-> A calm, local-first native Qt 6 EPUB and PDF reader for Linux, Wayland, Flatpak, and Omarchy (v0.5.2, GPL-3.0-or-later licensed).
+> A calm, local-first native Qt 6 EPUB and PDF reader for Linux, Wayland, Flatpak, and Omarchy (v0.6.0, GPL-3.0-or-later licensed).
 
 - Website: https://clothbound.app
 - Interactive 18-board UI Prototype: https://clothbound.app/prototype
 - Source & Releases: https://github.com/orcawhisperer/clothbound
 - Flatpak App ID: \`app.clothbound.Reader\` (Flathub & release bundles; manifest & AppStream metainfo in \`flatpak/\`)
-- Arch Linux / Omarchy: AUR (\`clothbound\`) & signed release packages
-- Quick Linux Installer: \`curl -fsSL https://clothbound.app/install | bash\` (inspect at https://clothbound.app/install.sh)
+- Arch Linux / Omarchy: AUR (\`clothbound\`) & Ed25519-signed release packages
+- Quick Linux Installer: \`curl -fsSL https://clothbound.app/install | bash\` (inspect at https://clothbound.app/install.sh; verifies Ed25519-signed \`SHA256SUMS\` via \`minisign\` or pure OpenSSL fallback)
 
 ## Core Capabilities
-- **Library & Instant Search (\`Ctrl+K\`)**: Local watched folders (files never modified), edition grouping, collections, local SQLite FTS5 full-text search, optional \`int8\`-quantized SIMD semantic search, off-UI-thread Command Palette, W3C text-quote anchored highlights/notes, Obsidian/Readwise Markdown export.
-- **Online-to-Offline (\`Ctrl+Shift+U\` / \`Ctrl+Shift+O\`)**: Save web articles offline as EPUBs on an Articles shelf; fetch arXiv, alphaXiv, Hugging Face Papers, and direct EPUB/PDF links; browse cached OPDS 1.2 & 2.0 catalogs (Standard Ebooks, Unglue.it, Open Library, Standard Ebooks Patron, plus self-hosted Calibre-Web, Kavita, and Komga).
-- **Academic PDF Craft**: Hue-preserving theme-recolored pages with white-margin cropping, tiled viewport rendering & cursor-focal zoom, preset view modes (\`0\` Fit page, \`W\` Fit width, \`1\` Actual), Visual Snip & Explain (\`X\`), Zero-Jump Quick-Look citation/figure peek cards, and automatic arXiv/DOI BibTeX & APA copy.
-- **Read-Aloud (\`P\`)**: Built-in offline neural voices (Kokoro, Pocket TTS, Piper across 42 languages), optional cloud/Studio voices, 44px/86px floating player with continuous Library mini-player, sleep timer, and M4B audiobook export.
-- **Story & Study Companion (\`C\`)**: Spoiler-free Story mode and Study mode (Brief, Glossary, Smart Scope, offline LaTeX math) with smooth GPU-lockstep docking via local Ollama/llama.cpp/vLLM or your own cloud API key (OpenAI, Anthropic, Gemini, OpenRouter).
+- **Library & Craft (\`Ctrl+K\`)**: Local watched folders (files never modified), non-destructive inline metadata & custom cover editing (schema v7), dark-styled PDF cover cards, edition grouping, collections, local SQLite FTS5 full-text search, \`int8\` IVF-Q8 SIMD semantic search (\`1.25 ms\` across 18k passages), off-UI-thread Command Palette, W3C text-quote anchored highlights/notes, and Flatpak SaveFile export to Obsidian \`.md\` and Readwise \`.csv\`.
+- **Portable Sync & Backup**: Syncthing / Nextcloud / Git folder-based portable JSON & mirrored Markdown sync with LWW reading progress, per-device reading-time G-Counters, and UUID tombstone merges, plus an opt-in **KOReader \`.sdr\`** sidecar bridge (\`clothbound sync\`).
+- **Online-to-Offline (\`Ctrl+Shift+U\` / \`Ctrl+Shift+O\`)**: Save web articles offline as EPUBs via O(N) streaming \`ArticleExtractor\`, clip from your browser via \`clothbound://add?url=...\` with an explicit confirmation dialog (hardened by IP-pinned SSRF \`UrlGuard\`), fetch arXiv / alphaXiv / Hugging Face Papers, and browse cached OPDS 1.2 & 2.0 catalogs (Standard Ebooks, Unglue.it, Open Library, plus self-hosted Calibre-Web, Kavita, and Komga).
+- **Academic PDF Craft**: Hue-preserving theme-recolored pages with white-margin cropping, tiled viewport rendering & cursor-focal zoom, preset view modes (\`0\` Fit page, \`W\` Fit width, \`1\` Actual), Visual Snip & Explain (\`X\`) via OpenAI, Anthropic, Gemini, OpenRouter, or local Ollama VLMs, Zero-Jump Quick-Look citation/figure peek cards, and automatic arXiv/DOI BibTeX & APA copy.
+- **Read-Aloud (\`P\`) & M4B Export**: Built-in offline neural voices (Kokoro, Pocket TTS, Piper across 42 languages), optional cloud voices, 44px/86px floating player with continuous Library mini-player, sleep timer, offline narration pre-download & M4B audiobook export (\`V\` drawer + \`clothbound export-m4b\`), and Labs quarantine for experimental audio features.
+- **Multi-Provider Story & Study Companion (\`C\`)**: Spoiler-free Story mode and Study mode (Brief, Glossary, Smart Scope, offline LaTeX math) with smooth GPU-lockstep docking via local Ollama / llama.cpp / LM Studio / vLLM or BYOK Cloud AI (**OpenAI, Anthropic, Gemini, OpenRouter**) with hard monthly budget caps down to \`$0\`.
 - **Standalone Local MCP Server (\`clothbound-mcp\`)**: WebEngine-free read-only stdio JSON-RPC 2.0 server (~31 ms startup) exposing \`list_books\`, \`search_library\`, \`search_passages\`, \`get_book_outline\`, \`read_passage\`, and \`list_marks\`.
-- **Desktop Integration**: Follows Omarchy palettes and Hyprland corner rounding live, matches GNOME / KDE / COSMIC / Flatpak desktop light & dark mode via XDG Desktop Portal, and ships in 50 fully translated interface languages.
+- **Performance, Security & Linux Portals**: Real C++ AOT-compiled QML (\`ClothboundCore\`), Flatpak isolated XDG Secret Portal + SaveFile/Folder portals, WebChannel surface isolation, Ed25519-signed releases, live Omarchy & XDG light/dark desktop matching, and 50 translated languages with RTL polish.
 `
 );
 

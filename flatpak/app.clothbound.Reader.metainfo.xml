@@ -33,11 +33,11 @@
   <screenshots>
     <screenshot type="default">
       <caption>Reading an EPUB with calm typography and zero-flash spreads</caption>
-      <image width="1440" height="900">https://raw.githubusercontent.com/orcawhisperer/clothbound/v0.5.2/screenshot.png</image>
+      <image width="1440" height="900">https://raw.githubusercontent.com/orcawhisperer/clothbound/v0.6.0/screenshot.png</image>
     </screenshot>
     <screenshot>
       <caption>Local-first library with shelves, collections, and Continue reading</caption>
-      <image width="1280" height="840">https://raw.githubusercontent.com/orcawhisperer/clothbound/v0.5.2/screenshot-library.png</image>
+      <image width="1280" height="840">https://raw.githubusercontent.com/orcawhisperer/clothbound/v0.6.0/screenshot-library.png</image>
     </screenshot>
   </screenshots>
   <categories>
@@ -72,6 +72,12 @@
   </provides>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.6.0" date="2026-12-06">
+      <url type="details">https://github.com/orcawhisperer/clothbound/releases/tag/v0.6.0</url>
+      <description>
+        <p>Major Linux release adding multi-provider Cloud AI (OpenAI, Anthropic, Gemini, and OpenRouter alongside local Ollama and LM Studio, including Vision Snip and Explain), portable folder sync and backup for Syncthing, Nextcloud, and Git with tombstone merges and an opt-in KOReader .sdr sidecar bridge, non-destructive inline metadata and custom cover overrides with dark-styled PDF covers, offline narration pre-download and M4B audiobook export, clothbound://add browser capture with confirmation, Flatpak XDG Secret and SaveFile portals, real C++ AOT-compiled QML, IVF-Q8 SIMD semantic search, and Ed25519-signed releases under GPL-3.0-or-later.</p>
+      </description>
+    </release>
     <release version="0.5.2" date="2026-11-26">
       <url type="details">https://github.com/orcawhisperer/clothbound/releases/tag/v0.5.2</url>
       <description>

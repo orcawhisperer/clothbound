@@ -11,9 +11,41 @@ BENCH_BIN="$BUILD_DIR/clothbound_bench"
 RUNS="${CLOTHBOUND_BENCH_RUNS:-3}"
 BOOK_COUNT="${CLOTHBOUND_BENCH_BOOKS:-500}"
 
-echo "Building release clothbound + clothbound-mcp + clothbound_bench..."
+# RAM-aware parallel job cap matching bin/build so clothbound_bench never OOMs.
+compute_jobs() {
+    local gib_per_job="$1"
+    if [ -n "${CLOTHBOUND_JOBS:-}" ]; then
+        printf '%s\n' "$CLOTHBOUND_JOBS"
+        return
+    fi
+    if [ -n "${CMAKE_BUILD_PARALLEL_LEVEL:-}" ]; then
+        printf '%s\n' "$CMAKE_BUILD_PARALLEL_LEVEL"
+        return
+    fi
+    local cpus
+    cpus="$(nproc 2>/dev/null || echo 1)"
+    local jobs="$cpus"
+    if [ -r /proc/meminfo ]; then
+        local mem_kib
+        mem_kib="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo)"
+        if [ -n "$mem_kib" ] && [ "$mem_kib" -gt 0 ] 2>/dev/null; then
+            local mem_gib=$((mem_kib / 1048576))
+            local ram_jobs=$((mem_gib / gib_per_job))
+            if [ "$ram_jobs" -lt 1 ]; then
+                ram_jobs=1
+            fi
+            if [ "$ram_jobs" -lt "$jobs" ]; then
+                jobs="$ram_jobs"
+            fi
+        fi
+    fi
+    printf '%s\n' "$jobs"
+}
+JOBS="$(compute_jobs 3)"
+
+echo "Building release clothbound + clothbound-mcp + clothbound_bench (jobs=$JOBS)..."
 "$ROOT/bin/build" -DCLOTHBOUND_BUILD_BENCH=ON >/dev/null
-cmake --build "$BUILD_DIR" --parallel "$(nproc)" --target clothbound_bench >/dev/null
+cmake --build "$BUILD_DIR" --parallel "$JOBS" --target clothbound_bench >/dev/null
 
 echo ""
 QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=generic "$BENCH_BIN"
@@ -195,6 +227,9 @@ use_xvfb = int(use_xvfb)
 
 env = os.environ.copy()
 env.pop("GEMINI_API_KEY", None)
+env.pop("OPENAI_API_KEY", None)
+env.pop("ANTHROPIC_API_KEY", None)
+env.pop("OPENROUTER_API_KEY", None)
 env.pop("WAYLAND_DISPLAY", None)
 env.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
 env.update({
