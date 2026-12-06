@@ -64,6 +64,13 @@ FocusScope {
     ]
 
     readonly property var releaseHighlights: ({
+        "0.7.0": [
+            qsTr("ElevenLabs cloud voices: low-latency PCM streaming, Multilingual v2, Eleven v3, and Flash v2.5, plus multi-preview Voice Designer."),
+            qsTr("OpenAI cloud voices: 13 expressive voices including Marin and Cedar, real-time PCM streaming, and custom persona Voice Designer."),
+            qsTr("Decoupled Cloud Text & Cloud Voices: pair any text provider (such as Anthropic or local Ollama) with OpenAI, ElevenLabs, or Gemini narration."),
+            qsTr("Full-cast narration across four voice families: assign distinct character voices from built-in Kokoro, OpenAI, ElevenLabs, or Gemini."),
+            qsTr("Invisible per-book Visual Bible for Illustrations: books automatically keep a consistent era, palette, art style, and character likeness across scenes.")
+        ],
         "0.6.0": [
             qsTr("Unified Cloud AI: connect OpenAI, Anthropic, Gemini, or OpenRouter with your own key, or run models privately on this computer."),
             qsTr("Offline narration pre-download & M4B audiobook export directly from the Narrator panel (V), plus Flatpak-safe save pickers."),

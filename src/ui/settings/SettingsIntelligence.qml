@@ -78,17 +78,25 @@ ColumnLayout {
         if (v < 0.01) return qsTr("less than 1¢")
         return v < 1.0 ? qsTr("%1¢").arg(Math.max(1, Math.round(v * 100))) : page.money(v)
     }
+    function activeVoiceProviderName() {
+        const list = AppAi.cloudVoiceProviders || []
+        const cur = AppAi.cloudVoiceProvider
+        for (let i = 0; i < list.length; ++i)
+            if (list[i].id === cur) return String(list[i].name || "")
+        return AppAi.providerName
+    }
     function narrationRoute() {
         const hasBuiltin = AppVoicePacks.engineInstalled && AppVoicePacks.installedVoiceCount > 0
         const hasStudio = AppAi.localSpeechModel !== ""
         const hasLocalVoice = hasBuiltin || hasStudio
-        if (AppAi.preset !== "local" && AppAi.hasKey && AppAi.canSpeak) return "cloud"
+        if (AppAi.preset !== "local" && AppAi.hasAnyCloudSpeechKey) return "cloud"
         if (!hasLocalVoice) return "none"
         return (hasStudio && !hasBuiltin && !AppAi.localIsLoopback) ? "remoteLocal" : "local"
     }
     function groupRoute(ids) {
         void(AppAi.overrideCount); void(AppAi.preset); void(AppAi.hasKey); void(AppAi.hasLocal)
         void(AppAi.localUrl); void(AppAi.localEmbeddingModel); void(AppAi.localSpeechModel); void(AppAi.canSpeak)
+        void(AppAi.hasAnyCloudSpeechKey); void(AppAi.cloudVoiceProvider); void(AppAi.cloudVoiceProviders)
         void(AppVoicePacks.engineInstalled); void(AppVoicePacks.installedVoiceCount)
         if (!ids || ids.length === 0) return page.narrationRoute()
         let seenLocal = false, seenCloud = false, seenNone = false
@@ -213,6 +221,7 @@ ColumnLayout {
                         readonly property var rows: {
                             void(AppAi.overrideCount); void(AppAi.preset); void(AppAi.hasKey); void(AppAi.hasLocal)
                             void(AppAi.cloudProvider); void(AppAi.providerName); void(AppAi.canSpeak)
+                            void(AppAi.hasAnyCloudSpeechKey); void(AppAi.cloudVoiceProvider); void(AppAi.cloudVoiceProviders)
                             void(AppVoicePacks.engineInstalled); void(AppVoicePacks.installedVoiceCount)
                             const prov = AppAi.providerName
                             const picNote = AppAi.routeFor("illustrate") !== ""
@@ -222,7 +231,7 @@ ColumnLayout {
                                   : (page.activeProvider && !page.activeProvider.supportsImages)
                                     ? qsTr("Not supported by %1").arg(prov) : qsTr("Needs a %1 key").arg(prov)
                             return [
-                                { name: qsTr("Narration"), note: page.narrationRoute() === "none" ? qsTr("Download a built-in voice in Settings › Voices, or add a %1 key").arg(prov) : qsTr("Falls back to a built-in voice here when offline"), ids: [], editable: false, cloudOnly: false },
+                                { name: qsTr("Narration"), note: page.narrationRoute() === "none" ? qsTr("Download a built-in voice or add a cloud voice key in Settings › Voices") : qsTr("Falls back to a built-in voice here when offline"), ids: [], editable: false, cloudOnly: false },
                                 { name: qsTr("Scene moods"), note: qsTr("How the narrator reads each scene"), ids: ["director", "cast"], editable: true, cloudOnly: false },
                                 { name: qsTr("Define, translate, who's who"), note: qsTr("Short answers"), ids: ["define", "translate", "whoswho"], editable: true, cloudOnly: false },
                                 { name: qsTr("Explain, Previously…"), note: qsTr("Careful answers"), ids: ["explain", "recap"], editable: true, cloudOnly: false },
@@ -250,7 +259,9 @@ ColumnLayout {
                                     ProviderPill {
                                         id: routePill
                                         showDot: true; interactive: !!featRow.modelData.editable
-                                        where: page.routePillWhere(featRow.route); text: page.routePillLabel(featRow.route)
+                                        where: page.routePillWhere(featRow.route)
+                                        text: (featRow.modelData.ids.length === 0 && featRow.route === "cloud")
+                                              ? page.activeVoiceProviderName() : page.routePillLabel(featRow.route)
                                         Accessible.role: Accessible.Button
                                         Accessible.name: qsTr("%1 route: %2").arg(featRow.modelData.name).arg(routePill.text)
                                         onClicked: if (featRow.modelData.editable) routeMenu.popup(routePill, 0, routePill.height + 4)

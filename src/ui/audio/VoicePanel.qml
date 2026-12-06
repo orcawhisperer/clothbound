@@ -10,19 +10,18 @@ import "../components/Icons.js" as Icons
 import "../components/Ui.js" as Ui
 
 // Choose a narrator: centered 680×620 app-chrome modal sheet over a dimmed page
-// scrim. Browses, previews, downloads, and selects built-in and Gemini voices
+// scrim. Browses, previews, downloads, and selects built-in and cloud voices
 // with keyboard navigation (Up/Down, Space to preview, Enter to choose, Esc to
 // close), plus collapsible Offline & M4B export and opt-in Labs Full-Cast.
 FocusScope {
     id: panel
 
-    property bool open: false
-    property bool offlineDrawerOpen: false
-    property var look
-    property string sample: ""
-    property string query: ""
-    property string debouncedQuery: ""
-    property bool resumeAfter: false
+    property bool open: false; property bool offlineDrawerOpen: false; property var look
+    property string sample: ""; property string query: ""; property string debouncedQuery: ""
+    property bool resumeAfter: false; property string source: "builtin"; property string builtinFilter: "__book__"
+    property bool allBuiltins: false; property string pendingVoice: ""; property string pendingPack: ""
+    property int packsVersion: 0; property bool keyboardActive: false; property int hiddenBuiltinCount: 0
+    property bool hasInstalledForBook: false
 
     signal closed()
     signal sampleWanted()
@@ -30,66 +29,43 @@ FocusScope {
     signal showSettingsRequested(string section)
     signal toastMessage(string message)
 
-    property string source: "builtin"
-    property string builtinFilter: "__book__"
-    property bool allBuiltins: false
-    property string pendingVoice: ""
-    property string pendingPack: ""
-    property int packsVersion: 0
-    property bool keyboardActive: false
-    property int hiddenBuiltinCount: 0
-    property bool hasInstalledForBook: false
-
     VoiceOfflineDrawer.VoiceHelpers { id: helper }
+    Settings { id: labsSettings; location: AppRuntime.settingsUrl; category: "labs"; property bool fullCast: false }
 
-    Settings {
-        id: labsSettings
-        location: AppRuntime.settingsUrl
-        category: "labs"
-        property bool fullCast: false
-        property bool voiceDesign: false
-        onVoiceDesignChanged: panel.syncVoiceModel()
-    }
-
-    palette.window: AppTheme.raised
-    palette.windowText: AppTheme.ink1
-    palette.base: AppTheme.fill
-    palette.alternateBase: AppTheme.fillHover
-    palette.text: AppTheme.ink1
-    palette.placeholderText: AppTheme.ink4
-    palette.button: AppTheme.fill
-    palette.buttonText: AppTheme.ink1
-    palette.mid: AppTheme.ink3
-    palette.midlight: AppTheme.hairline
-    palette.dark: AppTheme.separator
-    palette.light: AppTheme.overlay
-    palette.shadow: AppTheme.shadow
-    palette.highlight: AppTheme.accent
-    palette.highlightedText: AppTheme.accentOn
-    palette.link: AppTheme.accentInk
-    palette.linkVisited: AppTheme.accentSoft
-    palette.toolTipBase: AppTheme.overlay
-    palette.toolTipText: AppTheme.ink1
+    palette.window: AppTheme.raised; palette.windowText: AppTheme.ink1; palette.base: AppTheme.fill
+    palette.alternateBase: AppTheme.fillHover; palette.text: AppTheme.ink1; palette.placeholderText: AppTheme.ink4
+    palette.button: AppTheme.fill; palette.buttonText: AppTheme.ink1; palette.mid: AppTheme.ink3
+    palette.midlight: AppTheme.hairline; palette.dark: AppTheme.separator; palette.light: AppTheme.overlay
+    palette.shadow: AppTheme.shadow; palette.highlight: AppTheme.accent; palette.highlightedText: AppTheme.accentOn
+    palette.link: AppTheme.accentInk; palette.linkVisited: AppTheme.accentSoft
+    palette.toolTipBase: AppTheme.overlay; palette.toolTipText: AppTheme.ink1
 
     readonly property bool builtinVoice: String(AppNarration.voice || "").startsWith("builtin:")
     readonly property bool studioVoice: String(AppNarration.voice || "").startsWith("studio:")
     readonly property bool styleDisabled: panel.source === "builtin" || panel.builtinVoice
     readonly property bool typingInDesignField: {
         const focusItem = panel.Window.activeFocusItem
-        if (!focusItem || focusItem === filterBar.searchField)
-            return false
+        if (!focusItem || focusItem === filterBar.searchField) return false
         const ti = focusItem as TextInput
-        if (ti)
-            return !ti.readOnly
+        if (ti) return !ti.readOnly
         const te = focusItem as TextEdit
         return te ? !te.readOnly : false
     }
-    readonly property string activeProblem: panel.source === "builtin" && AppVoicePacks.supported
-        ? AppVoicePacks.problem : panel.source === "gemini" ? AppVoices.problem : ""
-    readonly property var builtinLanguageOptions: {
-        void(panel.packsVersion)
-        return helper.buildLanguageOptions(panel.open)
+    readonly property var activeVoiceProvider: {
+        const list = AppAi.cloudVoiceProviders || []
+        const cur = AppAi.cloudVoiceProvider
+        for (let i = 0; i < list.length; ++i)
+            if (list[i].id === cur) return list[i]
+        return list.length > 0 ? list[0] : ({
+            id: cur || "gemini", name: cur === "openai" ? "OpenAI" : cur === "elevenlabs" ? "ElevenLabs" : "Gemini",
+            hasKey: false, connected: false, supportsDesigner: false, supportsEconomy: false, economyLabel: "", economyDescription: ""
+        })
     }
+    readonly property bool activeVoiceProviderReady: !!panel.activeVoiceProvider.hasKey
+        && AppAi.canSpeakWithProvider(String(panel.activeVoiceProvider.id || AppAi.cloudVoiceProvider))
+    readonly property string activeProblem: panel.source === "builtin" && AppVoicePacks.supported
+        ? AppVoicePacks.problem : panel.source === "cloud" ? AppVoices.problem : ""
+    readonly property var builtinLanguageOptions: { void(panel.packsVersion); return helper.buildLanguageOptions(panel.open) }
 
     ListModel { id: voiceModel }
 
@@ -101,19 +77,12 @@ FocusScope {
 
     function updateQuery(text: string) {
         panel.query = text
-        if (text.trim() === "") {
-            searchDebounce.stop()
-            panel.debouncedQuery = ""
-            panel.syncVoiceModel()
-            panel.resetListPosition()
-        } else {
-            searchDebounce.restart()
-        }
+        if (text.trim() === "") { searchDebounce.stop(); panel.debouncedQuery = ""; panel.syncVoiceModel(); panel.resetListPosition() }
+        else searchDebounce.restart()
     }
 
     function syncVoiceModel() {
-        if (!panel.open)
-            return
+        if (!panel.open) return
         const next = []
         const q = panel.debouncedQuery.trim()
         if (panel.source === "builtin" && AppVoicePacks.supported) {
@@ -137,16 +106,13 @@ FocusScope {
                 next.push(helper.makeVoiceRow(list[i], "builtin", showBadge))
             }
         } else {
-            panel.hiddenBuiltinCount = 0
-            panel.hasInstalledForBook = false
+            panel.hiddenBuiltinCount = 0; panel.hasInstalledForBook = false
             if (q !== "") {
                 const results = AppVoices.search(q, "", 120)
-                for (let i = 0; i < results.length; ++i)
-                    next.push(helper.makeVoiceRow(results[i], "search", false))
+                for (let i = 0; i < results.length; ++i) next.push(helper.makeVoiceRow(results[i], "search", false))
             } else {
                 const designed = AppVoices.designedVoices()
-                for (let i = 0; i < designed.length; ++i)
-                    next.push(helper.makeVoiceRow(designed[i], "designed", false))
+                for (let i = 0; i < designed.length; ++i) next.push(helper.makeVoiceRow(designed[i], "designed", false))
                 const suggestions = AppVoices.suggestions(AppReader.language)
                 const ordered = suggestions.filter(v => v.kind === "library").concat(suggestions.filter(v => v.kind === "classic"))
                 let badgeCount = 0
@@ -155,37 +121,29 @@ FocusScope {
                     if (showBadge) badgeCount++
                     next.push(helper.makeVoiceRow(ordered[i], ordered[i].kind === "library" ? "narrator" : "classic", showBadge))
                 }
-                if (AppAi.canDesignVoices && (labsSettings.voiceDesign || designed.length > 0)) {
+                if (panel.source === "cloud" && AppAi.canDesignVoicesFor(AppAi.cloudVoiceProvider)) {
                     next.push({
                         isDesign: true, section: "design", voiceId: "__design__", name: "", title: "", kind: "design",
                         accent: "", language: "", gender: "", note: "", summary: "", engine: "", packId: "",
+                        provider: AppAi.cloudVoiceProvider, providerName: String(panel.activeVoiceProvider.name || ""),
                         packBytes: 0, installed: true, recommended: false, badgeSuggested: false, grade: "", quality: "", expiresMs: 0
                     })
                 }
             }
         }
         const keys = ["isDesign", "section", "voiceId", "name", "title", "kind", "accent", "language", "gender",
-                      "note", "summary", "engine", "packId", "packBytes", "installed", "recommended",
-                      "badgeSuggested", "grade", "quality", "expiresMs"]
+                      "note", "summary", "engine", "packId", "provider", "providerName", "packBytes", "installed",
+                      "recommended", "badgeSuggested", "grade", "quality", "expiresMs"]
         const shared = Math.min(voiceModel.count, next.length)
         for (let i = 0; i < shared; ++i) {
-            const cur = voiceModel.get(i)
-            const row = next[i]
+            const cur = voiceModel.get(i); const row = next[i]
             if (cur.voiceId === row.voiceId) {
-                for (let k = 0; k < keys.length; ++k) {
-                    const key = keys[k]
-                    if (cur[key] !== row[key]) voiceModel.setProperty(i, key, row[key])
-                }
-            } else {
-                voiceModel.set(i, row)
-            }
+                for (let k = 0; k < keys.length; ++k) { const key = keys[k]; if (cur[key] !== row[key]) voiceModel.setProperty(i, key, row[key]) }
+            } else voiceModel.set(i, row)
         }
-        if (voiceModel.count > next.length)
-            voiceModel.remove(next.length, voiceModel.count - next.length)
-        for (let i = voiceModel.count; i < next.length; ++i)
-            voiceModel.append(next[i])
-        if (voiceList.currentIndex >= voiceModel.count)
-            voiceList.currentIndex = voiceModel.count - 1
+        if (voiceModel.count > next.length) voiceModel.remove(next.length, voiceModel.count - next.length)
+        for (let i = voiceModel.count; i < next.length; ++i) voiceModel.append(next[i])
+        if (voiceList.currentIndex >= voiceModel.count) voiceList.currentIndex = voiceModel.count - 1
     }
 
     onOpenChanged: if (panel.open) panel.syncVoiceModel()
@@ -207,11 +165,19 @@ FocusScope {
 
     function switchSource(nextSource: string) {
         if (panel.source === nextSource) return
-        AppVoices.stopPreview()
-        panel.source = nextSource
-        panel.keyboardActive = false
-        if (nextSource === "gemini" && AppAi.hasKey) AppVoices.refresh()
+        AppVoices.stopPreview(); panel.source = nextSource; panel.keyboardActive = false
+        if (nextSource === "cloud" && AppAi.canSpeakWithProvider(AppAi.cloudVoiceProvider))
+            AppVoices.refresh(false, AppAi.cloudVoiceProvider)
         panel.resetListPosition()
+    }
+
+    function switchCloudProvider(providerId: string) {
+        const target = String(providerId || "")
+        if (target === "" || AppAi.cloudVoiceProvider === target) return
+        AppVoices.stopPreview(); if (AppVoices.casting !== "") AppVoices.resetCasting()
+        AppAi.cloudVoiceProvider = target
+        if (AppAi.canSpeakWithProvider(target)) AppVoices.refresh(false, target)
+        panel.keyboardActive = false; panel.syncVoiceModel(); panel.resetListPosition()
     }
 
     function moveHighlight(delta: int) {
@@ -233,8 +199,8 @@ FocusScope {
             return
         }
         if (entry.voiceId === "") return
-        if (AppNarration.voice === entry.voiceId && (entry.kind !== "builtin" || entry.installed)
-            && !(entry.kind !== "builtin" && !AppAi.hasKey)) {
+        const cloudBlocked = entry.kind !== "builtin" && !AppAi.canSpeakWith(entry.voiceId)
+        if (AppNarration.voice === entry.voiceId && (entry.kind !== "builtin" || entry.installed) && !cloudBlocked) {
             panel.startOrFinishListening()
             return
         }
@@ -247,7 +213,7 @@ FocusScope {
         const entry = voiceModel.get(idx)
         if (entry.isDesign || entry.voiceId === "") return
         if (entry.kind === "builtin" && !entry.installed) return
-        if (entry.kind !== "builtin" && !AppAi.hasKey) return
+        if (entry.kind !== "builtin" && !AppAi.canSpeakWith(entry.voiceId)) return
         panel.preview(entry.voiceId)
     }
 
@@ -275,31 +241,33 @@ FocusScope {
     function openVoicesSettings() { panel.close(); panel.showSettingsRequested("listening") }
 
     function show(openOffline) {
-        panel.open = true
-        panel.offlineDrawerOpen = openOffline === true
-        panel.keyboardActive = false
-        searchDebounce.stop()
-        panel.query = ""
-        panel.debouncedQuery = ""
+        panel.open = true; panel.offlineDrawerOpen = openOffline === true; panel.keyboardActive = false
+        searchDebounce.stop(); panel.query = ""; panel.debouncedQuery = ""
         panel.builtinFilter = AppReader.language !== "" ? "__book__" : ""
-        panel.source = !AppVoicePacks.supported ? "gemini"
-                     : panel.builtinVoice || !AppAi.hasKey ? "builtin" : "gemini"
-        if (AppAi.hasKey) AppVoices.refresh()
-        panel.syncVoiceModel()
-        panel.resetListPosition()
-        panel.sampleWanted()
-        panel.forceActiveFocus()
+        const voiceId = String(AppNarration.voice || "")
+        const voiceProv = helper.cloudProviderIdForVoice(voiceId)
+        const explicitCloud = voiceId.startsWith("openai:") || voiceId.startsWith("elevenlabs:")
+        if (!AppVoicePacks.supported || explicitCloud) {
+            panel.source = "cloud"
+            if (voiceProv !== "" && AppAi.cloudVoiceProvider !== voiceProv) AppAi.cloudVoiceProvider = voiceProv
+        } else if (panel.builtinVoice || panel.studioVoice || !AppAi.hasAnyCloudSpeechKey) {
+            panel.source = "builtin"
+        } else {
+            panel.source = "cloud"
+            if (voiceProv !== "" && AppAi.canSpeakWithProvider(voiceProv) && AppAi.cloudVoiceProvider !== voiceProv)
+                AppAi.cloudVoiceProvider = voiceProv
+        }
+        if (panel.source === "cloud" && AppAi.canSpeakWithProvider(AppAi.cloudVoiceProvider))
+            AppVoices.refresh(false, AppAi.cloudVoiceProvider)
+        panel.syncVoiceModel(); panel.resetListPosition(); panel.sampleWanted(); panel.forceActiveFocus()
     }
 
     function close() {
         if (!panel.open) return
-        panel.open = false
-        panel.keyboardActive = false
-        AppVoices.stopPreview()
+        panel.open = false; panel.keyboardActive = false; AppVoices.stopPreview()
         if (panel.resumeAfter) { panel.resumeAfter = false; AppNarration.resume() }
         panel.closed()
     }
-
     Component.onDestruction: AppVoices.stopPreview()
 
     function preview(voiceId: string) {
@@ -314,12 +282,10 @@ FocusScope {
         AppVoices.stopPreview()
         if (kind === "builtin" && !installed) {
             if (AppVoicePacks.busy) return
-            panel.pendingVoice = voiceId
-            panel.pendingPack = packId
-            AppVoicePacks.installVoice(voiceId)
+            panel.pendingVoice = voiceId; panel.pendingPack = packId; AppVoicePacks.installVoice(voiceId)
             return
         }
-        if (kind !== "builtin" && !AppAi.hasKey) return
+        if (kind !== "builtin" && !AppAi.canSpeakWith(voiceId)) return
         AppNarration.setVoice(voiceId, displayName)
     }
 
@@ -368,12 +334,9 @@ FocusScope {
     }
 
     x: 0; y: 0; z: 10
-    width: panel.parent ? panel.parent.width : 0
-    height: panel.parent ? panel.parent.height : 0
-    visible: panel.opacity > 0.01
-    opacity: panel.open ? 1 : 0
-    Accessible.role: Accessible.Dialog
-    Accessible.name: qsTr("Choose a narrator")
+    width: panel.parent ? panel.parent.width : 0; height: panel.parent ? panel.parent.height : 0
+    visible: panel.opacity > 0.01; opacity: panel.open ? 1 : 0
+    Accessible.role: Accessible.Dialog; Accessible.name: qsTr("Choose a narrator")
     Behavior on opacity { NumberAnimation { duration: AppTheme.reducedMotion ? 0 : (panel.open ? 180 : 130); easing.type: Easing.OutCubic } }
 
     Rectangle {
@@ -387,6 +350,7 @@ FocusScope {
         property string voiceId: ""; property string voiceName: ""; property string voiceTitle: ""
         property string voiceKind: ""; property string voiceAccent: ""; property string voiceGender: ""
         property string voiceNote: ""; property string voiceSummary: ""; property string voiceEngine: ""
+        property string voiceProvider: ""; property string voiceProviderName: ""
         property string packId: ""; property real packBytes: 0; property bool installed: false
         property real expiresMs: 0; property bool badgeSuggested: false; property bool keyboardHighlighted: false
         property bool confirming: false
@@ -396,12 +360,15 @@ FocusScope {
         readonly property bool previewingThis: row.voiceId !== "" && AppVoices.previewing === row.voiceId
         readonly property bool needsDownload: row.voiceKind === "builtin" && !row.installed
         readonly property bool downloadingThis: AppVoicePacks.busy && row.needsDownload && panel.pendingVoice === row.voiceId
-        readonly property bool needsKey: row.voiceKind !== "builtin" && !AppAi.hasKey
+        readonly property bool needsKey: {
+            void(AppAi.cloudVoiceProviders)
+            return row.voiceKind !== "builtin" && !AppAi.canSpeakWith(row.voiceId)
+        }
         readonly property string accentTag: helper.voiceAccentTag(row.displayName, row.voiceAccent, row.voiceGender)
         readonly property string subtitleText: {
             void(AppLocalSpeech.averageSpeed)
             return helper.voiceSubtitle(row.voiceKind, row.voiceId, row.voiceEngine, row.voiceNote,
-                                        row.voiceSummary, row.installed, row.packBytes, row.expiresMs)
+                                        row.voiceSummary, row.installed, row.packBytes, row.expiresMs, row.voiceProviderName)
         }
 
         Timer { running: row.confirming; interval: 4000; onTriggered: row.confirming = false }
@@ -410,7 +377,15 @@ FocusScope {
             if (row.voiceKind !== "designed") return
             if (!row.confirming) { row.confirming = true; return }
             row.confirming = false
-            if (AppNarration.voice === row.voiceId) AppNarration.setVoice("sulafat", "Sulafat")
+            if (AppNarration.voice === row.voiceId) {
+                if (row.voiceProvider === "openai") AppNarration.setVoice("openai:marin", "Marin")
+                else if (row.voiceProvider === "elevenlabs") {
+                    const fallback = AppVoices.suggestions(AppReader.language)
+                    const first = fallback.length > 0 ? fallback[0] : null
+                    if (first && first.id) AppNarration.setVoice(String(first.id), String(first.title || first.name || ""))
+                    else AppNarration.setVoice("sulafat", "Sulafat")
+                } else AppNarration.setVoice("sulafat", "Sulafat")
+            }
             AppVoices.forget(row.voiceId)
         }
 
@@ -486,7 +461,7 @@ FocusScope {
             VoiceFullCastSection.PreviewButton {
                 visible: !row.needsDownload; Layout.alignment: Qt.AlignVCenter
                 voiceId: row.voiceId; enabled: !row.needsKey
-                disabledTip: qsTr("Add your Gemini API key to preview")
+                disabledTip: qsTr("Add your %1 API key to preview").arg(row.voiceProviderName !== "" ? row.voiceProviderName : String(panel.activeVoiceProvider.name || qsTr("cloud")))
                 onPreviewRequested: (vid) => panel.preview(vid)
             }
             Item {
@@ -518,6 +493,7 @@ FocusScope {
         required property string name; required property string title; required property string kind
         required property string accent; required property string gender; required property string note
         required property string summary; required property string engine; required property string packId
+        required property string provider; required property string providerName
         required property real packBytes; required property bool installed; required property bool badgeSuggested
         required property real expiresMs
 
@@ -536,6 +512,7 @@ FocusScope {
             voiceId: delWrap.voiceId; voiceName: delWrap.name; voiceTitle: delWrap.title
             voiceKind: delWrap.kind; voiceAccent: delWrap.accent; voiceGender: delWrap.gender
             voiceNote: delWrap.note; voiceSummary: delWrap.summary; voiceEngine: delWrap.engine
+            voiceProvider: delWrap.provider; voiceProviderName: delWrap.providerName
             packId: delWrap.packId; packBytes: delWrap.packBytes; installed: delWrap.installed
             expiresMs: delWrap.expiresMs; badgeSuggested: delWrap.badgeSuggested; keyboardHighlighted: delWrap.kbHighlight
         }
@@ -587,15 +564,13 @@ FocusScope {
 
             // === 1. Fixed Header ===
             VoiceOfflineDrawer.PanelHeader {
-                Layout.fillWidth: true
-                source: panel.source
-                offlineDrawerOpen: panel.offlineDrawerOpen
+                Layout.fillWidth: true; source: panel.source; offlineDrawerOpen: panel.offlineDrawerOpen
+                cloudSubtitle: panel.activeVoiceProviderReady ? String(panel.activeVoiceProvider.name || qsTr("Connected")) : qsTr("Needs your key")
                 onToggleOfflineDrawer: panel.offlineDrawerOpen = !panel.offlineDrawerOpen
-                onCloseRequested: panel.close()
-                onSourceSelected: (nextSource) => panel.switchSource(nextSource)
+                onCloseRequested: panel.close(); onSourceSelected: (nextSource) => panel.switchSource(nextSource)
             }
 
-            // === 2. Offline Drawer + Filter Bar + Banners + Virtualized List ===
+            // === 2. Offline Drawer + Cloud Provider Bar + Filter Bar + Banners + Virtualized List ===
             Item {
                 Layout.fillWidth: true; Layout.fillHeight: true; clip: true
                 ColumnLayout {
@@ -610,18 +585,51 @@ FocusScope {
                         sourceComponent: VoiceOfflineDrawer { onToastMessage: (msg) => panel.toastMessage(msg) }
                     }
 
+                    RowLayout {
+                        visible: panel.source === "cloud" && AppAi.cloudVoiceProviders.length > 0
+                        Layout.fillWidth: true; Layout.leftMargin: 22; Layout.rightMargin: 18; Layout.topMargin: 10; spacing: 6
+                        Repeater {
+                            model: AppAi.cloudVoiceProviders
+                            delegate: AbstractButton {
+                                id: cpBtn
+                                required property var modelData
+                                readonly property bool selected: AppAi.cloudVoiceProvider === String(cpBtn.modelData.id || "")
+                                hoverEnabled: true; focusPolicy: Qt.TabFocus
+                                implicitWidth: cpRow.implicitWidth + 18; implicitHeight: 26
+                                Accessible.role: Accessible.RadioButton; Accessible.checked: cpBtn.selected
+                                Accessible.name: String(cpBtn.modelData.name || cpBtn.modelData.id || "")
+                                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                onClicked: panel.switchCloudProvider(String(cpBtn.modelData.id || ""))
+                                background: Rectangle {
+                                    radius: Ui.radius(6, AppTheme.radius)
+                                    color: cpBtn.selected ? AppTheme.accentSoft : cpBtn.hovered ? Ui.tint(AppTheme.ink1, 0.07) : Ui.tint(AppTheme.ink1, 0.04)
+                                    border.width: 1; border.color: cpBtn.selected ? Ui.tint(AppTheme.accent, 0.55) : Ui.tint(AppTheme.ink1, 0.08)
+                                    Behavior on color { enabled: !AppTheme.reducedMotion; ColorAnimation { duration: 100 } }
+                                    Rectangle { anchors.fill: parent; anchors.margins: -2; visible: cpBtn.visualFocus; radius: Ui.radius(8, AppTheme.radius); color: "transparent"; border.width: 2; border.color: AppTheme.accent }
+                                }
+                                contentItem: Item {
+                                    Row {
+                                        id: cpRow; anchors.centerIn: parent; spacing: 5
+                                        Rectangle { visible: !!cpBtn.modelData.hasKey; anchors.verticalCenter: parent.verticalCenter; width: 6; height: 6; radius: 3; color: AppTheme.positive }
+                                        Label { anchors.verticalCenter: parent.verticalCenter; text: String(cpBtn.modelData.name || cpBtn.modelData.id || ""); color: cpBtn.selected ? AppTheme.accentInk : AppTheme.ink2; font.pixelSize: 12; font.weight: cpBtn.selected ? Font.DemiBold : Font.Normal }
+                                    }
+                                }
+                            }
+                        }
+                        Item { Layout.fillWidth: true }
+                    }
+
                     VoiceOfflineDrawer.FilterBar {
                         id: filterBar
-                        Layout.fillWidth: true; Layout.leftMargin: 22; Layout.rightMargin: 18; Layout.topMargin: 10; Layout.bottomMargin: 8
-                        source: panel.source
-                        query: panel.query
-                        builtinFilter: panel.builtinFilter
+                        Layout.fillWidth: true; Layout.leftMargin: 22; Layout.rightMargin: 18
+                        Layout.topMargin: panel.source === "cloud" && AppAi.cloudVoiceProviders.length > 0 ? 8 : 10; Layout.bottomMargin: 8
+                        source: panel.source; query: panel.query; builtinFilter: panel.builtinFilter
+                        providerName: String(panel.activeVoiceProvider.name || ""); cloudReady: panel.activeVoiceProviderReady
                         languageOptions: panel.builtinLanguageOptions
                         onFilterSelected: (code) => { panel.builtinFilter = code; panel.allBuiltins = true; panel.resetListPosition() }
                         onQueryChangedByUser: (text) => panel.updateQuery(text)
                         onMoveHighlight: (delta) => panel.moveHighlight(delta)
-                        onActivateHighlighted: panel.activateHighlighted()
-                        onEscapeSearch: panel.forceActiveFocus()
+                        onActivateHighlighted: panel.activateHighlighted(); onEscapeSearch: panel.forceActiveFocus()
                     }
 
                     VoiceOfflineDrawer.PackProgressCard {
@@ -634,8 +642,8 @@ FocusScope {
                         visible: panel.activeProblem !== ""
                         Layout.fillWidth: true; Layout.leftMargin: 18; Layout.rightMargin: 18; Layout.bottomMargin: 8
                         message: panel.activeProblem
-                        showRetry: panel.source === "gemini" && AppAi.hasKey && !AppVoices.loading
-                        onRetryRequested: AppVoices.refresh(true)
+                        showRetry: panel.source === "cloud" && panel.activeVoiceProviderReady && !AppVoices.loading
+                        onRetryRequested: AppVoices.refresh(true, AppAi.cloudVoiceProvider)
                     }
 
                     ListView {
@@ -652,21 +660,23 @@ FocusScope {
                         header: Item {
                             id: listHeader
                             readonly property bool showFullCast: panel.open && labsSettings.fullCast && AppCast.available
-                            readonly property bool hasHeader: (panel.source === "gemini" && (!AppAi.hasKey || AppVoices.loading)) || listHeader.showFullCast
+                            readonly property bool hasHeader: (panel.source === "cloud" && (!panel.activeVoiceProviderReady || AppVoices.loading)) || listHeader.showFullCast
                             width: voiceList.width; visible: listHeader.hasHeader
                             implicitHeight: listHeader.hasHeader ? headerCards.implicitHeight + 10 : 0; height: listHeader.implicitHeight
                             ColumnLayout {
                                 id: headerCards; x: 14; y: 2; width: listHeader.width - 28; spacing: 8
                                 VoiceOfflineDrawer.GeminiKeyCard {
-                                    Layout.fillWidth: true; visible: panel.source === "gemini" && !AppAi.hasKey
-                                    onAddKeyRequested: { panel.close(); panel.showSettingsRequested("intelligence") }
+                                    Layout.fillWidth: true; visible: panel.source === "cloud" && !panel.activeVoiceProviderReady
+                                    providerId: String(panel.activeVoiceProvider.id || "")
+                                    providerName: String(panel.activeVoiceProvider.name || qsTr("Cloud"))
+                                    onAddKeyRequested: panel.openVoicesSettings()
                                     onUseOfflineRequested: panel.switchSource("builtin")
                                 }
                                 RowLayout {
                                     Layout.fillWidth: true; Layout.leftMargin: 8; Layout.rightMargin: 8
-                                    visible: panel.source === "gemini" && AppVoices.loading; spacing: 8
-                                    BusyIndicator { implicitWidth: 16; implicitHeight: 16; running: panel.source === "gemini" && AppVoices.loading }
-                                    Label { Layout.fillWidth: true; text: qsTr("Fetching the voices…"); color: AppTheme.ink3; font.pixelSize: 12 }
+                                    visible: panel.source === "cloud" && AppVoices.loading; spacing: 8
+                                    BusyIndicator { implicitWidth: 16; implicitHeight: 16; running: panel.source === "cloud" && AppVoices.loading }
+                                    Label { Layout.fillWidth: true; text: qsTr("Fetching %1 voices…").arg(String(panel.activeVoiceProvider.name || "")); color: AppTheme.ink3; font.pixelSize: 12 }
                                 }
                                 Loader {
                                     id: fullCastLoader
@@ -678,11 +688,12 @@ FocusScope {
 
                         footer: Item {
                             id: listFooter
-                            readonly property bool showEmpty: voiceModel.count === 0 && !(panel.source === "gemini" && (AppVoices.loading || !AppAi.hasKey))
+                            readonly property bool showEmpty: voiceModel.count === 0 && !(panel.source === "cloud" && (AppVoices.loading || !panel.activeVoiceProviderReady))
                             readonly property bool showMoreBtn: panel.hiddenBuiltinCount > 0
                                 || (panel.source === "builtin" && panel.builtinFilter === "__book__"
                                     && panel.debouncedQuery.trim() === "" && panel.allBuiltins && panel.hasInstalledForBook)
-                            readonly property bool showEconomy: panel.source === "gemini" && AppAi.hasKey && panel.debouncedQuery.trim() === ""
+                            readonly property bool showEconomy: panel.source === "cloud" && panel.activeVoiceProviderReady
+                                && !!panel.activeVoiceProvider.supportsEconomy && panel.debouncedQuery.trim() === ""
                             readonly property bool hasFooter: listFooter.showEmpty || listFooter.showMoreBtn || listFooter.showEconomy
                             width: voiceList.width; visible: listFooter.hasFooter
                             implicitHeight: listFooter.hasFooter ? footerCol.implicitHeight + 12 : 0; height: listFooter.implicitHeight
@@ -692,7 +703,9 @@ FocusScope {
                                     Layout.fillWidth: true; Layout.leftMargin: 8; Layout.rightMargin: 8; visible: listFooter.showEmpty; spacing: 8
                                     Label {
                                         Layout.fillWidth: true; color: AppTheme.ink3; font.pixelSize: 12
-                                        text: panel.debouncedQuery.trim() !== "" ? qsTr("No voice matches.") : qsTr("No built-in voice matches this filter.")
+                                        text: panel.debouncedQuery.trim() !== "" ? qsTr("No voice matches.")
+                                            : panel.source === "cloud" ? qsTr("No %1 voices available yet.").arg(String(panel.activeVoiceProvider.name || ""))
+                                            : qsTr("No built-in voice matches this filter.")
                                     }
                                     TextButton { visible: panel.query !== ""; size: "compact"; ghost: true; text: qsTr("Clear filter"); onClicked: panel.updateQuery("") }
                                 }
@@ -701,7 +714,11 @@ FocusScope {
                                     text: panel.allBuiltins ? qsTr("Show fewer voices") : qsTr("Show %1 more voices for this language…").arg(panel.hiddenBuiltinCount)
                                     onClicked: panel.allBuiltins = !panel.allBuiltins
                                 }
-                                VoiceOfflineDrawer.FlashLiteCard { Layout.fillWidth: true; visible: listFooter.showEconomy }
+                                VoiceOfflineDrawer.FlashLiteCard {
+                                    Layout.fillWidth: true; visible: listFooter.showEconomy
+                                    titleText: String(panel.activeVoiceProvider.economyLabel || qsTr("Lower-cost voice"))
+                                    descriptionText: String(panel.activeVoiceProvider.economyDescription || "")
+                                }
                             }
                         }
                     }
@@ -718,10 +735,8 @@ FocusScope {
                     anchors.topMargin: 12; anchors.leftMargin: 22; anchors.rightMargin: 22; spacing: 10
 
                     VoiceOfflineDrawer.StyleRow {
-                        visible: panel.source === "gemini" && AppAi.hasKey
-                        Layout.fillWidth: true
-                        styleDisabled: panel.styleDisabled
-                        sheetWidth: sheetCard.width
+                        visible: panel.source === "cloud" && panel.activeVoiceProviderReady
+                        Layout.fillWidth: true; styleDisabled: panel.styleDisabled; sheetWidth: sheetCard.width
                     }
 
                     RowLayout {
@@ -761,8 +776,7 @@ FocusScope {
                             }
                         }
                         TextButton {
-                            primary: true
-                            enabled: !AppVoicePacks.busy || AppAi.canSpeakWith(AppNarration.voice)
+                            primary: true; enabled: !AppVoicePacks.busy || AppAi.canSpeakWith(AppNarration.voice)
                             text: AppNarration.active && AppNarration.playing ? qsTr("Done") : qsTr("Listen")
                             onClicked: panel.startOrFinishListening()
                         }

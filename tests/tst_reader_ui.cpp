@@ -3,11 +3,13 @@
 #include "ai/aiservices.h"
 #include "ai/booksearch.h"
 #include "ai/companion.h"
+#include "ai/elevenlabsprovider.h"
 #include "ai/gemini.h"
 #include "ai/illustrator.h"
 #include "ai/keystore.h"
 #include "ai/localmodels.h"
 #include "ai/localsetup.h"
+#include "ai/openaicompatprovider.h"
 #include "app/appcontext.h"
 #include "app/instance.h"
 #include "app/notifier.h"
@@ -2798,6 +2800,139 @@ Item {
     QVERIFY(cpQml.contains(QStringLiteral("id: streamThrottle")));
     QVERIFY(cpQml.contains(QStringLiteral("onClosed: picturePreview.item = null")) ||
             cpQml.contains(QStringLiteral("onClosed: item = null")));
+
+    // 10. Multi-provider Cloud Voices QML smoke checks (VoicePanel + SettingsListening
+    //     across openai, elevenlabs, and gemini with zero QML warnings).
+    {
+        const QString cfgSettingsPath =
+            QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) + QStringLiteral("/settings.ini");
+        auto restoreVoiceSettings = qScopeGuard([&] {
+            QSettings s(cfgSettingsPath, QSettings::IniFormat);
+            s.remove(QStringLiteral("ai/cloudVoiceProvider"));
+            s.remove(QStringLiteral("ai/elevenLabsModel"));
+            s.remove(QStringLiteral("listen"));
+        });
+
+        GeminiProvider mpGemini;
+        OpenAiCompatProvider mpOpenAi(OpenAiCompatProvider::Preset::OpenAi);
+        ElevenLabsProvider mpElevenLabs;
+        MemoryKeyStore mpKeys;
+        QVERIFY(mpKeys.save(QStringLiteral("openai"), QStringLiteral("sk-test-openai-key-1234")));
+        QVERIFY(mpKeys.save(QStringLiteral("elevenlabs"), QStringLiteral("el-test-elevenlabs-key-1234")));
+        QVERIFY(mpKeys.save(QStringLiteral("gemini"), QStringLiteral("gm-test-gemini-key-1234")));
+
+        AiServices mpAi(&mpGemini, &mpKeys, library.database().connectionName());
+        mpAi.registerCloudProvider(QStringLiteral("openai"), &mpOpenAi);
+        mpAi.registerCloudProvider(QStringLiteral("elevenlabs"), &mpElevenLabs);
+        VoicePacks mpVoicePacks(dir.filePath(QStringLiteral("mp-voices")), nullptr, QStringLiteral("aarch64"),
+                                packsManifest(QStringLiteral("http://127.0.0.1/")));
+        LocalSpeech mpLocalSpeech(&mpVoicePacks);
+        mpAi.setLocalSpeech(&mpLocalSpeech);
+        VoiceCatalog mpVoices(&mpAi, &audioCache, &reader, library.database().connectionName(),
+                              dir.filePath(QStringLiteral("mp-voices.json")));
+        Narration mpNarration(&mpAi, &audioCache, &reader, &library);
+        mpNarration.m_player->setHeadless(true);
+        Cast mpCast(&mpAi, &audioCache, &reader, &library, &mpVoices, &mpVoicePacks);
+        Download mpDownload(&mpAi, &audioCache, &reader, &mpNarration);
+        Audiobook mpAudiobook(&audioCache, &mpDownload, &reader, &library);
+
+        // Seed cached voices for all 3 providers so refresh(false) never performs network I/O.
+        mpVoices.setVoicesForProvider(QStringLiteral("openai"), OpenAiCompatProvider::builtinOpenAiVoices());
+        Ai::Voice elVoice;
+        elVoice.id = QStringLiteral("elevenlabs:21m00Tcm4TlvDq8ikWAM");
+        elVoice.name = QStringLiteral("Rachel");
+        elVoice.provider = QStringLiteral("elevenlabs");
+        elVoice.persona = QStringLiteral("Storyteller");
+        elVoice.description = QStringLiteral("Warm narrative voice");
+        mpVoices.setVoicesForProvider(QStringLiteral("elevenlabs"), {elVoice});
+        Ai::Voice gemVoice;
+        gemVoice.id = QStringLiteral("sulafat");
+        gemVoice.name = QStringLiteral("Sulafat");
+        gemVoice.provider = QStringLiteral("gemini");
+        gemVoice.persona = QStringLiteral("Storyteller");
+        mpVoices.setVoicesForProvider(QStringLiteral("gemini"), {gemVoice});
+
+        ClothboundQml::ScopedOverrides mpScope;
+        mpScope.services = qmlScope.services;
+        mpScope.services.ai = &mpAi;
+        mpScope.services.narration = &mpNarration;
+        mpScope.services.voices = &mpVoices;
+        mpScope.services.voicePacks = &mpVoicePacks;
+        mpScope.services.localSpeech = &mpLocalSpeech;
+        mpScope.services.cast = &mpCast;
+        mpScope.services.audioCache = &audioCache;
+        mpScope.services.download = &mpDownload;
+        mpScope.services.audiobook = &mpAudiobook;
+        mpScope.services.runtime = &mpScope.runtime;
+        mpScope.runtime.setSettingsUrl(QUrl::fromLocalFile(dir.filePath(QStringLiteral("mp-settings.ini"))));
+
+        QQmlEngine mpEngine;
+        mpEngine.addImportPath(srcRoot + QStringLiteral("/ui/style"));
+        QList<QQmlError> mpWarnings;
+        QObject::connect(&mpEngine, &QQmlEngine::warnings, &mpEngine,
+                         [&](const QList<QQmlError> &errs) { mpWarnings.append(errs); });
+
+        const QVariantMap mpLook{
+            {QStringLiteral("bg"), QStringLiteral("#FAF6EE")},
+            {QStringLiteral("fg"), QStringLiteral("#26221D")},
+            {QStringLiteral("muted"), QStringLiteral("#787066")},
+            {QStringLiteral("line"), QStringLiteral("#E2DCD0")},
+            {QStringLiteral("popover"), QStringLiteral("#FDFAF3")},
+            {QStringLiteral("link"), QStringLiteral("#8A5A12")},
+            {QStringLiteral("dark"), false},
+        };
+
+        QQmlComponent vpComp(&mpEngine, QUrl::fromLocalFile(srcRoot + QStringLiteral("/ui/audio/VoicePanel.qml")));
+        QVERIFY2(vpComp.status() == QQmlComponent::Ready, qPrintable(vpComp.errorString()));
+        std::unique_ptr<QObject> vpObj(vpComp.createWithInitialProperties({
+            {QStringLiteral("width"), 900.0},
+            {QStringLiteral("height"), 680.0},
+            {QStringLiteral("look"), mpLook},
+        }));
+        QVERIFY(vpObj != nullptr);
+
+        QQmlComponent slComp(&mpEngine, QUrl::fromLocalFile(srcRoot + QStringLiteral("/ui/settings/SettingsListening.qml")));
+        QVERIFY2(slComp.status() == QQmlComponent::Ready, qPrintable(slComp.errorString()));
+        std::unique_ptr<QObject> slObj(slComp.createWithInitialProperties({
+            {QStringLiteral("width"), 680.0},
+        }));
+        QVERIFY(slObj != nullptr);
+
+        QVERIFY(QMetaObject::invokeMethod(vpObj.get(), "show", Q_ARG(QVariant, false)));
+        for (const QString &prov : {QStringLiteral("openai"), QStringLiteral("elevenlabs"), QStringLiteral("gemini")}) {
+            mpAi.setCloudVoiceProvider(prov);
+            QCOMPARE(mpAi.cloudVoiceProvider(), prov);
+            QVERIFY(QMetaObject::invokeMethod(vpObj.get(), "switchSource", Q_ARG(QString, QStringLiteral("cloud"))));
+            QCoreApplication::processEvents();
+        }
+
+        // Verify VoicePanel.show() auto-switches to cloud + matching provider for each voice family.
+        mpNarration.setVoice(QStringLiteral("openai:marin"), QStringLiteral("Marin"));
+        QVERIFY(QMetaObject::invokeMethod(vpObj.get(), "show", Q_ARG(QVariant, false)));
+        QCOMPARE(vpObj->property("source").toString(), QStringLiteral("cloud"));
+        QCOMPARE(mpAi.cloudVoiceProvider(), QStringLiteral("openai"));
+
+        mpNarration.setVoice(QStringLiteral("elevenlabs:21m00Tcm4TlvDq8ikWAM"), QStringLiteral("Rachel"));
+        QVERIFY(QMetaObject::invokeMethod(vpObj.get(), "show", Q_ARG(QVariant, false)));
+        QCOMPARE(vpObj->property("source").toString(), QStringLiteral("cloud"));
+        QCOMPARE(mpAi.cloudVoiceProvider(), QStringLiteral("elevenlabs"));
+
+        mpNarration.setVoice(QStringLiteral("sulafat"), QStringLiteral("Sulafat"));
+        QVERIFY(QMetaObject::invokeMethod(vpObj.get(), "show", Q_ARG(QVariant, false)));
+        QCOMPARE(vpObj->property("source").toString(), QStringLiteral("cloud"));
+        QCOMPARE(mpAi.cloudVoiceProvider(), QStringLiteral("gemini"));
+
+        // Exercise ElevenLabs model binding & unkeyed fallback card cleanly.
+        mpAi.setElevenLabsModel(QStringLiteral("eleven_v3"));
+        mpAi.setElevenLabsModel(QStringLiteral("eleven_multilingual_v2"));
+        mpAi.forgetKeyFor(QStringLiteral("gemini"));
+        QCoreApplication::processEvents();
+
+        vpObj.reset();
+        slObj.reset();
+        QCoreApplication::processEvents();
+        QVERIFY2(mpWarnings.isEmpty(), qPrintable(mpWarnings.isEmpty() ? QString() : mpWarnings.first().toString()));
+    }
 
     QVERIFY2(warnings.isEmpty(), qPrintable(warnings.isEmpty() ? QString() : warnings.first().toString()));
 }
