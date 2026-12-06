@@ -28,6 +28,6 @@ pkgbase = clothbound
 	options = !debug
 	options = !lto
 	source = clothbound-0.7.0.tar.gz::https://github.com/orcawhisperer/clothbound/archive/refs/tags/v0.7.0.tar.gz
-	sha256sums = SKIP
+	sha256sums = 8cb77a5f444ee3869582ba5b99fb2a888fbf31c6fe041c09eefd63366799c398
 
 pkgname = clothbound
