@@ -1,9 +1,12 @@
 #pragma once
 
+#include "ai/ai.h"
 #include "ai/companionstore.h"
 
+#include <QList>
 #include <QObject>
 #include <QPointer>
+#include <QStringList>
 #include <QVariantList>
 #include <atomic>
 #include <memory>
@@ -93,7 +96,10 @@ private:
     void stopInternal(bool silent);
     void fail(const QString &problem, bool isConfig = false);
     void draw(const QString &prompt, const QString &caption, int chapter, qint64 offset, const QString &styleId,
-              const QString &passage);
+              const QString &passage, const QStringList &sceneCharacters);
+    void submitImageRequest(const QString &prompt, const QString &caption, int chapter, qint64 offset,
+                            const QString &styleId, const QString &passage, const QStringList &sceneCharacters,
+                            int bookId, int generation, const QList<Ai::ImageRequest::ReferenceImage> &references);
     QString suggestedFileName(int id, QString *sourceOut = nullptr) const;
     void clearPendingSave();
 

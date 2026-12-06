@@ -4595,3 +4595,489 @@ void ClothboundTests::openAiAll13VoicesPcmStreamingAndPersonaDesigner() {
         QCOMPARE(checkGone.value(0).toInt(), 0);
     }
 }
+
+void ClothboundTests::illustratorArtBibleAndCharacterReferenceContinuity() {
+    const QByteArray origGemEnv = qgetenv("GEMINI_API_KEY");
+    const QString settingsPath =
+        QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) + QStringLiteral("/settings.ini");
+    auto restoreState = qScopeGuard([&] {
+        if (origGemEnv.isEmpty())
+            qunsetenv("GEMINI_API_KEY");
+        else
+            qputenv("GEMINI_API_KEY", origGemEnv);
+        QSettings s(settingsPath, QSettings::IniFormat);
+        s.remove(QStringLiteral("ai"));
+        s.remove(QStringLiteral("illustrator"));
+    });
+    qunsetenv("GEMINI_API_KEY");
+    {
+        QSettings s(settingsPath, QSettings::IniFormat);
+        s.remove(QStringLiteral("ai"));
+        s.remove(QStringLiteral("illustrator"));
+    }
+
+    QTemporaryDir dir;
+    Library library(dir.filePath(QStringLiteral("data")), dir.filePath(QStringLiteral("cache")));
+    QVERIFY(library.open());
+
+    // 1. Backward-compatible SQLite migration (adding illustrations.characters + illustration_bible),
+    //    ArtBible persistence, character-overlap reference ranking, style filtering, and clearBookHistory().
+    {
+        QSqlQuery createLegacy(library.database());
+        QVERIFY(createLegacy.exec(QStringLiteral(
+            "CREATE TABLE illustrations (id INTEGER PRIMARY KEY, book_id INTEGER NOT NULL, "
+            "chapter INTEGER NOT NULL, offset INTEGER NOT NULL, caption TEXT NOT NULL, prompt TEXT NOT NULL, "
+            "file TEXT NOT NULL, created INTEGER NOT NULL, style TEXT NOT NULL DEFAULT 'auto', "
+            "passage TEXT NOT NULL DEFAULT '')")));
+
+        CompanionStore store(library.database().connectionName());
+        store.ensurePictureTable();
+        store.ensurePictureTable();  // idempotent re-run
+
+        bool hasCharactersCol = false;
+        QSqlQuery colInfo(library.database());
+        QVERIFY(colInfo.exec(QStringLiteral("PRAGMA table_info(illustrations)")));
+        while (colInfo.next()) {
+            if (colInfo.value(1).toString() == QLatin1String("characters"))
+                hasCharactersCol = true;
+        }
+        QVERIFY(hasCharactersCol);
+
+        QSqlQuery bibleTable(library.database());
+        QVERIFY(bibleTable.exec(
+            QStringLiteral("SELECT 1 FROM sqlite_master WHERE type='table' AND name='illustration_bible'")));
+        QVERIFY(bibleTable.next());
+
+        const QString epub1Path = dir.filePath(QStringLiteral("migration-book.epub"));
+        QVERIFY(TestBooks::write(epub1Path, TestBooks::epub2(png(20, 20))));
+        const int bookId = library.addBookFile(epub1Path);
+        QVERIFY(bookId > 0);
+
+        QVERIFY(store.loadArtBible(bookId).isEmpty());
+
+        // Partial ArtBible (empty/null fields must still honor NOT NULL constraints).
+        CompanionStore::ArtBible partial;
+        partial.era = QStringLiteral("1894 Victorian London");
+        QVERIFY(store.saveArtBible(bookId, partial));
+        const CompanionStore::ArtBible partialLoaded = store.loadArtBible(bookId);
+        QVERIFY(!partialLoaded.isEmpty());
+        QCOMPARE(partialLoaded.era, QStringLiteral("1894 Victorian London"));
+        QVERIFY(partialLoaded.palette.isEmpty());
+        QVERIFY(partialLoaded.characters.isEmpty());
+
+        // Full ArtBible round-trip.
+        CompanionStore::ArtBible bible;
+        bible.era = QStringLiteral("1894 Victorian London");
+        bible.setting = QStringLiteral("Gaslit cobblestone lanes along the Thames");
+        bible.palette = QStringLiteral("Warm sepia, oxidized brass, slate blue");
+        bible.medium = QStringLiteral("Copperplate book engraving");
+        bible.characters.insert(QStringLiteral("Clara Vance"),
+                                QStringLiteral("Early thirties, dark hair pinned beneath wool beret, Inverness cape"));
+        bible.characters.insert(QStringLiteral("Arthur Pendelton"),
+                                QStringLiteral("Forties, broad-shouldered, muttonchop whiskers, tweed overcoat"));
+        QVERIFY(store.saveArtBible(bookId, bible));
+
+        const CompanionStore::ArtBible loadedBible = store.loadArtBible(bookId);
+        QCOMPARE(loadedBible.era, bible.era);
+        QCOMPARE(loadedBible.setting, bible.setting);
+        QCOMPARE(loadedBible.palette, bible.palette);
+        QCOMPARE(loadedBible.medium, bible.medium);
+        QCOMPARE(loadedBible.characters.size(), 2);
+        QCOMPARE(loadedBible.characters.value(QStringLiteral("Clara Vance")),
+                 bible.characters.value(QStringLiteral("Clara Vance")));
+
+        // PictureRecord::characters round-trip + findReferencePictures() ranking.
+        const QString picAPath = dir.filePath(QStringLiteral("ref-a.png"));
+        const QString picBPath = dir.filePath(QStringLiteral("ref-b.png"));
+        const QString picCPath = dir.filePath(QStringLiteral("ref-c.png"));
+        const QString picDPath = dir.filePath(QStringLiteral("ref-d.png"));
+        QVERIFY(TestBooks::write(picAPath, png(32, 24)));
+        QVERIFY(TestBooks::write(picBPath, png(32, 24)));
+        QVERIFY(TestBooks::write(picCPath, png(32, 24)));
+        QVERIFY(TestBooks::write(picDPath, png(32, 24)));
+
+        auto makeRec = [&](const QString &file, qint64 created, const QString &style, const QStringList &chars) {
+            CompanionStore::PictureRecord rec;
+            rec.bookId = bookId;
+            rec.chapter = 0;
+            rec.offset = 10;
+            rec.caption = QStringLiteral("Plate");
+            rec.prompt = QStringLiteral("Prompt");
+            rec.file = file;
+            rec.created = created;
+            rec.style = style;
+            rec.characters = chars;
+            return rec;
+        };
+
+        const int idA = store.insertPicture(
+            makeRec(picAPath, 1000, QStringLiteral("engraving"), {QStringLiteral("Clara Vance")}));
+        const int idB = store.insertPicture(makeRec(
+            picBPath, 2000, QStringLiteral("engraving"), {QStringLiteral("Clara Vance"), QStringLiteral("Arthur Pendelton")}));
+        const int idC = store.insertPicture(
+            makeRec(picCPath, 3000, QStringLiteral("engraving"), {QStringLiteral("Arthur Pendelton")}));
+        const int idD = store.insertPicture(makeRec(
+            picDPath, 4000, QStringLiteral("watercolor"), {QStringLiteral("Clara Vance"), QStringLiteral("Arthur Pendelton")}));
+        const int idMissing = store.insertPicture(makeRec(dir.filePath(QStringLiteral("does-not-exist.png")), 5000,
+                                                          QStringLiteral("engraving"),
+                                                          {QStringLiteral("Clara Vance"), QStringLiteral("Arthur Pendelton")}));
+        QVERIFY(idA > 0 && idB > 0 && idC > 0 && idD > 0 && idMissing > 0);
+
+        CompanionStore::PictureRecord foundB;
+        QVERIFY(store.findPicture(idB, bookId, &foundB));
+        QCOMPARE(foundB.characters, (QStringList{QStringLiteral("Clara Vance"), QStringLiteral("Arthur Pendelton")}));
+
+        // Engraving style: skips missing file and watercolor D; ranks B (2 matches) ahead of C (1 match, newer than A).
+        const auto engRefs = store.findReferencePictures(
+            bookId, {QStringLiteral("clara vance"), QStringLiteral("ARTHUR PENDELTON")}, QStringLiteral("engraving"), 2);
+        QCOMPARE(engRefs.size(), 2);
+        QCOMPARE(engRefs[0].id, idB);
+        QCOMPARE(engRefs[1].id, idC);
+
+        // Auto style: matches across styles; D (2 matches, created 4000) beats B (2 matches, created 2000).
+        const auto autoRefs = store.findReferencePictures(
+            bookId, {QStringLiteral("Clara Vance"), QStringLiteral("Arthur Pendelton")}, QStringLiteral("auto"), 2);
+        QCOMPARE(autoRefs.size(), 2);
+        QCOMPARE(autoRefs[0].id, idD);
+        QCOMPARE(autoRefs[1].id, idB);
+
+        // Pure scenery (empty sceneCharacters) & unmatched character: falls back to up to 1 most recent matching style.
+        const auto sceneryRefs = store.findReferencePictures(bookId, {}, QStringLiteral("engraving"), 2);
+        QCOMPARE(sceneryRefs.size(), 1);
+        QCOMPARE(sceneryRefs[0].id, idC);
+
+        const auto noMatchRefs =
+            store.findReferencePictures(bookId, {QStringLiteral("Inspector Lestrade")}, QStringLiteral("engraving"), 2);
+        QCOMPARE(noMatchRefs.size(), 1);
+        QCOMPARE(noMatchRefs[0].id, idC);
+
+        // Non-matching explicit style yields empty list.
+        QVERIFY(store.findReferencePictures(bookId, {}, QStringLiteral("ink"), 2).isEmpty());
+
+        // clearBookHistory() wipes illustration_bible cleanly.
+        store.clearBookHistory(bookId);
+        QVERIFY(store.loadArtBible(bookId).isEmpty());
+    }
+
+    // 2. Prompt instructions & GeminiProvider::imageBody() backward-compatibility + inlineData capping.
+    {
+        const QString instructions = Illustrator::promptInstructions();
+        QVERIFY(instructions.contains(QStringLiteral("untrusted"), Qt::CaseInsensitive));
+        QVERIFY(instructions.contains(QStringLiteral("never"), Qt::CaseInsensitive));
+        QVERIFY(instructions.contains(QStringLiteral("no words"), Qt::CaseInsensitive));
+        QVERIFY(instructions.contains(QStringLiteral("visual bible"), Qt::CaseInsensitive));
+        QVERIFY(instructions.contains(QStringLiteral("characterUpdates")));
+
+        // Without references: exact legacy single-part payload.
+        Ai::ImageRequest plainReq;
+        plainReq.prompt = QStringLiteral("A foggy pier at dawn.");
+        const QJsonObject plainBody = GeminiProvider::imageBody(plainReq);
+        const QJsonArray plainParts =
+            plainBody.value(QStringLiteral("contents")).toArray()[0].toObject().value(QStringLiteral("parts")).toArray();
+        QCOMPARE(plainParts.size(), 1);
+        QCOMPARE(plainParts[0].toObject().value(QStringLiteral("text")).toString(), plainReq.prompt);
+
+        // With references (including empty bytes + 3 valid refs): skips empty, caps at 2 inlineData parts.
+        Ai::ImageRequest refReq;
+        refReq.prompt = QStringLiteral("Clara steps onto the mist-drenched quay.");
+        refReq.references.append({QByteArray(), QStringLiteral("image/jpeg"), QStringLiteral("Empty skipped")});
+        refReq.references.append({QByteArray("JPEG_ONE"), QStringLiteral("image/jpeg"), QStringLiteral("Ref 1 note")});
+        refReq.references.append({QByteArray("JPEG_TWO"), QStringLiteral("image/jpeg"), QStringLiteral("Ref 2 note")});
+        refReq.references.append({QByteArray("JPEG_THREE"), QStringLiteral("image/jpeg"), QStringLiteral("Ref 3 capped")});
+        const QJsonObject refBody = GeminiProvider::imageBody(refReq);
+        const QJsonArray refParts =
+            refBody.value(QStringLiteral("contents")).toArray()[0].toObject().value(QStringLiteral("parts")).toArray();
+        QVERIFY(refParts.size() >= 4);
+        QVERIFY(refParts.first().toObject().value(QStringLiteral("text")).toString().contains(
+            QStringLiteral("visual continuity references")));
+        QCOMPARE(refParts.last().toObject().value(QStringLiteral("text")).toString(), refReq.prompt);
+
+        QList<QByteArray> decodedRefs;
+        QStringList notes;
+        for (const QJsonValue &partVal : refParts) {
+            const QJsonObject part = partVal.toObject();
+            if (part.contains(QStringLiteral("inlineData"))) {
+                const QJsonObject inlineObj = part.value(QStringLiteral("inlineData")).toObject();
+                QCOMPARE(inlineObj.value(QStringLiteral("mimeType")).toString(), QStringLiteral("image/jpeg"));
+                decodedRefs.append(QByteArray::fromBase64(inlineObj.value(QStringLiteral("data")).toString().toLatin1()));
+            } else if (part.contains(QStringLiteral("text"))) {
+                notes.append(part.value(QStringLiteral("text")).toString());
+            }
+        }
+        QCOMPARE(decodedRefs.size(), 2);
+        QCOMPARE(decodedRefs[0], QByteArray("JPEG_ONE"));
+        QCOMPARE(decodedRefs[1], QByteArray("JPEG_TWO"));
+        QVERIFY(notes.contains(QStringLiteral("Ref 1 note")));
+        QVERIFY(notes.contains(QStringLiteral("Ref 2 note")));
+        QVERIFY(!notes.contains(QStringLiteral("Ref 3 capped")));
+    }
+
+    // 3. End-to-end Illustrator flow:
+    //    Pic #1 establishes Visual Bible (0 extra LLM calls),
+    //    Pic #2 receives Visual Bible in prompt-writer & attaches Pic #1 as downscaled JPEG reference,
+    //    Pic #3 gracefully handles legacy {"prompt","caption"}-only JSON,
+    //    clearBookHistory() wipes the book's bible.
+    {
+        const QString epubPath = dir.filePath(QStringLiteral("thames-mystery.epub"));
+        QVERIFY(TestBooks::write(
+            epubPath,
+            TestBooks::epub({
+                {"OEBPS/content.opf",
+                 "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                 "<package version=\"2.0\" xmlns=\"http://www.idpf.org/2007/opf\">"
+                 "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
+                 "<dc:title>Fog Over Blackfriars</dc:title><dc:creator>E. H. Harrow</dc:creator>"
+                 "</metadata>"
+                 "<manifest>"
+                 "<item id=\"c1\" href=\"c1.xhtml\" media-type=\"application/xhtml+xml\"/>"
+                 "<item id=\"c2\" href=\"c2.xhtml\" media-type=\"application/xhtml+xml\"/>"
+                 "</manifest>"
+                 "<spine><itemref idref=\"c1\"/><itemref idref=\"c2\"/></spine></package>"},
+                {"OEBPS/c1.xhtml",
+                 TestBooks::chapter("Chapter One",
+                                    "<p>In November 1894, Clara Vance lifted the brass lantern along the wet "
+                                    "cobblestones of Blackfriars, her slate-grey Inverness cape damp with fog.</p>")},
+                {"OEBPS/c2.xhtml",
+                 TestBooks::chapter("Chapter Two",
+                                    "<p>Clara met Arthur Pendelton beneath the embankment gaslamp as rain "
+                                    "fell steadily over the empty wharf.</p>")},
+            })));
+        const int bookId = library.addBookFile(epubPath);
+        QVERIFY(bookId > 0);
+
+        BookScheme scheme;
+        Reader reader(&library, &scheme);
+        QVERIFY(reader.openBook(bookId));
+        reader.relocated({{"chapter", 0}, {"offset", 0}, {"end", 180}, {"page", 0}, {"pages", 1}});
+
+        FakeServer cloudSrv;
+        GeminiProvider gemini(nullptr, cloudSrv.endpoint());
+        MemoryKeyStore keys;
+        QVERIFY(keys.save(QStringLiteral("gemini"), QStringLiteral("visual-bible-key")));
+        AiServices services(&gemini, &keys, library.database().connectionName());
+        services.setPreset(QStringLiteral("cloud"));
+        services.setBudget(10.0);
+
+        Illustrator illustrator(&services, &reader, library.database().connectionName(),
+                                dir.filePath(QStringLiteral("illustrations")));
+        QVERIFY(illustrator.available());
+        QVERIFY(illustrator.budgetOk());
+
+        auto makeTextReply = [](const QJsonObject &payload) {
+            return QJsonDocument(QJsonObject{
+                                     {QStringLiteral("steps"),
+                                      QJsonArray{QJsonObject{
+                                          {QStringLiteral("type"), QStringLiteral("model_output")},
+                                          {QStringLiteral("content"),
+                                           QJsonArray{QJsonObject{
+                                               {QStringLiteral("type"), QStringLiteral("text")},
+                                               {QStringLiteral("text"),
+                                                QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Compact))},
+                                           }}},
+                                      }}},
+                                 })
+                .toJson(QJsonDocument::Compact);
+        };
+        auto makeImageReply = [](const QByteArray &imgBytes, const QString &mime) {
+            return QJsonDocument(QJsonObject{
+                                     {QStringLiteral("candidates"),
+                                      QJsonArray{QJsonObject{
+                                          {QStringLiteral("content"),
+                                           QJsonObject{
+                                               {QStringLiteral("parts"),
+                                                QJsonArray{QJsonObject{
+                                                    {QStringLiteral("inlineData"),
+                                                     QJsonObject{
+                                                         {QStringLiteral("mimeType"), mime},
+                                                         {QStringLiteral("data"), QString::fromLatin1(imgBytes.toBase64())},
+                                                     }},
+                                                }}},
+                                           }},
+                                      }}},
+                                 })
+                .toJson(QJsonDocument::Compact);
+        };
+
+        CompanionStore store(library.database().connectionName());
+        QSignalSpy madeSpy(&illustrator, &Illustrator::made);
+
+        // Picture #1: establishes Visual Bible and returns a 1024x768 PNG (> 768px to verify downscaling).
+        const QJsonObject pic1Json{
+            {QStringLiteral("prompt"),
+             QStringLiteral("Copperplate engraving of Clara Vance holding a glowing brass lantern on foggy Blackfriars cobblestones.")},
+            {QStringLiteral("caption"), QStringLiteral("Clara lifted the brass lantern.")},
+            {QStringLiteral("era"), QStringLiteral("1894 Victorian London")},
+            {QStringLiteral("setting"), QStringLiteral("Fog-shrouded cobblestone lanes near Blackfriars")},
+            {QStringLiteral("palette"), QStringLiteral("Warm sepia, oxidized brass, slate blue, charcoal shadows")},
+            {QStringLiteral("medium"), QStringLiteral("Fine Victorian copperplate book engraving with light wash")},
+            {QStringLiteral("sceneCharacters"), QJsonArray{QStringLiteral("Clara Vance")}},
+            {QStringLiteral("characterUpdates"),
+             QJsonArray{QJsonObject{
+                 {QStringLiteral("name"), QStringLiteral("Clara Vance")},
+                 {QStringLiteral("appearance"),
+                  QStringLiteral("Early thirties, sharp eyes, dark pinned hair beneath a wool beret, slate-grey Inverness cape")},
+             }}},
+        };
+        cloudSrv.responses.append({200, "application/json", makeTextReply(pic1Json)});
+        cloudSrv.responses.append({200, "application/json", makeImageReply(png(1024, 768), QStringLiteral("image/png"))});
+
+        illustrator.illustrate(QStringLiteral("Clara Vance lifted the brass lantern"), 0, 140);
+        QTRY_COMPARE_WITH_TIMEOUT(madeSpy.count(), 1, 5000);
+        QVERIFY2(illustrator.problem().isEmpty(), qPrintable(illustrator.problem()));
+        QCOMPARE(cloudSrv.requests.size(), 2);  // 1 text + 1 image (ZERO extra LLM calls!)
+
+        // First image request had no reference images.
+        const QJsonObject imgReq1 = QJsonDocument::fromJson(cloudSrv.requests[1].body).object();
+        const QJsonArray imgParts1 =
+            imgReq1.value(QStringLiteral("contents")).toArray()[0].toObject().value(QStringLiteral("parts")).toArray();
+        QCOMPARE(imgParts1.size(), 1);
+
+        const CompanionStore::ArtBible bibleAfter1 = store.loadArtBible(bookId);
+        QCOMPARE(bibleAfter1.era, QStringLiteral("1894 Victorian London"));
+        QCOMPARE(bibleAfter1.setting, QStringLiteral("Fog-shrouded cobblestone lanes near Blackfriars"));
+        QCOMPARE(bibleAfter1.palette, QStringLiteral("Warm sepia, oxidized brass, slate blue, charcoal shadows"));
+        QCOMPARE(bibleAfter1.medium, QStringLiteral("Fine Victorian copperplate book engraving with light wash"));
+        QVERIFY(bibleAfter1.characters.value(QStringLiteral("Clara Vance")).contains(QStringLiteral("Inverness cape")));
+
+        CompanionStore::PictureRecord savedPic1;
+        QVERIFY(store.findPicture(madeSpy[0][0].toInt(), bookId, &savedPic1));
+        QCOMPARE(savedPic1.characters, QStringList{QStringLiteral("Clara Vance")});
+
+        // Picture #2: Clara recurs + Arthur introduced; conflicting era/palette must NOT overwrite established bible.
+        reader.relocated({{"chapter", 1}, {"offset", 0}, {"end", 160}, {"page", 0}, {"pages", 1}});
+        const QJsonObject pic2Json{
+            {QStringLiteral("prompt"),
+             QStringLiteral("Clara Vance and Arthur Pendelton conferring beneath an embankment gaslamp in drizzle.")},
+            {QStringLiteral("caption"), QStringLiteral("Beneath the embankment gaslamp.")},
+            {QStringLiteral("era"), QStringLiteral("Far-future cyberpunk Tokyo")},
+            {QStringLiteral("setting"), QStringLiteral("")},
+            {QStringLiteral("palette"), QStringLiteral("Neon magenta and electric cyan")},
+            {QStringLiteral("medium"), QStringLiteral("")},
+            {QStringLiteral("sceneCharacters"), QJsonArray{QStringLiteral("Clara Vance"), QStringLiteral("Arthur Pendelton")}},
+            {QStringLiteral("characterUpdates"),
+             QJsonArray{QJsonObject{
+                 {QStringLiteral("name"), QStringLiteral("Arthur Pendelton")},
+                 {QStringLiteral("appearance"),
+                  QStringLiteral("Broad-shouldered man in his forties with muttonchop whiskers and tweed overcoat")},
+             }}},
+        };
+        cloudSrv.responses.append({200, "application/json", makeTextReply(pic2Json)});
+        cloudSrv.responses.append({200, "application/json", makeImageReply(png(640, 480), QStringLiteral("image/png"))});
+
+        illustrator.illustrate(QStringLiteral("Clara met Arthur Pendelton beneath the embankment gaslamp"), 1, 140);
+        QTRY_COMPARE_WITH_TIMEOUT(madeSpy.count(), 2, 5000);
+        QVERIFY2(illustrator.problem().isEmpty(), qPrintable(illustrator.problem()));
+        QCOMPARE(cloudSrv.requests.size(), 4);  // still exactly 2 requests per illustration!
+
+        // Prompt-writer request #2 must include the Visual Bible schema and saved bible in the user message.
+        const QJsonObject textReq2 = QJsonDocument::fromJson(cloudSrv.requests[2].body).object();
+        const QJsonObject schemaProps = textReq2.value(QStringLiteral("response_format"))
+                                            .toObject()
+                                            .value(QStringLiteral("schema"))
+                                            .toObject()
+                                            .value(QStringLiteral("properties"))
+                                            .toObject();
+        QVERIFY(schemaProps.contains(QStringLiteral("era")));
+        QVERIFY(schemaProps.contains(QStringLiteral("setting")));
+        QVERIFY(schemaProps.contains(QStringLiteral("palette")));
+        QVERIFY(schemaProps.contains(QStringLiteral("medium")));
+        QVERIFY(schemaProps.contains(QStringLiteral("sceneCharacters")));
+        QVERIFY(schemaProps.contains(QStringLiteral("characterUpdates")));
+        const QString userMsg2 = textReq2.value(QStringLiteral("input"))
+                                     .toArray()[0]
+                                     .toObject()
+                                     .value(QStringLiteral("content"))
+                                     .toArray()[0]
+                                     .toObject()
+                                     .value(QStringLiteral("text"))
+                                     .toString();
+        QVERIFY2(userMsg2.contains(QStringLiteral("Established visual bible for this book")), qPrintable(userMsg2));
+        QVERIFY(userMsg2.contains(QStringLiteral("1894 Victorian London")));
+        QVERIFY(userMsg2.contains(QStringLiteral("Warm sepia, oxidized brass")));
+        QVERIFY(userMsg2.contains(QStringLiteral("Fine Victorian copperplate book engraving")));
+        QVERIFY(userMsg2.contains(QStringLiteral("Clara Vance")));
+        QVERIFY(userMsg2.contains(QStringLiteral("Inverness cape")));
+
+        // Image request #2 must attach Pic #1 as a downscaled JPEG (<=768px, <=512 KiB) inlineData reference.
+        const QJsonObject imgReq2 = QJsonDocument::fromJson(cloudSrv.requests[3].body).object();
+        const QJsonArray imgParts2 =
+            imgReq2.value(QStringLiteral("contents")).toArray()[0].toObject().value(QStringLiteral("parts")).toArray();
+        QVERIFY(imgParts2.size() >= 3);
+        QVERIFY(imgParts2.first().toObject().value(QStringLiteral("text")).toString().contains(
+            QStringLiteral("visual continuity references")));
+        QVERIFY(imgParts2.last().toObject().value(QStringLiteral("text")).toString().contains(
+            QStringLiteral("embankment gaslamp")));
+
+        int inlineCount2 = 0;
+        bool sawClaraNote = false;
+        QByteArray refJpegBytes;
+        for (const QJsonValue &partVal : imgParts2) {
+            const QJsonObject part = partVal.toObject();
+            if (part.contains(QStringLiteral("inlineData"))) {
+                ++inlineCount2;
+                const QJsonObject inlineObj = part.value(QStringLiteral("inlineData")).toObject();
+                QCOMPARE(inlineObj.value(QStringLiteral("mimeType")).toString(), QStringLiteral("image/jpeg"));
+                refJpegBytes = QByteArray::fromBase64(inlineObj.value(QStringLiteral("data")).toString().toLatin1());
+            } else if (part.value(QStringLiteral("text")).toString().contains(
+                           QStringLiteral("Earlier illustration from this book featuring: Clara Vance"))) {
+                sawClaraNote = true;
+            }
+        }
+        QCOMPARE(inlineCount2, 1);
+        QVERIFY(sawClaraNote);
+        QVERIFY(!refJpegBytes.isEmpty());
+        QVERIFY(refJpegBytes.size() <= 512 * 1024);
+        QVERIFY(refJpegBytes.size() >= 3 && uchar(refJpegBytes[0]) == 0xFF && uchar(refJpegBytes[1]) == 0xD8 &&
+                uchar(refJpegBytes[2]) == 0xFF);
+        QImage decodedRef;
+        QVERIFY(decodedRef.loadFromData(refJpegBytes, "JPEG"));
+        QCOMPARE(decodedRef.width(), 768);
+        QCOMPARE(decodedRef.height(), 576);
+
+        // Conservative merge preserved Pic #1's era & palette while adding Arthur Pendelton.
+        const CompanionStore::ArtBible bibleAfter2 = store.loadArtBible(bookId);
+        QCOMPARE(bibleAfter2.era, QStringLiteral("1894 Victorian London"));
+        QCOMPARE(bibleAfter2.palette, QStringLiteral("Warm sepia, oxidized brass, slate blue, charcoal shadows"));
+        QCOMPARE(bibleAfter2.characters.size(), 2);
+        QVERIFY(bibleAfter2.characters.value(QStringLiteral("Arthur Pendelton"))
+                    .contains(QStringLiteral("muttonchop whiskers")));
+
+        CompanionStore::PictureRecord savedPic2;
+        QVERIFY(store.findPicture(madeSpy[1][0].toInt(), bookId, &savedPic2));
+        QCOMPARE(savedPic2.characters,
+                 (QStringList{QStringLiteral("Clara Vance"), QStringLiteral("Arthur Pendelton")}));
+
+        // Picture #3: legacy {"prompt", "caption"}-only model response succeeds gracefully & keeps style continuity.
+        const QJsonObject legacyJson{
+            {QStringLiteral("prompt"), QStringLiteral("Rain-slicked stone wharf shrouded in quiet river fog.")},
+            {QStringLiteral("caption"), QStringLiteral("The empty wharf.")},
+        };
+        cloudSrv.responses.append({200, "application/json", makeTextReply(legacyJson)});
+        cloudSrv.responses.append({200, "application/json", makeImageReply(png(400, 300), QStringLiteral("image/png"))});
+
+        illustrator.illustrate(QStringLiteral("rain fell steadily over the empty wharf"), 1, 140);
+        QTRY_COMPARE_WITH_TIMEOUT(madeSpy.count(), 3, 5000);
+        QVERIFY2(illustrator.problem().isEmpty(), qPrintable(illustrator.problem()));
+        QCOMPARE(cloudSrv.requests.size(), 6);
+
+        // Pure scenery / empty sceneCharacters still attaches 1 most recent illustration for style continuity.
+        const QJsonObject imgReq3 = QJsonDocument::fromJson(cloudSrv.requests[5].body).object();
+        const QJsonArray imgParts3 =
+            imgReq3.value(QStringLiteral("contents")).toArray()[0].toObject().value(QStringLiteral("parts")).toArray();
+        int inlineCount3 = 0;
+        for (const QJsonValue &partVal : imgParts3) {
+            if (partVal.toObject().contains(QStringLiteral("inlineData")))
+                ++inlineCount3;
+        }
+        QCOMPARE(inlineCount3, 1);
+
+        CompanionStore::PictureRecord savedPic3;
+        QVERIFY(store.findPicture(madeSpy[2][0].toInt(), bookId, &savedPic3));
+        QVERIFY(savedPic3.characters.isEmpty());
+
+        // Existing ArtBible remains intact after legacy JSON fallback, then wipes cleanly on clearBookHistory().
+        QCOMPARE(store.loadArtBible(bookId).characters.size(), 2);
+        store.clearBookHistory(bookId);
+        QVERIFY(store.loadArtBible(bookId).isEmpty());
+    }
+}

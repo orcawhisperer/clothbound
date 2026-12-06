@@ -15,6 +15,48 @@
 
 #include <algorithm>
 
+namespace {
+
+QString nonNullTrimmed(const QString &s) {
+    const QString t = s.trimmed();
+    return t.isEmpty() ? QStringLiteral("") : t;
+}
+
+QString charactersToJson(const QStringList &characters) {
+    QJsonArray arr;
+    QSet<QString> seen;
+    for (const QString &raw : characters) {
+        const QString cleaned = raw.simplified();
+        if (cleaned.isEmpty())
+            continue;
+        const QString key = cleaned.toCaseFolded();
+        if (seen.contains(key))
+            continue;
+        seen.insert(key);
+        arr.append(cleaned);
+    }
+    return QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact));
+}
+
+QStringList charactersFromJson(const QString &json) {
+    QStringList out;
+    const QJsonArray arr = QJsonDocument::fromJson(json.toUtf8()).array();
+    QSet<QString> seen;
+    for (const QJsonValue &val : arr) {
+        const QString cleaned = val.toString().simplified();
+        if (cleaned.isEmpty())
+            continue;
+        const QString key = cleaned.toCaseFolded();
+        if (seen.contains(key))
+            continue;
+        seen.insert(key);
+        out.append(cleaned);
+    }
+    return out;
+}
+
+}  // namespace
+
 CompanionStore::CompanionStore(const QString &databaseConnection)
     : m_connection(databaseConnection), m_ownerThread(QThread::currentThread()) {}
 
@@ -247,9 +289,9 @@ void CompanionStore::ensurePictureTable() {
         "CREATE TABLE IF NOT EXISTS illustrations (id INTEGER PRIMARY KEY, book_id INTEGER NOT NULL, "
         "chapter INTEGER NOT NULL, offset INTEGER NOT NULL, caption TEXT NOT NULL, prompt TEXT NOT NULL, "
         "file TEXT NOT NULL, created INTEGER NOT NULL, style TEXT NOT NULL DEFAULT 'auto', "
-        "passage TEXT NOT NULL DEFAULT '')"));
+        "passage TEXT NOT NULL DEFAULT '', characters TEXT NOT NULL DEFAULT '[]')"));
     query.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS illustrations_book ON illustrations (book_id)"));
-    bool hasStyle = false, hasPassage = false;
+    bool hasStyle = false, hasPassage = false, hasCharacters = false;
     QSqlQuery info(db);
     if (info.exec(QStringLiteral("PRAGMA table_info(illustrations)"))) {
         while (info.next()) {
@@ -258,17 +300,34 @@ void CompanionStore::ensurePictureTable() {
                 hasStyle = true;
             else if (col == QLatin1String("passage"))
                 hasPassage = true;
+            else if (col == QLatin1String("characters"))
+                hasCharacters = true;
         }
     }
     if (!hasStyle)
         query.exec(QStringLiteral("ALTER TABLE illustrations ADD COLUMN style TEXT NOT NULL DEFAULT 'auto'"));
     if (!hasPassage)
         query.exec(QStringLiteral("ALTER TABLE illustrations ADD COLUMN passage TEXT NOT NULL DEFAULT ''"));
+    if (!hasCharacters)
+        query.exec(QStringLiteral("ALTER TABLE illustrations ADD COLUMN characters TEXT NOT NULL DEFAULT '[]'"));
+    query.exec(QStringLiteral(
+        "CREATE TABLE IF NOT EXISTS illustration_bible ("
+        " book_id INTEGER PRIMARY KEY,"
+        " era TEXT NOT NULL DEFAULT '',"
+        " setting TEXT NOT NULL DEFAULT '',"
+        " palette TEXT NOT NULL DEFAULT '',"
+        " medium TEXT NOT NULL DEFAULT '',"
+        " characters TEXT NOT NULL DEFAULT '{}',"
+        " updated_at INTEGER NOT NULL DEFAULT 0)"));
     QSqlQuery hasBooks(db);
     if (hasBooks.exec(QStringLiteral("SELECT 1 FROM sqlite_master WHERE type='table' AND name='books'")) && hasBooks.next()) {
         query.exec(QStringLiteral(
             "CREATE TRIGGER IF NOT EXISTS illustrations_cleanup_book AFTER DELETE ON books BEGIN "
             "DELETE FROM illustrations WHERE book_id = OLD.id; "
+            "END"));
+        query.exec(QStringLiteral(
+            "CREATE TRIGGER IF NOT EXISTS illustration_bible_cleanup_book AFTER DELETE ON books BEGIN "
+            "DELETE FROM illustration_bible WHERE book_id = OLD.id; "
             "END"));
     }
 }
@@ -776,6 +835,69 @@ void CompanionStore::clearBookHistory(int bookId) {
     q3.prepare(QStringLiteral("DELETE FROM companion_recaps WHERE book_id = ?"));
     q3.addBindValue(bookId);
     q3.exec();
+    QSqlQuery q4(db);
+    q4.prepare(QStringLiteral("DELETE FROM illustration_bible WHERE book_id = ?"));
+    q4.addBindValue(bookId);
+    q4.exec();
+}
+
+CompanionStore::ArtBible CompanionStore::loadArtBible(int bookId) const {
+    Q_ASSERT(QThread::currentThread() == m_ownerThread);
+    ArtBible out;
+    if (bookId <= 0)
+        return out;
+    QSqlDatabase db = QSqlDatabase::database(m_connection, false);
+    if (!db.isOpen())
+        return out;
+    QSqlQuery query(db);
+    query.prepare(QStringLiteral(
+        "SELECT era, setting, palette, medium, characters FROM illustration_bible WHERE book_id = ?"));
+    query.addBindValue(bookId);
+    if (!query.exec() || !query.next())
+        return out;
+    out.era = query.value(0).toString().trimmed();
+    out.setting = query.value(1).toString().trimmed();
+    out.palette = query.value(2).toString().trimmed();
+    out.medium = query.value(3).toString().trimmed();
+    const QJsonObject charsObj = QJsonDocument::fromJson(query.value(4).toString().toUtf8()).object();
+    for (auto it = charsObj.constBegin(); it != charsObj.constEnd(); ++it) {
+        const QString name = it.key().trimmed();
+        const QString desc = it.value().toString().trimmed();
+        if (!name.isEmpty() && !desc.isEmpty())
+            out.characters.insert(name, desc);
+    }
+    return out;
+}
+
+bool CompanionStore::saveArtBible(int bookId, const ArtBible &bible) {
+    Q_ASSERT(QThread::currentThread() == m_ownerThread);
+    if (bookId <= 0)
+        return false;
+    QSqlDatabase db = QSqlDatabase::database(m_connection, false);
+    if (!db.isOpen())
+        return false;
+    QJsonObject charsObj;
+    QStringList names = bible.characters.keys();
+    names.sort(Qt::CaseInsensitive);
+    for (const QString &rawName : std::as_const(names)) {
+        const QString name = rawName.trimmed();
+        const QString desc = bible.characters.value(rawName).trimmed();
+        if (!name.isEmpty() && !desc.isEmpty())
+            charsObj.insert(name, desc);
+    }
+    const QString charsJson = QString::fromUtf8(QJsonDocument(charsObj).toJson(QJsonDocument::Compact));
+    QSqlQuery query(db);
+    query.prepare(QStringLiteral(
+        "INSERT OR REPLACE INTO illustration_bible (book_id, era, setting, palette, medium, characters, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)"));
+    query.addBindValue(bookId);
+    query.addBindValue(nonNullTrimmed(bible.era));
+    query.addBindValue(nonNullTrimmed(bible.setting));
+    query.addBindValue(nonNullTrimmed(bible.palette));
+    query.addBindValue(nonNullTrimmed(bible.medium));
+    query.addBindValue(charsJson);
+    query.addBindValue(QDateTime::currentSecsSinceEpoch());
+    return query.exec();
 }
 
 QList<CompanionStore::PictureRecord> CompanionStore::loadPictures(int bookId) const {
@@ -786,7 +908,7 @@ QList<CompanionStore::PictureRecord> CompanionStore::loadPictures(int bookId) co
         return out;
     QSqlQuery query(db);
     query.prepare(QStringLiteral(
-        "SELECT id, book_id, chapter, offset, caption, prompt, file, created, style, passage "
+        "SELECT id, book_id, chapter, offset, caption, prompt, file, created, style, passage, characters "
         "FROM illustrations WHERE book_id = ? ORDER BY created DESC, id DESC"));
     query.addBindValue(bookId);
     if (!query.exec())
@@ -803,6 +925,7 @@ QList<CompanionStore::PictureRecord> CompanionStore::loadPictures(int bookId) co
         rec.created = query.value(7).toLongLong();
         rec.style = query.value(8).toString();
         rec.passage = query.value(9).toString();
+        rec.characters = charactersFromJson(query.value(10).toString());
         out.append(std::move(rec));
     }
     return out;
@@ -815,8 +938,8 @@ int CompanionStore::insertPicture(const PictureRecord &record) {
         return 0;
     QSqlQuery query(db);
     query.prepare(QStringLiteral(
-        "INSERT INTO illustrations (book_id, chapter, offset, caption, prompt, file, created, style, passage) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"));
+        "INSERT INTO illustrations (book_id, chapter, offset, caption, prompt, file, created, style, passage, characters) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"));
     auto nonNull = [](const QString &s) { return s.isNull() ? QStringLiteral("") : s; };
     query.addBindValue(record.bookId);
     query.addBindValue(record.chapter);
@@ -827,6 +950,7 @@ int CompanionStore::insertPicture(const PictureRecord &record) {
     query.addBindValue(record.created > 0 ? record.created : QDateTime::currentSecsSinceEpoch());
     query.addBindValue(record.style.isEmpty() ? QStringLiteral("auto") : record.style);
     query.addBindValue(nonNull(record.passage));
+    query.addBindValue(charactersToJson(record.characters));
     return query.exec() ? query.lastInsertId().toInt() : 0;
 }
 
@@ -840,13 +964,13 @@ bool CompanionStore::findPicture(int id, int bookId, PictureRecord *out) const {
     QSqlQuery query(db);
     if (bookId > 0) {
         query.prepare(QStringLiteral(
-            "SELECT id, book_id, chapter, offset, caption, prompt, file, created, style, passage "
+            "SELECT id, book_id, chapter, offset, caption, prompt, file, created, style, passage, characters "
             "FROM illustrations WHERE id = ? AND book_id = ?"));
         query.addBindValue(id);
         query.addBindValue(bookId);
     } else {
         query.prepare(QStringLiteral(
-            "SELECT id, book_id, chapter, offset, caption, prompt, file, created, style, passage "
+            "SELECT id, book_id, chapter, offset, caption, prompt, file, created, style, passage, characters "
             "FROM illustrations WHERE id = ?"));
         query.addBindValue(id);
     }
@@ -862,7 +986,83 @@ bool CompanionStore::findPicture(int id, int bookId, PictureRecord *out) const {
     out->created = query.value(7).toLongLong();
     out->style = query.value(8).toString();
     out->passage = query.value(9).toString();
+    out->characters = charactersFromJson(query.value(10).toString());
     return true;
+}
+
+QList<CompanionStore::PictureRecord> CompanionStore::findReferencePictures(int bookId,
+                                                                           const QStringList &sceneCharacters,
+                                                                           const QString &styleId, int limit) const {
+    Q_ASSERT(QThread::currentThread() == m_ownerThread);
+    QList<PictureRecord> out;
+    if (bookId <= 0 || limit <= 0)
+        return out;
+
+    const QString normalizedStyle = styleId.trimmed().toLower();
+    const bool filterStyle = !normalizedStyle.isEmpty() && normalizedStyle != QLatin1String("auto");
+
+    QList<PictureRecord> all = loadPictures(bookId);
+    QList<PictureRecord> candidates;
+    candidates.reserve(all.size());
+    for (PictureRecord &rec : all) {
+        if (rec.file.isEmpty() || !QFileInfo(rec.file).isFile())
+            continue;
+        if (filterStyle && rec.style.trimmed().toLower() != normalizedStyle)
+            continue;
+        candidates.append(std::move(rec));
+    }
+    if (candidates.isEmpty())
+        return out;
+
+    QSet<QString> sceneSet;
+    for (const QString &raw : sceneCharacters) {
+        const QString key = raw.simplified().toCaseFolded();
+        if (!key.isEmpty())
+            sceneSet.insert(key);
+    }
+
+    if (!sceneSet.isEmpty()) {
+        struct ScoredCandidate {
+            int overlap = 0;
+            qsizetype index = 0;
+        };
+        QList<ScoredCandidate> matched;
+        for (qsizetype i = 0; i < candidates.size(); ++i) {
+            int overlap = 0;
+            QSet<QString> seen;
+            for (const QString &c : std::as_const(candidates[i].characters)) {
+                const QString key = c.simplified().toCaseFolded();
+                if (!key.isEmpty() && !seen.contains(key) && sceneSet.contains(key)) {
+                    seen.insert(key);
+                    ++overlap;
+                }
+            }
+            if (overlap > 0)
+                matched.append({overlap, i});
+        }
+        if (!matched.isEmpty()) {
+            std::stable_sort(matched.begin(), matched.end(),
+                             [&candidates](const ScoredCandidate &a, const ScoredCandidate &b) {
+                                 if (a.overlap != b.overlap)
+                                     return a.overlap > b.overlap;
+                                 const PictureRecord &ra = candidates[a.index];
+                                 const PictureRecord &rb = candidates[b.index];
+                                 if (ra.created != rb.created)
+                                     return ra.created > rb.created;
+                                 return ra.id > rb.id;
+                             });
+            const qsizetype take = qMin<qsizetype>(limit, matched.size());
+            out.reserve(take);
+            for (qsizetype i = 0; i < take; ++i)
+                out.append(candidates[matched[i].index]);
+            return out;
+        }
+    }
+
+    // No recurring character match (or pure scenery page): attach up to 1 most recent
+    // illustration matching the style so the book maintains consistent art direction.
+    out.append(candidates.first());
+    return out;
 }
 
 QString CompanionStore::deletePicture(int id) {
@@ -911,6 +1111,8 @@ int CompanionStore::pruneOrphanPictures(const QString &folder) {
                     QFile::remove(file);
             }
         }
+        QSqlQuery delBible(db);
+        delBible.exec(QStringLiteral("DELETE FROM illustration_bible WHERE book_id NOT IN (SELECT id FROM books)"));
     }
 
     if (!folder.isEmpty() && QFileInfo::exists(folder)) {

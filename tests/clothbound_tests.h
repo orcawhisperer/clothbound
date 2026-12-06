@@ -277,4 +277,5 @@ private slots:
     void elevenLabsVoiceDesignAndForget();
     void openAiAll13VoicesPcmStreamingAndPersonaDesigner();
     void decoupledTextVoiceRoutingCatalogAndFourFamilyCast();
+    void illustratorArtBibleAndCharacterReferenceContinuity();
 };

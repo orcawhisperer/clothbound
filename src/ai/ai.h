@@ -229,9 +229,15 @@ public:
 };
 
 struct ImageRequest {
+    struct ReferenceImage {
+        QByteArray bytes;
+        QString mimeType = QStringLiteral("image/jpeg");
+        QString note;  // optional short label (e.g. character names / earlier scene)
+    };
     QString feature = QStringLiteral("illustrate");
     QString prompt;
     QString aspectRatio = QStringLiteral("4:3");
+    QList<ReferenceImage> references;
 };
 
 class ImageGenerator {

@@ -689,8 +689,37 @@ Ai::Reply *GeminiProvider::embed(const QStringList &texts, bool query) {
 }
 
 QJsonObject GeminiProvider::imageBody(const Ai::ImageRequest &request) {
+    QList<Ai::ImageRequest::ReferenceImage> validRefs;
+    validRefs.reserve(qMin<qsizetype>(2, request.references.size()));
+    for (const Ai::ImageRequest::ReferenceImage &ref : request.references) {
+        if (ref.bytes.isEmpty())
+            continue;
+        validRefs.append(ref);
+        if (validRefs.size() >= 2)
+            break;
+    }
+
+    QJsonArray parts;
+    if (!validRefs.isEmpty()) {
+        parts.append(QJsonObject{
+            {"text", QStringLiteral("Use these earlier illustrations from the same book as visual continuity "
+                                    "references for art style, palette, and recurring character appearance. "
+                                    "Draw a fresh scene matching the new description below:")}});
+        for (const Ai::ImageRequest::ReferenceImage &ref : std::as_const(validRefs)) {
+            const QString note = ref.note.trimmed();
+            if (!note.isEmpty())
+                parts.append(QJsonObject{{"text", note}});
+            const QString mime = ref.mimeType.trimmed().isEmpty() ? QStringLiteral("image/jpeg")
+                                                                  : ref.mimeType.trimmed();
+            parts.append(QJsonObject{
+                {"inlineData", QJsonObject{{"mimeType", mime},
+                                           {"data", QString::fromLatin1(ref.bytes.toBase64())}}}});
+        }
+    }
+    parts.append(QJsonObject{{"text", request.prompt}});
+
     return QJsonObject{
-        {"contents", QJsonArray{QJsonObject{{"parts", QJsonArray{QJsonObject{{"text", request.prompt}}}}}}},
+        {"contents", QJsonArray{QJsonObject{{"parts", parts}}}},
         {"generationConfig", QJsonObject{{"responseModalities", QJsonArray{"IMAGE"}},
                                          {"imageConfig", QJsonObject{{"aspectRatio", request.aspectRatio}, {"imageSize", "1K"}}}}}};
 }

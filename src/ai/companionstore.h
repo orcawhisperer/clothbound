@@ -3,9 +3,11 @@
 #include "ai/ai.h"
 
 #include <QByteArray>
+#include <QHash>
 #include <QJsonArray>
 #include <QList>
 #include <QString>
+#include <QStringList>
 #include <QVariantList>
 
 class QThread;
@@ -59,6 +61,19 @@ public:
         QString text;
     };
 
+    struct ArtBible {
+        QString era;
+        QString setting;
+        QString palette;
+        QString medium;
+        QHash<QString, QString> characters;
+
+        bool isEmpty() const {
+            return era.trimmed().isEmpty() && setting.trimmed().isEmpty() && palette.trimmed().isEmpty() &&
+                   medium.trimmed().isEmpty() && characters.isEmpty();
+        }
+    };
+
     struct PictureRecord {
         int id = 0;
         int bookId = 0;
@@ -70,6 +85,7 @@ public:
         qint64 created = 0;
         QString style;
         QString passage;
+        QStringList characters;
     };
 
     explicit CompanionStore(const QString &databaseConnection);
@@ -97,10 +113,16 @@ public:
 
     void clearBookHistory(int bookId);
 
+    // Per-book Visual Bible persistence (illustration_bible table).
+    ArtBible loadArtBible(int bookId) const;
+    bool saveArtBible(int bookId, const ArtBible &bible);
+
     // Generated illustration persistence (illustrations table).
     QList<PictureRecord> loadPictures(int bookId) const;
     int insertPicture(const PictureRecord &record);
     bool findPicture(int id, int bookId, PictureRecord *out) const;
+    QList<PictureRecord> findReferencePictures(int bookId, const QStringList &sceneCharacters,
+                                               const QString &styleId, int limit = 2) const;
     QString deletePicture(int id);
     // Removes orphaned illustration rows (whose book_id was deleted) and unlinks
     // unreferenced illustration files in `folder`. Returns total removed count.
