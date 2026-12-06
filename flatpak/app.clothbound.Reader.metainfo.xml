@@ -20,7 +20,7 @@
       <li>Local-first library with watched folders, edition grouping, collections, full-text FTS5 search, and a fast Command Palette</li>
       <li>Zero-flash EPUB spreads and theme-recolored academic PDF reading with Fit page, Fit width, Actual size, Visual Snip &amp; Explain, and citation peek cards</li>
       <li>Add from URL to archive web articles offline as EPUBs, plus OPDS 1.2 and 2.0 catalog browsing</li>
-      <li>Built-in offline read-aloud voices (Kokoro, Pocket TTS, Piper) with continuous background playback, sleep timer, and M4B audiobook export</li>
+      <li>Built-in offline read-aloud voices (Kokoro, Pocket TTS, Piper) plus optional ElevenLabs, OpenAI, and Gemini cloud voices with continuous background playback, 4-family Full-Cast narration, sleep timer, and M4B audiobook export</li>
       <li>Adaptive Story and Study Companion with offline LaTeX math, plus a standalone local stdio MCP server (clothbound-mcp)</li>
       <li>Matches desktop light and dark mode automatically and ships in 50 interface languages</li>
     </ul>
@@ -33,11 +33,11 @@
   <screenshots>
     <screenshot type="default">
       <caption>Reading an EPUB with calm typography and zero-flash spreads</caption>
-      <image width="1440" height="900">https://raw.githubusercontent.com/orcawhisperer/clothbound/v0.6.0/screenshot.png</image>
+      <image width="1440" height="900">https://raw.githubusercontent.com/orcawhisperer/clothbound/v0.7.0/screenshot.png</image>
     </screenshot>
     <screenshot>
       <caption>Local-first library with shelves, collections, and Continue reading</caption>
-      <image width="1280" height="840">https://raw.githubusercontent.com/orcawhisperer/clothbound/v0.6.0/screenshot-library.png</image>
+      <image width="1280" height="840">https://raw.githubusercontent.com/orcawhisperer/clothbound/v0.7.0/screenshot-library.png</image>
     </screenshot>
   </screenshots>
   <categories>
@@ -72,6 +72,12 @@
   </provides>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.7.0" date="2026-12-06">
+      <url type="details">https://github.com/orcawhisperer/clothbound/releases/tag/v0.7.0</url>
+      <description>
+        <p>Linux release introducing ElevenLabs streaming TTS (real-time 24 kHz PCM with Free-tier 16 kHz fallback) and a native 3-preview Voice Designer, upgraded OpenAI 13-voice PCM streaming (including Marin and Cedar) with instructions-backed persona Voice Designer, decoupled Cloud Text AI and Cloud Voice AI routing across offline and cloud providers, 4-family Full-Cast narration (Kokoro, OpenAI, ElevenLabs, Gemini), and an invisible per-book Visual Bible with reference image continuity for cross-page Illustration consistency.</p>
+      </description>
+    </release>
     <release version="0.6.0" date="2026-12-06">
       <url type="details">https://github.com/orcawhisperer/clothbound/releases/tag/v0.6.0</url>
       <description>

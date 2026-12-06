@@ -31,9 +31,9 @@ Clothbound follows your Omarchy theme, language, and window corner rounding (wit
 - **Highlights, notes & bookmarks (`M` / `B`)**: W3C text-quote anchoring, undo/redo, cross-book search, Obsidian/Readwise Markdown export, and `clothbound-mcp notes` / `clothbound notes` on the CLI.
 - **Natural read-aloud (`P`)**:
   - Adaptive **44 px / 86 px floating narration pill** with sentence highlighting, ±15 s skip, speed control, chapter scrubber, sleep timer, media keys (MPRIS), and **continuous background playback while browsing your Library** (with a floating mini-player to jump straight back to the book).
-  - **Built-in offline voices** (Kokoro, Pocket TTS, and Piper across 42 languages — free, private, on this computer), **Gemini voices** (styles + full-cast narration with your own key), and **Studio voices** (local OpenAI-compatible TTS servers). Export offline narration as chaptered **M4B audiobooks**.
+  - **Built-in offline voices** (Kokoro, Pocket TTS, and Piper across 42 languages — free, private, on this computer), **Cloud voices** (**ElevenLabs** 24 kHz PCM streaming + native 3-preview Voice Designer, **OpenAI** 13-voice `gpt-4o-mini-tts` PCM streaming including `marin` & `cedar` + persona Voice Designer, and **Gemini** styles — decoupled from your text AI provider, plus 4-family **Full-Cast narration**), and **Studio voices** (local OpenAI-compatible TTS servers). Export offline narration as chaptered **M4B audiobooks**.
 - **Adaptive Story & Study Companion (`C`)**:
-  - Switch cleanly between **Story mode** (*Ask*, *Previously…*, *Who's who*, *Pictures* — strictly spoiler-free up to your current page) and **Study mode** (*Ask*, *Brief*, *Glossary* with **Smart Scope**: *Up to here* · *Whole book* · *This shelf*).
+  - Switch cleanly between **Story mode** (*Ask*, *Previously…*, *Who's who*, *Pictures* with an invisible per-book Visual Bible & reference image continuity — strictly spoiler-free up to your current page) and **Study mode** (*Ask*, *Brief*, *Glossary* with **Smart Scope**: *Up to here* · *Whole book* · *This shelf*).
   - Smooth GPU-lockstep docking beside both EPUBs and PDFs, **offline LaTeX math** (zero CDN), reply read-aloud, left-edge drag resize (double-click snaps to 384 px), and inline *Define* (offline `sdcv` StarDict or model), *Explain*, and *Translate*.
 - **Standalone Local MCP Server (`clothbound-mcp`)**:
   - WebEngine-free read-only stdio JSON-RPC 2.0 server (~31 ms startup, zero Qt WebEngine/QML/Multimedia linkage; also available via `clothbound mcp`) so your local coding and research agents (Antigravity, Claude Code, Cursor, Codex) can query `list_books`, `search_library`, `search_passages`, `get_book_outline`, `read_passage`, and `list_marks` privately — one-click **Copy MCP config** in **Settings › Intelligence**.
@@ -42,24 +42,24 @@ Clothbound follows your Omarchy theme, language, and window corner rounding (wit
 
 ## Intelligence: where it runs
 
-Everything that uses a model is optional — Clothbound is a complete offline reader without one. Configure routing in **Settings (`Ctrl+,`) › Intelligence**:
+Everything that uses a model is optional — Clothbound is a complete offline reader without one. Configure text and voice routing independently in **Settings (`Ctrl+,`) › Intelligence** and **Settings › Voices**:
 
-| Feature | Cloud (Gemini) | Hybrid | This computer |
+| Feature | Cloud (BYOK) | Hybrid | This computer |
 |---|---|---|---|
-| Narration | Gemini voices | Local voices offline; Gemini optional | Built-in (Kokoro / Piper / Pocket) or Studio |
-| Styles, Define, Translate, Who's who / Glossary | Gemini | This computer (Ollama / local server) | This computer |
-| Explain, Previously / Brief, Ask, PDF Snip | Gemini | Gemini | This computer (Ollama text & vision) |
+| Narration | ElevenLabs, OpenAI (`gpt-4o-mini-tts`), or Gemini voices (decoupled from text AI; 4-family Full Cast) | Offline Kokoro / Piper / Pocket or cloud voices (ElevenLabs / OpenAI / Gemini) | Built-in (Kokoro / Piper / Pocket) or Studio |
+| Styles, Define, Translate, Who's who / Glossary | OpenAI, Anthropic, Gemini, or OpenRouter | This computer (Ollama / local server) | This computer |
+| Explain, Previously / Brief, Ask, PDF Snip | OpenAI, Anthropic, Gemini, or OpenRouter | Cloud (OpenAI / Anthropic / Gemini / OpenRouter) | This computer (Ollama text & vision) |
 | Search by meaning | Gemini | This computer | This computer |
-| Illustrate | Gemini | Gemini | Off |
+| Illustrate (per-book Visual Bible) | Gemini | Gemini | Off |
 
-Clothbound never bundles a language model or sends book text without consent. Cloud usage displays cost estimates upfront and enforces your monthly budget cap (down to `$0` strict mode); local mode guides you through Ollama setup or detects existing `llama-server`, LM Studio, or vLLM endpoints automatically.
+Clothbound never bundles a language model or sends book text without consent. Cloud usage displays cost estimates upfront, tracks spend per true provider, and enforces your monthly budget cap (down to `$0` strict mode); local mode guides you through Ollama setup or detects existing `llama-server`, LM Studio, or vLLM endpoints automatically.
 
 ## System requirements
 
 | Use case | RAM | CPU / GPU | Disk |
 |---|---|---|---|
 | Read, FTS5 search, marks, OPDS, MCP, offline audio playback | 4 GB | Any `x86_64` or `aarch64` | — |
-| Everything with Gemini (your own API key) | 8 GB | Any | Up to 4 GB audio cache |
+| Everything with Cloud AI & Cloud Voices (your own API keys) | 8 GB | Any | Up to 4 GB audio cache |
 | Built-in offline voices (Kokoro / Piper / Pocket TTS) | 8 GB | 4+ cores (AVX2 or ARM dotprod) | 0.2–0.6 GB |
 | + small local model (2–4B): Define, Translate, Glossary, embeddings | 16 GB | GPU helpful | ~5 GB |
 | + larger local model (9–12B): Ask, Brief, PDF Snip vision | 32 GB (or 16 GB + 8–12 GB VRAM) | Dedicated GPU (8–12 GB VRAM) or 32 GB unified memory | ~12 GB |
@@ -83,8 +83,8 @@ flatpak run --command=clothbound-mcp app.clothbound.Reader
 Download the prebuilt `x86_64` `.pkg.tar.zst` archive from [GitHub Releases](https://github.com/orcawhisperer/clothbound/releases), verify it against Ed25519-signed `SHA256SUMS`, and install with `pacman -U`:
 
 ```sh
-curl -LO https://github.com/orcawhisperer/clothbound/releases/download/v0.6.0/clothbound-0.6.0-1-x86_64.pkg.tar.zst
-sudo pacman -U ./clothbound-0.6.0-1-x86_64.pkg.tar.zst
+curl -LO https://github.com/orcawhisperer/clothbound/releases/download/v0.7.0/clothbound-0.7.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./clothbound-0.7.0-1-x86_64.pkg.tar.zst
 ```
 
 On `aarch64` (or to build a local Arch package), run `makepkg -si` inside [`pkgbuild/`](pkgbuild/PKGBUILD) — or use the verified installer script below, which handles `pacman` on `x86_64` and `makepkg` on `aarch64` automatically.
@@ -185,7 +185,8 @@ clothbound search <query>                    # full-text search across your offl
 clothbound notes <book>                      # export highlights, notes, and bookmarks as Markdown
 clothbound mcp                               # run the read-only local stdio MCP server (or use clothbound-mcp)
 clothbound voices [list|install|remove|bench] # manage built-in offline voices
-clothbound ai [status|key|forget|local]      # inspect Cloud AI usage/keys and local models
+clothbound ai [status|key|forget|local]      # inspect Cloud AI / Voice usage, keys & local models
+clothbound ai key --provider <gemini|openai|anthropic|openrouter|elevenlabs>
 clothbound skill [install]                   # install the Clothbound skill for coding agents
 ```
 

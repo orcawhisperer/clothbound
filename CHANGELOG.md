@@ -2,6 +2,16 @@
 
 All notable changes to Clothbound are documented in this file.
 
+## [0.7.0] — 2026-12-06
+
+Multi-provider Cloud Voices & Illustration continuity release introducing ElevenLabs streaming TTS with a native 3-preview Voice Designer, an upgraded 13-voice OpenAI PCM streaming engine, decoupled Cloud Text AI vs. Cloud Voice AI routing with 4-family Full-Cast narration, and an invisible per-book Visual Bible with reference image continuity for Illustrations.
+
+### Added
+- **ElevenLabs Streaming TTS & Native Voice Designer**: Full ElevenLabs support across `eleven_multilingual_v2`, `eleven_flash_v2_5`, and `eleven_v3` with real-time 24 kHz PCM streaming (`pcm_24000`) and automatic Free-tier `pcm_16000` fallback, `previous_text`/`next_text` prosody continuity across sentences, live `GET /v2/voices` catalog discovery, preview-before-save 3-candidate native Voice Designer (`/v1/text-to-voice/design` + `/v1/text-to-voice`), and `ELEVENLABS_API_KEY` support.
+- **First-Class OpenAI TTS Upgrade**: Expanded to all 13 official voices including flagship `marin` & `cedar`, chunked 24 kHz PCM streaming via `gpt-4o-mini-tts`, and an `instructions`-backed local Voice Designer that merges saved voice personas with live `Director` scene moods.
+- **Decoupled Cloud Text AI & Cloud Voice AI**: Combine any text provider (**Anthropic Claude, OpenAI GPT, Gemini, OpenRouter**, or local **Ollama / LM Studio / llama.cpp / vLLM**) independently with any voice provider (**Kokoro / Piper / Pocket** offline, **ElevenLabs**, **OpenAI**, or **Gemini**) — with a provider-aware Narrator panel (`V`), **Settings › Voices** provider management, true-provider usage ledger attribution, `clothbound ai key --provider elevenlabs`, and **4-family Full-Cast narration** (Kokoro, OpenAI, ElevenLabs, Gemini).
+- **Invisible Per-Book Visual Bible & Reference Image Continuity**: Zero extra UI and zero extra LLM calls — `Illustrator` silently learns and persists each book's era, setting, color palette, art medium, and character appearances in SQLite, passing up to 2 prior illustrations as reference images for cross-page character and style consistency.
+
 ## [0.6.0] — 2026-12-06
 
 Major Linux Product & Engineering release bringing multi-provider Cloud AI, portable Syncthing/Nextcloud/Git + KOReader `.sdr` sync, non-destructive metadata and cover editing, offline narration pre-download & M4B audiobook export, Flatpak XDG Secret & SaveFile portals, real C++ AOT-compiled QML, IVF-Q8 SIMD semantic search, and Ed25519-signed releases under `GPL-3.0-or-later`.

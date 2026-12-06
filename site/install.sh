@@ -15,7 +15,7 @@
 #            for the current user with flatpak.
 #
 # Environment:
-#   CLOTHBOUND_VERSION=0.6.0            install a specific release instead of the latest
+#   CLOTHBOUND_VERSION=0.7.0            install a specific release instead of the latest
 #   CLOTHBOUND_METHOD=pacman|flatpak    force a specific install method
 #   CLOTHBOUND_DRY_RUN=1                download and verify, but install nothing
 #   CLOTHBOUND_MINISIGN_PUBKEY=...      override pinned minisign release signing public key

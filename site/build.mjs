@@ -60,7 +60,7 @@ const protoSeoTags = `<meta name="description" content="Explore Clothbound's int
 <meta property="og:description" content="Explore all 18 interactive screens of Clothbound — a native Qt6 EPUB &amp; PDF reader for Linux and Omarchy.">
 <meta property="og:url" content="https://clothbound.app/prototype">
 <meta property="og:image" content="https://clothbound.app/og-card.png">
-<meta property="og:image:alt" content="Clothbound v0.6.0 — Native Qt6 EPUB and PDF reader for Linux and Omarchy">
+<meta property="og:image:alt" content="Clothbound v0.7.0 — Native Qt6 EPUB and PDF reader for Linux and Omarchy">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Clothbound — Interactive 18-Board Design Prototype">
 <meta name="twitter:description" content="Explore all 18 interactive screens of Clothbound — a native Qt6 EPUB &amp; PDF reader for Linux and Omarchy.">
@@ -135,7 +135,7 @@ fs.writeFileSync(
   path.join(distDir, "llms.txt"),
   `# Clothbound
 
-> A calm, local-first native Qt 6 EPUB and PDF reader for Linux, Wayland, Flatpak, and Omarchy (v0.6.0, GPL-3.0-or-later licensed).
+> A calm, local-first native Qt 6 EPUB and PDF reader for Linux, Wayland, Flatpak, and Omarchy (v0.7.0, GPL-3.0-or-later licensed).
 
 - Website: https://clothbound.app
 - Interactive 18-board UI Prototype: https://clothbound.app/prototype
@@ -149,8 +149,8 @@ fs.writeFileSync(
 - **Portable Sync & Backup**: Syncthing / Nextcloud / Git folder-based portable JSON & mirrored Markdown sync with LWW reading progress, per-device reading-time G-Counters, and UUID tombstone merges, plus an opt-in **KOReader \`.sdr\`** sidecar bridge (\`clothbound sync\`).
 - **Online-to-Offline (\`Ctrl+Shift+U\` / \`Ctrl+Shift+O\`)**: Save web articles offline as EPUBs via O(N) streaming \`ArticleExtractor\`, clip from your browser via \`clothbound://add?url=...\` with an explicit confirmation dialog (hardened by IP-pinned SSRF \`UrlGuard\`), fetch arXiv / alphaXiv / Hugging Face Papers, and browse cached OPDS 1.2 & 2.0 catalogs (Standard Ebooks, Unglue.it, Open Library, plus self-hosted Calibre-Web, Kavita, and Komga).
 - **Academic PDF Craft**: Hue-preserving theme-recolored pages with white-margin cropping, tiled viewport rendering & cursor-focal zoom, preset view modes (\`0\` Fit page, \`W\` Fit width, \`1\` Actual), Visual Snip & Explain (\`X\`) via OpenAI, Anthropic, Gemini, OpenRouter, or local Ollama VLMs, Zero-Jump Quick-Look citation/figure peek cards, and automatic arXiv/DOI BibTeX & APA copy.
-- **Read-Aloud (\`P\`) & M4B Export**: Built-in offline neural voices (Kokoro, Pocket TTS, Piper across 42 languages), optional cloud voices, 44px/86px floating player with continuous Library mini-player, sleep timer, offline narration pre-download & M4B audiobook export (\`V\` drawer + \`clothbound export-m4b\`), and Labs quarantine for experimental audio features.
-- **Multi-Provider Story & Study Companion (\`C\`)**: Spoiler-free Story mode and Study mode (Brief, Glossary, Smart Scope, offline LaTeX math) with smooth GPU-lockstep docking via local Ollama / llama.cpp / LM Studio / vLLM or BYOK Cloud AI (**OpenAI, Anthropic, Gemini, OpenRouter**) with hard monthly budget caps down to \`$0\`.
+- **Read-Aloud (\`P\`), Cloud Streaming Voices, 4-Family Full Cast & M4B Export**: Built-in offline neural voices (Kokoro, Pocket TTS, Piper across 42 languages) alongside decoupled cloud voices — **ElevenLabs** (\`eleven_multilingual_v2\`, \`eleven_flash_v2_5\`, \`eleven_v3\`, real-time \`pcm_24000\` streaming with Free-tier \`pcm_16000\` fallback, \`GET /v2/voices\`, and native 3-preview Voice Designer), **OpenAI TTS** (\`gpt-4o-mini-tts\`, all 13 official voices including \`marin\` & \`cedar\`, chunked 24 kHz PCM streaming + \`instructions\` Voice Designer), and **Gemini** styles — plus 4-family Full-Cast narration (Kokoro, OpenAI, ElevenLabs, Gemini), 44px/86px floating player with continuous Library mini-player, sleep timer, and offline narration pre-download & M4B audiobook export (\`V\` drawer + \`clothbound export-m4b\`).
+- **Decoupled Cloud Text AI & Cloud Voices + Visual Bible (\`C\`)**: Combine any text provider (**OpenAI, Anthropic Claude, Gemini, OpenRouter**, or local **Ollama / llama.cpp / LM Studio / vLLM**) independently with any voice provider (\`clothbound ai key --provider <gemini|openai|anthropic|openrouter|elevenlabs>\`), with true-provider usage attribution, hard monthly budget caps down to \`$0\`, spoiler-free Story mode with an invisible per-book **Visual Bible** & reference image continuity for Illustrations, and Study mode (Brief, Glossary, Smart Scope, offline LaTeX math) with smooth GPU-lockstep docking.
 - **Standalone Local MCP Server (\`clothbound-mcp\`)**: WebEngine-free read-only stdio JSON-RPC 2.0 server (~31 ms startup) exposing \`list_books\`, \`search_library\`, \`search_passages\`, \`get_book_outline\`, \`read_passage\`, and \`list_marks\`.
 - **Performance, Security & Linux Portals**: Real C++ AOT-compiled QML (\`ClothboundCore\`), Flatpak isolated XDG Secret Portal + SaveFile/Folder portals, WebChannel surface isolation, Ed25519-signed releases, live Omarchy & XDG light/dark desktop matching, and 50 translated languages with RTL polish.
 `
