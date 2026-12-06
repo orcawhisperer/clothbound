@@ -1415,7 +1415,7 @@ void benchSyncBridge(const QString &dir) {
             const QString fmt = isPdf ? QStringLiteral("pdf") : QStringLiteral("epub");
             const QString title = QStringLiteral("Sync Monograph Vol. %1").arg(i);
             const QString author = QStringLiteral("Author %1").arg(i % 25);
-            const QString series = (i % 5 == 0) ? QStringLiteral("Field Series %1").arg(i % 8) : QString();
+            const QString series = (i % 5 == 0) ? QStringLiteral("Field Series %1").arg(i % 8) : QStringLiteral("");
             const qint64 openedAt = now - openedOffsetSecs - i * 10;
             const qint64 finishedAt = (withMarks && i <= 20) ? (openedAt + 5) : 0;
             const double progress = finishedAt > 0 ? 1.0 : (withMarks ? 0.45 + (i % 5) * 0.08 : 0.12);
@@ -1480,7 +1480,7 @@ void benchSyncBridge(const QString &dir) {
                         QStringLiteral("Highlighted passage %1 from monograph volume %2.").arg(m + 1).arg(b);
                     const QString note = (m % 2 == 0)
                                              ? QStringLiteral("Margin note %1 on structure and evidence.").arg(m + 1)
-                                             : QString();
+                                             : QStringLiteral("");
                     const QString label = QStringLiteral("Chapter %1").arg(m + 1);
                     const qint64 ts = now - b * 60 - m;
                     const QString uuid = QUuid::createUuid().toString(QUuid::WithoutBraces);

@@ -144,14 +144,21 @@ else
 fi
 # A private session bus, so a shot can never reach the real keyring (your
 # cloud AI keys, and through them your own voices) or other running apps.
-launch dbus-run-session -- env -u GEMINI_API_KEY -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u OPENROUTER_API_KEY -u WAYLAND_DISPLAY HOME="$home" XDG_CONFIG_HOME="$home/.config" \
+# Apply the isolated environment before dbus-run-session so D-Bus-activated
+# helpers also see the throwaway home, and disable Chromium's user-namespace
+# sandbox + force software GL under Xvfb so EPUB pages render in containers.
+launch env -u GEMINI_API_KEY -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u OPENROUTER_API_KEY -u WAYLAND_DISPLAY \
+    HOME="$home" XDG_CONFIG_HOME="$home/.config" \
     XDG_DATA_HOME="$home/.local/share" XDG_CACHE_HOME="$home/.cache" XDG_RUNTIME_DIR="$home/runtime" \
     QT_QPA_PLATFORM="$platform" QT_FORCE_STDERR_LOGGING=1 QT_SCALE_FACTOR=1 \
+    QTWEBENGINE_DISABLE_SANDBOX="${QTWEBENGINE_DISABLE_SANDBOX:-1}" \
+    LIBGL_ALWAYS_SOFTWARE="${LIBGL_ALWAYS_SOFTWARE:-1}" \
+    dbus-run-session -- \
     "$APP" --screenshot "$OUT/$name.png" --run "win.width=${size%x*}; win.height=${size#*x}" "$@" \
     > "$log" 2>&1 || status=$?
 
-# QML warnings name their file: qrc:/X.qml:12:5: ...
-warnings="$(grep -E 'qrc:/[^ ]+\.(qml|js)(:[0-9]+)+' "$log" || true)"
+# QML warnings name their file: qrc:/X.qml:12:5: ..., and --run errors begin with "--run ".
+warnings="$(grep -E '(qrc:/[^ ]+\.(qml|js)(:[0-9]+)+|^--run )' "$log" || true)"
 if [ -n "$warnings" ]; then
     echo "$warnings" >&2
     [ "$keep" -eq 1 ] || status=1
