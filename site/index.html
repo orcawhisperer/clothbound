@@ -3190,14 +3190,14 @@ kbd {
 
     <div class="install-platform-bar reveal">
       <div class="install-tabs" id="installPlatformTabs" role="tablist" aria-label="Choose your Linux installation method">
-        <button type="button" class="install-tab" role="tab" aria-selected="true" data-platform="flatpak">Flathub (Flatpak)</button>
-        <button type="button" class="install-tab" role="tab" aria-selected="false" data-platform="arch">Arch / Omarchy (AUR)</button>
+        <button type="button" class="install-tab" role="tab" aria-selected="true" data-platform="flatpak">Flatpak (Any Linux)</button>
+        <button type="button" class="install-tab" role="tab" aria-selected="false" data-platform="arch">Arch / Omarchy (pacman)</button>
         <button type="button" class="install-tab" role="tab" aria-selected="false" data-platform="script">Quick script</button>
         <button type="button" class="install-tab" role="tab" aria-selected="false" data-platform="source">Source</button>
       </div>
       <div class="install-os-pill" id="installOsPill" data-state="ready">
         <span class="install-os-dot" aria-hidden="true"></span>
-        <span id="installOsText">Built for Linux · Flathub &amp; AUR</span>
+        <span id="installOsText">Built for Linux · Flatpak &amp; Arch</span>
       </div>
     </div>
 
@@ -3205,7 +3205,7 @@ kbd {
       <div class="install-card" id="installPrimaryCard">
         <div class="install-meta">
           <div class="install-step">
-            <span class="install-step-num" id="installStepLabel">Step 01 · Flathub / Flatpak (Ubuntu · Fedora · Debian · Mint · SteamOS)</span>
+            <span class="install-step-num" id="installStepLabel">Step 01 · Flatpak Bundle (Ubuntu · Fedora · Debian · Mint · SteamOS)</span>
           </div>
           <h3 id="installStepTitle">Install v0.6.0 via Flatpak (app.clothbound.Reader)</h3>
           <p class="install-note" id="installStepNote">Universal sandboxed Linux bundle with Qt 6, WebEngine, PDF, XDG Secret &amp; SaveFile portals, and live desktop light/dark portal support built in (<a href="https://github.com/orcawhisperer/clothbound/tree/master/flatpak" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">Flatpak guide</a> · <a href="https://github.com/orcawhisperer/clothbound/releases/download/v0.6.0/SHA256SUMS" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">SHA256SUMS</a> · Ed25519 signed). Adds Flathub and the Qt 6.10 runtime automatically if needed.</p>
@@ -3836,16 +3836,16 @@ kbd {
 
   var installProfiles = {
     flatpak: {
-      label: "Step 01 · Flathub / Flatpak (Ubuntu · Fedora · Debian · Mint · SteamOS)",
+      label: "Step 01 · Flatpak Bundle (Ubuntu · Fedora · Debian · Mint · SteamOS)",
       title: "Install v0.6.0 via Flatpak (app.clothbound.Reader)",
       noteHtml: 'Universal sandboxed Linux bundle with Qt 6, WebEngine, PDF, XDG Secret &amp; SaveFile portals, and live desktop light/dark portal support built in (<a href="https://github.com/orcawhisperer/clothbound/tree/master/flatpak" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">Flatpak guide</a> · <a href="https://github.com/orcawhisperer/clothbound/releases/download/v0.6.0/SHA256SUMS" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">SHA256SUMS</a> · Ed25519 signed). Adds Flathub and the Qt 6.10 runtime automatically if needed.',
       cmd: "flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo && flatpak install --user -y flathub org.kde.Platform//6.10 && curl -LO https://github.com/orcawhisperer/clothbound/releases/download/v0.6.0/clothbound-0.6.0-x86_64.flatpak && flatpak install --user -y ./clothbound-0.6.0-x86_64.flatpak"
     },
     arch: {
-      label: "Step 01 · Arch Linux / Omarchy (AUR · x86_64 & aarch64)",
-      title: "Install from AUR or Ed25519-verified release package",
-      noteHtml: 'Install via your AUR helper (<code>yay -S clothbound</code> or <code>paru -S clothbound</code>), or download the prebuilt <code>x86_64</code> <a href="https://github.com/orcawhisperer/clothbound/releases/tag/v0.6.0" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">release package</a> verified against Ed25519-signed <a href="https://github.com/orcawhisperer/clothbound/releases/download/v0.6.0/SHA256SUMS" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">SHA256SUMS</a>.',
-      cmd: "yay -S clothbound"
+      label: "Step 01 · Arch Linux / Omarchy (pacman · x86_64 & aarch64)",
+      title: "Install v0.6.0 via pacman (Ed25519-verified release package)",
+      noteHtml: 'Download the prebuilt <code>x86_64</code> <a href="https://github.com/orcawhisperer/clothbound/releases/tag/v0.6.0" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">release package</a> verified against Ed25519-signed <a href="https://github.com/orcawhisperer/clothbound/releases/download/v0.6.0/SHA256SUMS" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">SHA256SUMS</a>, or use the <a href="/install.sh" style="text-decoration:underline;text-underline-offset:3px">verified installer script</a> (auto-builds via <code>makepkg</code> on <code>aarch64</code>).',
+      cmd: "curl -LO https://github.com/orcawhisperer/clothbound/releases/download/v0.6.0/clothbound-0.6.0-1-x86_64.pkg.tar.zst && sudo pacman -U ./clothbound-0.6.0-1-x86_64.pkg.tar.zst"
     },
     script: {
       label: "Step 01 · Quick Linux Script (Auto-detects Arch / Flatpak)",
@@ -3891,13 +3891,13 @@ kbd {
     if (installOsPill) installOsPill.setAttribute("data-state", "ready");
     if (ua.indexOf("arch") !== -1) {
       detected = "arch";
-      if (installOsText) installOsText.textContent = "Detected Arch Linux · AUR ready";
+      if (installOsText) installOsText.textContent = "Detected Arch Linux · pacman ready";
     } else if (plat.indexOf("linux") !== -1 || ua.indexOf("linux") !== -1) {
       detected = "flatpak";
-      if (installOsText) installOsText.textContent = "Detected Linux · Flathub & AUR ready";
+      if (installOsText) installOsText.textContent = "Detected Linux · Flatpak & Arch ready";
     } else {
       detected = "flatpak";
-      if (installOsText) installOsText.textContent = "Built for Linux · Flathub & AUR";
+      if (installOsText) installOsText.textContent = "Built for Linux · Flatpak & Arch";
     }
     selectInstallPlatform(detected);
   }

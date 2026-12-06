@@ -78,16 +78,16 @@ flatpak run app.clothbound.Reader
 flatpak run --command=clothbound-mcp app.clothbound.Reader
 ```
 
-### Arch Linux & Omarchy (AUR)
+### Arch Linux & Omarchy (`pacman`)
 
-Install from the AUR with your preferred helper (`x86_64` and `aarch64`):
+Download the prebuilt `x86_64` `.pkg.tar.zst` archive from [GitHub Releases](https://github.com/orcawhisperer/clothbound/releases), verify it against Ed25519-signed `SHA256SUMS`, and install with `pacman -U`:
 
 ```sh
-yay -S clothbound
-# or: paru -S clothbound
+curl -LO https://github.com/orcawhisperer/clothbound/releases/download/v0.6.0/clothbound-0.6.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./clothbound-0.6.0-1-x86_64.pkg.tar.zst
 ```
 
-Or download the prebuilt `x86_64` `.pkg.tar.zst` archive from [GitHub Releases](https://github.com/orcawhisperer/clothbound/releases), verify it against `SHA256SUMS`, and install with `sudo pacman -U`.
+On `aarch64` (or to build a local Arch package), run `makepkg -si` inside [`pkgbuild/`](pkgbuild/PKGBUILD) — or use the verified installer script below, which handles `pacman` on `x86_64` and `makepkg` on `aarch64` automatically.
 
 ### Quick installer script
 
@@ -113,7 +113,7 @@ Clothbound uses **CMake 3.24+** (C++20, Ninja or Unix Makefiles, Qt 6):
 
 ```sh
 ./bin/build                    # CMake Release build -> ./build/clothbound and ./build/clothbound-mcp
-./bin/test                     # builds & runs the full offscreen QtTest + Chromium E2E suites (289+ tests)
+./bin/test                     # builds & runs the full offscreen QtTest + Chromium E2E suites (321 tests)
 ./bin/test --asan              # runs tests under AddressSanitizer + UBSan
 ./bin/test --tsan              # runs concurrency & palette stress tests under ThreadSanitizer
 ./bin/bench                    # runs C++ core micro-benchmarks and headless startup/memory benchmarks
@@ -185,7 +185,7 @@ clothbound search <query>                    # full-text search across your offl
 clothbound notes <book>                      # export highlights, notes, and bookmarks as Markdown
 clothbound mcp                               # run the read-only local stdio MCP server (or use clothbound-mcp)
 clothbound voices [list|install|remove|bench] # manage built-in offline voices
-clothbound ai [status|key|forget|local]      # inspect Gemini usage/keys and local models
+clothbound ai [status|key|forget|local]      # inspect Cloud AI usage/keys and local models
 clothbound skill [install]                   # install the Clothbound skill for coding agents
 ```
 

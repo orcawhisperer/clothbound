@@ -140,8 +140,8 @@ fs.writeFileSync(
 - Website: https://clothbound.app
 - Interactive 18-board UI Prototype: https://clothbound.app/prototype
 - Source & Releases: https://github.com/orcawhisperer/clothbound
-- Flatpak App ID: \`app.clothbound.Reader\` (Flathub & release bundles; manifest & AppStream metainfo in \`flatpak/\`)
-- Arch Linux / Omarchy: AUR (\`clothbound\`) & Ed25519-signed release packages
+- Flatpak App ID: \`app.clothbound.Reader\` (signed release bundles; manifest & AppStream metainfo in \`flatpak/\`)
+- Arch Linux / Omarchy: Ed25519-signed \`x86_64\` \`.pkg.tar.zst\` release packages & \`pkgbuild/PKGBUILD\`
 - Quick Linux Installer: \`curl -fsSL https://clothbound.app/install | bash\` (inspect at https://clothbound.app/install.sh; verifies Ed25519-signed \`SHA256SUMS\` via \`minisign\` or pure OpenSSL fallback)
 
 ## Core Capabilities

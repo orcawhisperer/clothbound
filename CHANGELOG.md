@@ -23,7 +23,7 @@ Major Linux Product & Engineering release bringing multi-provider Cloud AI, port
 ### Security & Hardening
 - **Ed25519-Signed Releases (`minisign` + OpenSSL Fallback)**: Pinned the release signing public key (`6E34DE52A300EF5A`) in `site/install.sh` and CI release workflows (`SHA256SUMS.minisig` + raw `SHA256SUMS.sig` with automatic CI self-verification).
 - **WebChannel Surface Isolation & SSRF Hardening**: Isolated EPUB `QWebChannel` calls behind a narrow `SurfaceBridge`, hardened `UrlGuard` IP-pinned DNS-rebinding & SSRF checks, and closed FTS5 commit-window races.
-- **Zero-Race Concurrency & GPL-3.0-or-later License**: Resolved remaining ThreadSanitizer concurrency warnings across audio, QML Loader teardown, and library indexing, and transitioned Clothbound packages (including AUR) to `GPL-3.0-or-later` (bundled Literata & Inter fonts remain `OFL-1.1`).
+- **Zero-Race Concurrency & GPL-3.0-or-later License**: Resolved remaining ThreadSanitizer concurrency warnings across audio, QML Loader teardown, and library indexing, and transitioned Clothbound packages to `GPL-3.0-or-later` (bundled Literata & Inter fonts remain `OFL-1.1`).
 
 ## [0.5.2] — 2026-11-26
 
