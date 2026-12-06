@@ -521,13 +521,21 @@ QVariantList VoiceCatalog::suggestions(const QString &language) const {
     for (const Ai::Voice &voice : voices)
         if (isClassic(voice) && isNarrator(voice)) {
             QVariantMap entry = toMap(voice);
-            if (suggestedCount < 2) {
+            const QString prov = entry.value(QStringLiteral("provider")).toString();
+            if (suggestedCount < 2 && providerSupportsLanguage(prov, language)) {
                 entry[QStringLiteral("suggested")] = true;
                 ++suggestedCount;
             }
             result.append(entry);
         }
     return result;
+}
+
+bool VoiceCatalog::providerSupportsLanguage(const QString &providerId, const QString &language) const {
+    const QString norm = providerId.trimmed().toLower();
+    if (norm == QLatin1String("openai"))
+        return OpenAiCompatProvider::supportsSpeechLanguage(language);
+    return true;
 }
 
 QVariantList VoiceCatalog::classicVoices() const {

@@ -2809,6 +2809,8 @@ Item {
         auto restoreVoiceSettings = qScopeGuard([&] {
             QSettings s(cfgSettingsPath, QSettings::IniFormat);
             s.remove(QStringLiteral("ai/cloudVoiceProvider"));
+            s.remove(QStringLiteral("ai/cloudImageProvider"));
+            s.remove(QStringLiteral("ai/preset"));
             s.remove(QStringLiteral("ai/elevenLabsModel"));
             s.remove(QStringLiteral("listen"));
         });
@@ -2835,6 +2837,10 @@ Item {
         Cast mpCast(&mpAi, &audioCache, &reader, &library, &mpVoices, &mpVoicePacks);
         Download mpDownload(&mpAi, &audioCache, &reader, &mpNarration);
         Audiobook mpAudiobook(&audioCache, &mpDownload, &reader, &library);
+        Illustrator mpIllustrator(&mpAi, &reader, library.database().connectionName(),
+                                  dir.filePath(QStringLiteral("mp-pics")));
+        SystemCheck mpSystemCheck(&mpAi, &mpLocalSpeech);
+        LocalSetup mpLocalSetup(&mpAi, static_cast<LocalHardwareProbe *>(&mpSystemCheck));
 
         // Seed cached voices for all 3 providers so refresh(false) never performs network I/O.
         mpVoices.setVoicesForProvider(QStringLiteral("openai"), OpenAiCompatProvider::builtinOpenAiVoices());
@@ -2863,6 +2869,9 @@ Item {
         mpScope.services.audioCache = &audioCache;
         mpScope.services.download = &mpDownload;
         mpScope.services.audiobook = &mpAudiobook;
+        mpScope.services.illustrator = &mpIllustrator;
+        mpScope.services.systemCheck = &mpSystemCheck;
+        mpScope.services.localSetup = &mpLocalSetup;
         mpScope.services.runtime = &mpScope.runtime;
         mpScope.runtime.setSettingsUrl(QUrl::fromLocalFile(dir.filePath(QStringLiteral("mp-settings.ini"))));
 
@@ -2925,9 +2934,39 @@ Item {
         // Exercise ElevenLabs model binding & unkeyed fallback card cleanly.
         mpAi.setElevenLabsModel(QStringLiteral("eleven_v3"));
         mpAi.setElevenLabsModel(QStringLiteral("eleven_multilingual_v2"));
+
+        // Exercise decoupled OpenAI / Gemini Pictures QML surfaces (SettingsIntelligence + CompanionPanel).
+        mpAi.setPreset(QStringLiteral("cloud"));
+        mpAi.setCloudImageProvider(QStringLiteral("openai"));
+
+        QQmlComponent siComp(&mpEngine, QUrl::fromLocalFile(srcRoot + QStringLiteral("/ui/settings/SettingsIntelligence.qml")));
+        QVERIFY2(siComp.status() == QQmlComponent::Ready, qPrintable(siComp.errorString()));
+        std::unique_ptr<QObject> siObj(siComp.createWithInitialProperties({{QStringLiteral("width"), 900.0}}));
+        QVERIFY(siObj != nullptr);
+        QVariant imgNameVar;
+        QVERIFY(QMetaObject::invokeMethod(siObj.get(), "activeImageProviderName", Q_RETURN_ARG(QVariant, imgNameVar)));
+        QCOMPARE(imgNameVar.toString(), QStringLiteral("OpenAI"));
+
+        QQmlComponent cpComp(&mpEngine, QUrl::fromLocalFile(srcRoot + QStringLiteral("/ui/companion/CompanionPanel.qml")));
+        QVERIFY2(cpComp.status() == QQmlComponent::Ready, qPrintable(cpComp.errorString()));
+        std::unique_ptr<QObject> cpObj(cpComp.createWithInitialProperties({
+            {QStringLiteral("width"), 420.0},
+            {QStringLiteral("height"), 680.0},
+            {QStringLiteral("look"), mpLook},
+            {QStringLiteral("tab"), QStringLiteral("pictures")},
+        }));
+        QVERIFY(cpObj != nullptr);
+        QCOMPARE(cpObj->property("headerWhereLabel").toString(), QStringLiteral("OpenAI"));
+        mpAi.setCloudImageProvider(QStringLiteral("gemini"));
+        QCoreApplication::processEvents();
+        QCOMPARE(cpObj->property("headerWhereLabel").toString(), QStringLiteral("Gemini"));
+
         mpAi.forgetKeyFor(QStringLiteral("gemini"));
         QCoreApplication::processEvents();
+        QCOMPARE(cpObj->property("headerWhereLabel").toString(), QStringLiteral("OpenAI"));
 
+        siObj.reset();
+        cpObj.reset();
         vpObj.reset();
         slObj.reset();
         QCoreApplication::processEvents();

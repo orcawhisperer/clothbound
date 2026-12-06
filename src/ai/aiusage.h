@@ -14,9 +14,10 @@ public:
     struct Price {
         const char *model;
         QDate from;
-        double input;   // USD per million tokens
-        double output;
-        double cached;
+        double input;             // USD per million tokens (text input)
+        double output;            // USD per million tokens (text / audio / image output)
+        double cached;            // USD per million cached input tokens
+        double imageInput = 0.0;  // Optional USD per million image input tokens (0 => uses `input`)
     };
 
     explicit AiUsageLedger(const QString &connection);

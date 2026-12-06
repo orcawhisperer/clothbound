@@ -86,6 +86,7 @@ public:
         QString style;
         QString passage;
         QStringList characters;
+        QString provider;
     };
 
     explicit CompanionStore(const QString &databaseConnection);

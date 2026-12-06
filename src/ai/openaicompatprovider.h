@@ -10,7 +10,7 @@
 class QNetworkReply;
 
 // OpenAI-compatible cloud AI provider supporting:
-//   - OpenAI (`https://api.openai.com/v1`): text, vision, embeddings, optional TTS
+//   - OpenAI (`https://api.openai.com/v1`): text, vision, embeddings, TTS, GPT-Image-2.6
 //   - OpenRouter (`https://openrouter.ai/api/v1`): text, vision, custom model slugs,
 //     with required `HTTP-Referer` and `X-Title` headers
 //   - Custom HTTPS OpenAI-compatible cloud endpoints (`setBaseUrl` strictly enforces HTTPS)
@@ -19,7 +19,8 @@ class OpenAiCompatProvider : public Ai::Provider,
                              public Ai::TextModel,
                              public Ai::Embedder,
                              public Ai::SpeechSynthesizer,
-                             public Ai::VoiceDesigner {
+                             public Ai::VoiceDesigner,
+                             public Ai::ImageGenerator {
     Q_OBJECT
 
 public:
@@ -41,6 +42,15 @@ public:
     QString defaultTextModel() const { return m_textModel; }
     void setEmbeddingModel(const QString &model) { m_embeddingModel = model.trimmed(); }
     void setSpeechModel(const QString &model) { m_speechModel = model.trimmed(); }
+    void setImageModel(const QString &model);
+    void setImageQuality(const QString &quality);
+    void setImageComplexity(const QString &complexity);
+    QString imageQuality() const { return m_imageQuality; }
+    QString imageComplexity() const { return m_imageComplexity; }
+    // Optional OpenAI organization/project scoping headers (applied when the
+    // active key comes from environment configuration).
+    void setOrganization(const QString &org);
+    void setProject(const QString &project);
 
     // Bounds the maximum buffered response size for non-speech replies (clamped to
     // [1024, OpenAiWire::kMaxSpeechBodyBytes]); defaults to OpenAiWire::kMaxTextBodyBytes.
@@ -62,6 +72,9 @@ public:
     Ai::SpeechSynthesizer *speech() override { return m_speechModel.isEmpty() ? nullptr : this; }
     Ai::VoiceDesigner *voiceDesigner() override {
         return (m_preset == Preset::OpenAi && !m_speechModel.isEmpty()) ? this : nullptr;
+    }
+    Ai::ImageGenerator *images() override {
+        return (m_preset == Preset::OpenAi && !m_imageModel.isEmpty()) ? this : nullptr;
     }
 
     Ai::Reply *generate(const Ai::TextRequest &request) override;
@@ -91,25 +104,37 @@ public:
     Ai::Reply *design(const Ai::VoiceDesign &voice) override;
     Ai::Reply *forget(const QString &voiceId) override;
 
+    Ai::Reply *generateImage(const Ai::ImageRequest &request) override;
+    QString imageModelName() const override { return m_imageModel; }
+    double imageCost() const override;
+
     static QJsonObject chatBody(const Ai::TextRequest &request, const QString &model, Preset preset = Preset::OpenAi);
     static QList<Ai::Voice> builtinOpenAiVoices();
     static bool isBuiltinOpenAiVoiceName(const QString &voice);
+    static bool supportsSpeechLanguage(const QString &language);
     static QString pickBaseVoice(const Ai::VoiceDesign &voice);
     static QString buildPersonaInstructions(const Ai::VoiceDesign &voice);
 
 private:
+    QNetworkRequest makeRequest(const QString &path, const QString &keyOverride = {}, int timeoutMs = 90000,
+                                bool jsonContentType = true) const;
     QNetworkReply *send(const QByteArray &method, const QString &path, const QJsonObject &body = {},
-                        const QString &keyOverride = {});
+                        const QString &keyOverride = {}, int timeoutMs = 90000);
 
     QNetworkAccessManager m_network;
     Preset m_preset;
     QUrl m_baseUrl;
     QString m_key;
+    QString m_organization;
+    QString m_project;
     QString m_textModel;
     QString m_fastModel;
     QString m_modelOverride;
     QString m_embeddingModel;
     QString m_speechModel;
+    QString m_imageModel;
+    QString m_imageQuality = QStringLiteral("medium");
+    QString m_imageComplexity = QStringLiteral("high");
     qsizetype m_maxBodyBytes;
     QHash<QString, DesignedPersona> m_designedPersonas;
 };

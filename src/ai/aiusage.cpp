@@ -25,7 +25,7 @@ const QList<AiUsageLedger::Price> &AiUsageLedger::prices() {
         {"gemini-3.1-flash-image", QDate(2026, 1, 1), 0.50, 30.00, 0},
         {"gemini-embedding-2", QDate(2026, 1, 1), 0.20, 0, 0},
 
-        // OpenAI standard API pricing
+        // OpenAI standard API pricing (GPT-Image-2.6 pricing read 2026-12-06)
         {"gpt-4.1", QDate(2025, 1, 1), 2.00, 8.00, 0.50},
         {"gpt-4.1-mini", QDate(2025, 1, 1), 0.40, 1.60, 0.10},
         {"gpt-4.1-nano", QDate(2025, 1, 1), 0.10, 0.40, 0.025},
@@ -34,6 +34,10 @@ const QList<AiUsageLedger::Price> &AiUsageLedger::prices() {
         {"text-embedding-3-small", QDate(2025, 1, 1), 0.02, 0.0, 0.0},
         {"text-embedding-3-large", QDate(2025, 1, 1), 0.13, 0.0, 0.0},
         {"gpt-4o-mini-tts", QDate(2025, 1, 1), 0.60, 12.00, 0.0},
+        {"gpt-image-2.6", QDate(2026, 1, 1), 5.00, 30.00, 1.25, 8.00},
+        {"gpt-image-2.5", QDate(2026, 1, 1), 5.00, 30.00, 1.25, 8.00},
+        {"gpt-image-1.5", QDate(2025, 1, 1), 5.00, 32.00, 1.25, 8.00},
+        {"gpt-image-1", QDate(2025, 1, 1), 5.00, 40.00, 1.25, 10.00},
 
         // Anthropic standard API pricing
         {"claude-sonnet-4-5", QDate(2025, 1, 1), 3.00, 15.00, 0.30},
@@ -61,10 +65,16 @@ namespace {
 double computeDollars(const AiUsageLedger::Price &price, const Ai::Usage &usage, bool flex) {
     const qint64 inputTokens = qMax<qint64>(0, usage.inputTokens);
     const qint64 cached = qBound<qint64>(0, usage.cachedTokens, inputTokens);
+    const qint64 uncachedTotal = inputTokens - cached;
+    const qint64 imageIn = (price.imageInput > 0.0 && usage.imageInputTokens > 0)
+                               ? qBound<qint64>(0, usage.imageInputTokens, uncachedTotal)
+                               : 0;
+    const qint64 textIn = uncachedTotal - imageIn;
     const qint64 outputTokens = qMax<qint64>(qMax<qint64>(0, usage.outputTokens), qMax<qint64>(0, usage.audioTokens));
     const qint64 thoughtTokens = qMax<qint64>(0, usage.thoughtTokens);
-    const double dollars = ((inputTokens - cached) * price.input + cached * price.cached +
-                            (outputTokens + thoughtTokens) * price.output) / 1e6;
+    const double dollars = (textIn * price.input + imageIn * price.imageInput + cached * price.cached +
+                            (outputTokens + thoughtTokens) * price.output) /
+                           1e6;
     return flex ? dollars / 2.0 : dollars;
 }
 
@@ -117,7 +127,7 @@ AiUsageLedger::Price conservativeCloudFallback(const QString &normalized) {
     }
     if (normalized.contains(QLatin1String("image")) || normalized.contains(QLatin1String("nano-banana")) ||
         normalized.startsWith(QLatin1String("imagen-"))) {
-        return {"cloud-image-fallback", QDate(2026, 1, 1), 1.50, 30.00, 0.0};
+        return {"cloud-image-fallback", QDate(2026, 1, 1), 5.00, 30.00, 1.25, 8.00};
     }
     if (normalized.contains(QLatin1String("tts")) || normalized.contains(QLatin1String("audio"))) {
         return {"cloud-tts-fallback", QDate(2026, 1, 1), 1.00, 18.00, 0.0};

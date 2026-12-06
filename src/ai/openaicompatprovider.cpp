@@ -6,6 +6,7 @@
 #include "formats/tsanhandoff.h"
 
 #include <QHostAddress>
+#include <QHttpMultiPart>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QNetworkReply>
@@ -80,9 +81,25 @@ int retryAfterFrom(const QNetworkReply *reply) {
     return (ok && secs > 0) ? secs : 0;
 }
 
+QString stripHeaderNoise(const QString &value) {
+    QString clean = value.trimmed();
+    clean.remove(QLatin1Char('\r'));
+    clean.remove(QLatin1Char('\n'));
+    return clean;
+}
+
+QString sanitizeImageMime(const QString &mime) {
+    const QString norm = mime.trimmed().toLower();
+    if (norm == QLatin1String("image/png"))
+        return QStringLiteral("image/png");
+    if (norm == QLatin1String("image/webp"))
+        return QStringLiteral("image/webp");
+    return QStringLiteral("image/jpeg");
+}
+
 class OpenAiCompatReply : public Ai::Reply {
 public:
-    enum Mode { Chat, Embed, Speech, Design, Check };
+    enum Mode { Chat, Embed, Speech, Design, Image, Check };
 
     OpenAiCompatReply(QNetworkReply *reply, Mode mode, const QString &providerName, const QString &model,
                       const QString &feature, bool json, qsizetype textCap, qint64 estimatedInputTokens,
@@ -137,7 +154,11 @@ private:
                                                                                        Qt::CaseInsensitive);
     }
     qsizetype bodyCap() const {
-        return (m_mode == Speech || m_mode == Design) ? OpenAiWire::kMaxSpeechBodyBytes : m_textCap;
+        if (m_mode == Speech || m_mode == Design)
+            return OpenAiWire::kMaxSpeechBodyBytes;
+        if (m_mode == Image)
+            return OpenAiWire::kMaxImageBodyBytes;
+        return m_textCap;
     }
 
     void onReadyRead() {
@@ -321,10 +342,26 @@ private:
         m_body.clear();
 
         if (!isHttpSuccess() || m_reply->error() != QNetworkReply::NoError) {
-            finish(OpenAiWire::parseHttpError(code >= 200 ? code : 0, body,
-                                              m_reply->error() == QNetworkReply::OperationCanceledError,
-                                              m_reply->errorString(), m_providerName,
-                                              code == 429 ? retryAfterFrom(m_reply) : 0));
+            // Restricted OpenAI project keys without `api.model.read` scope authenticate
+            // cleanly and return 403 mentioning missing model-list scope rather than 401.
+            if (m_mode == Check && code == 403 && body.contains("api.model.read")) {
+                m_result.insert(QStringLiteral("scoped"), true);
+                finish();
+                return;
+            }
+            Ai::Error err = OpenAiWire::parseHttpError(code >= 200 ? code : 0, body,
+                                                       m_reply->error() == QNetworkReply::OperationCanceledError,
+                                                       m_reply->errorString(), m_providerName,
+                                                       code == 429 ? retryAfterFrom(m_reply) : 0);
+            if (m_mode == Image && code == 403 &&
+                err.message.contains(QLatin1String("organization must be verified"), Qt::CaseInsensitive)) {
+                err.kind = Ai::Error::BadKey;
+                err.message = QStringLiteral(
+                    "OpenAI requires organization verification to generate images with this key. "
+                    "Verify your organization at platform.openai.com/settings/organization/general, "
+                    "or switch Pictures to Gemini.");
+            }
+            finish(err);
             return;
         }
 
@@ -381,6 +418,24 @@ private:
             }
             finish(pcm.isEmpty() ? Ai::Error{Ai::Error::Invalid, QStringLiteral("No audio came back."), 0}
                                  : Ai::Error{});
+            return;
+        }
+        case Image: {
+            const OpenAiWire::ImageResult parsed =
+                OpenAiWire::parseImageResponse(body, QStringLiteral("jpeg"));
+            if (!parsed.error.isEmpty() || parsed.bytes.isEmpty()) {
+                finish({Ai::Error::Invalid,
+                        parsed.error.isEmpty() ? QStringLiteral("No image came back from %1.").arg(m_providerName)
+                                               : parsed.error,
+                        0});
+                return;
+            }
+            m_image = parsed.bytes;
+            m_imageMimeType = parsed.mimeType;
+            m_usage = parsed.usage;
+            if (m_usage.inputTokens == 0 && m_estimatedInputTokens > 0)
+                m_usage.inputTokens = m_estimatedInputTokens;
+            finish();
             return;
         }
         case Check: {
@@ -451,6 +506,7 @@ OpenAiCompatProvider::OpenAiCompatProvider(Preset preset, QObject *parent, const
         m_fastModel = QStringLiteral("gpt-4o-mini");
         m_embeddingModel = QStringLiteral("text-embedding-3-small");
         m_speechModel = QStringLiteral("gpt-4o-mini-tts");
+        m_imageModel = QStringLiteral("gpt-image-2.6-sunburst");
         break;
     case Preset::OpenRouter:
         m_baseUrl = QUrl(QStringLiteral("https://openrouter.ai/api/v1"));
@@ -484,10 +540,48 @@ bool OpenAiCompatProvider::setBaseUrl(const QUrl &url) {
 }
 
 void OpenAiCompatProvider::setTextModel(const QString &model) {
-    QString clean = model.trimmed();
-    clean.remove(QLatin1Char('\r'));
-    clean.remove(QLatin1Char('\n'));
-    m_modelOverride = clean;
+    m_modelOverride = stripHeaderNoise(model);
+}
+
+void OpenAiCompatProvider::setImageModel(const QString &model) {
+    const QString clean = stripHeaderNoise(model).toLower();
+    if (clean == QLatin1String("gpt-image-2.6-sunburst") || clean == QLatin1String("gpt-image-2.6-flare") ||
+        clean == QLatin1String("gpt-image-2.5-sunburst") || clean == QLatin1String("gpt-image-2.5-flare")) {
+        m_imageModel = clean;
+    } else if (m_preset == Preset::OpenAi) {
+        m_imageModel = QStringLiteral("gpt-image-2.6-sunburst");
+    }
+}
+
+void OpenAiCompatProvider::setImageQuality(const QString &quality) {
+    const QString clean = stripHeaderNoise(quality).toLower();
+    if (clean == QLatin1String("low") || clean == QLatin1String("medium") || clean == QLatin1String("high") ||
+        clean == QLatin1String("xhigh") || clean == QLatin1String("max") || clean == QLatin1String("auto")) {
+        m_imageQuality = clean;
+    } else {
+        m_imageQuality = QStringLiteral("medium");
+    }
+}
+
+void OpenAiCompatProvider::setImageComplexity(const QString &complexity) {
+    const QString clean = stripHeaderNoise(complexity).toLower();
+    if (clean == QLatin1String("low") || clean == QLatin1String("medium") || clean == QLatin1String("high"))
+        m_imageComplexity = clean;
+    else
+        m_imageComplexity = QStringLiteral("high");
+}
+
+void OpenAiCompatProvider::setOrganization(const QString &org) { m_organization = stripHeaderNoise(org); }
+
+void OpenAiCompatProvider::setProject(const QString &project) { m_project = stripHeaderNoise(project); }
+
+double OpenAiCompatProvider::imageCost() const {
+    if (m_imageQuality == QLatin1String("low"))
+        return 0.02;
+    if (m_imageQuality == QLatin1String("high") || m_imageQuality == QLatin1String("xhigh") ||
+        m_imageQuality == QLatin1String("max"))
+        return 0.15;
+    return 0.05;
 }
 
 void OpenAiCompatProvider::setMaxBodyBytes(qsizetype bytes) {
@@ -623,6 +717,31 @@ bool OpenAiCompatProvider::isBuiltinOpenAiVoiceName(const QString &voice) {
     return false;
 }
 
+bool OpenAiCompatProvider::supportsSpeechLanguage(const QString &language) {
+    const QString base = language.trimmed().section(QLatin1Char('-'), 0, 0).section(QLatin1Char('_'), 0, 0).toLower();
+    if (base.isEmpty())
+        return true;
+    // OpenAI gpt-4o-mini-tts reliably pronounces English, major European/Latin,
+    // Cyrillic, CJK, Arabic, and Hebrew scripts, but garbles South/Southeast
+    // Asian scripts such as Tamil, Telugu, Kannada, Malayalam, Bengali, and Hindi.
+    static const QLatin1String kSupported[] = {
+        QLatin1String("en"), QLatin1String("es"), QLatin1String("fr"), QLatin1String("de"), QLatin1String("it"),
+        QLatin1String("pt"), QLatin1String("nl"), QLatin1String("pl"), QLatin1String("ru"), QLatin1String("uk"),
+        QLatin1String("sv"), QLatin1String("da"), QLatin1String("no"), QLatin1String("nb"), QLatin1String("nn"),
+        QLatin1String("fi"), QLatin1String("cs"), QLatin1String("sk"), QLatin1String("ro"), QLatin1String("hu"),
+        QLatin1String("tr"), QLatin1String("el"), QLatin1String("id"), QLatin1String("ms"), QLatin1String("vi"),
+        QLatin1String("tl"), QLatin1String("fil"), QLatin1String("ja"), QLatin1String("ko"), QLatin1String("zh"),
+        QLatin1String("ar"), QLatin1String("he"), QLatin1String("ca"), QLatin1String("hr"), QLatin1String("sr"),
+        QLatin1String("bg"), QLatin1String("sl"), QLatin1String("lt"), QLatin1String("lv"), QLatin1String("et"),
+        QLatin1String("is"), QLatin1String("af"), QLatin1String("sw"),
+    };
+    for (const QLatin1String &code : kSupported) {
+        if (base == code)
+            return true;
+    }
+    return false;
+}
+
 QString OpenAiCompatProvider::pickBaseVoice(const Ai::VoiceDesign &voice) {
     const QString explicitBase = stripOpenAiPrefix(voice.baseVoice).toLower();
     if (isBuiltinOpenAiVoiceName(explicitBase))
@@ -657,7 +776,7 @@ QString OpenAiCompatProvider::buildPersonaInstructions(const Ai::VoiceDesign &vo
     if (desc.isEmpty())
         desc = QStringLiteral("Read as a clear, natural audiobook narrator.");
     const QString lang = voice.language.trimmed();
-    if (!lang.isEmpty() && !desc.contains(lang, Qt::CaseInsensitive))
+    if (!lang.isEmpty() && supportsSpeechLanguage(lang) && !desc.contains(lang, Qt::CaseInsensitive))
         return QStringLiteral("Speak in %1. %2").arg(lang, desc);
     return desc;
 }
@@ -678,23 +797,37 @@ void OpenAiCompatProvider::unregisterDesignedPersona(const QString &voiceId) {
 
 void OpenAiCompatProvider::clearDesignedPersonas() { m_designedPersonas.clear(); }
 
-QNetworkReply *OpenAiCompatProvider::send(const QByteArray &method, const QString &path, const QJsonObject &body,
-                                          const QString &keyOverride) {
+QNetworkRequest OpenAiCompatProvider::makeRequest(const QString &path, const QString &keyOverride, int timeoutMs,
+                                                  bool jsonContentType) const {
     QUrl url = OpenAiWire::joinEndpointUrl(m_baseUrl, path);
     // Guarantee credentials never ride in the URL.
     url.setUserInfo({});
     QNetworkRequest request(url);
-    request.setHeader(QNetworkRequest::ContentTypeHeader, QByteArrayLiteral("application/json"));
+    if (jsonContentType)
+        request.setHeader(QNetworkRequest::ContentTypeHeader, QByteArrayLiteral("application/json"));
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     const QString effectiveKey = (keyOverride.isNull() ? m_key : keyOverride).trimmed();
     if (!effectiveKey.isEmpty())
         request.setRawHeader("Authorization", "Bearer " + effectiveKey.toUtf8());
+    if (m_preset == Preset::OpenAi && keyOverride.isNull()) {
+        if (!m_organization.isEmpty())
+            request.setRawHeader("OpenAI-Organization", m_organization.toUtf8());
+        if (!m_project.isEmpty())
+            request.setRawHeader("OpenAI-Project", m_project.toUtf8());
+    }
     if (m_preset == Preset::OpenRouter) {
         request.setRawHeader("HTTP-Referer", "https://clothbound.app");
         request.setRawHeader("X-Title", "Clothbound");
     }
-    request.setTransferTimeout(90000);
-    if (method == "GET")
+    request.setTransferTimeout(timeoutMs);
+    return request;
+}
+
+QNetworkReply *OpenAiCompatProvider::send(const QByteArray &method, const QString &path, const QJsonObject &body,
+                                          const QString &keyOverride, int timeoutMs) {
+    const bool isGet = (method == "GET");
+    QNetworkRequest request = makeRequest(path, keyOverride, timeoutMs, !isGet);
+    if (isGet)
         return m_network.get(request);
     return m_network.post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
 }
@@ -872,4 +1005,87 @@ Ai::Reply *OpenAiCompatProvider::design(const Ai::VoiceDesign &voice) {
 Ai::Reply *OpenAiCompatProvider::forget(const QString &voiceId) {
     unregisterDesignedPersona(voiceId);
     return new ReadyVoicesReply({}, this);
+}
+
+Ai::Reply *OpenAiCompatProvider::generateImage(const Ai::ImageRequest &request) {
+    if (m_preset != Preset::OpenAi || m_imageModel.isEmpty()) {
+        return new ImmediateErrorReply(
+            {Ai::Error::Unsupported, QStringLiteral("%1 doesn't provide image generation.").arg(name()), 0}, this);
+    }
+    if (!m_baseUrl.isValid() || m_baseUrl.host().isEmpty()) {
+        return new ImmediateErrorReply(
+            {Ai::Error::Invalid, QStringLiteral("Configure an HTTPS endpoint URL for %1 first.").arg(name()), 0},
+            this);
+    }
+    if (m_key.isEmpty()) {
+        return new ImmediateErrorReply(
+            {Ai::Error::NoKey, QStringLiteral("Add your %1 API key first.").arg(name()), 0}, this);
+    }
+    const QString prompt = request.prompt.trimmed();
+    if (prompt.isEmpty()) {
+        return new ImmediateErrorReply(
+            {Ai::Error::Invalid, QStringLiteral("Illustration prompt is empty."), 0}, this);
+    }
+
+    constexpr int kImageTimeoutMs = 120000;
+    const QString feature = request.feature.isEmpty() ? QStringLiteral("illustrate") : request.feature;
+    const QString fullPrompt = OpenAiWire::imagePromptWithReferences(request);
+    const qint64 estimatedTokens = qMax<qint64>(1, fullPrompt.size() / 4);
+
+    QList<Ai::ImageRequest::ReferenceImage> validRefs;
+    for (const Ai::ImageRequest::ReferenceImage &ref : request.references) {
+        if (!ref.bytes.isEmpty()) {
+            validRefs.append(ref);
+            if (validRefs.size() >= 2)
+                break;
+        }
+    }
+
+    QNetworkReply *netReply = nullptr;
+    if (validRefs.isEmpty()) {
+        const QJsonObject body = OpenAiWire::imageGenerationBody(
+            m_imageModel, request, m_imageQuality, m_imageComplexity, QStringLiteral("jpeg"), 90);
+        netReply = send("POST", QStringLiteral("/images/generations"), body, {}, kImageTimeoutMs);
+    } else {
+        auto *multiPart = new QHttpMultiPart(QHttpMultiPart::FormDataType);
+        auto addField = [multiPart](const QByteArray &fieldName, const QString &value) {
+            QHttpPart part;
+            part.setHeader(QNetworkRequest::ContentDispositionHeader,
+                           QByteArrayLiteral("form-data; name=\"") + fieldName + QByteArrayLiteral("\""));
+            part.setBody(value.toUtf8());
+            multiPart->append(part);
+        };
+        addField("model", m_imageModel);
+        addField("prompt", fullPrompt);
+        addField("n", QStringLiteral("1"));
+        addField("size", OpenAiWire::imageSizeForAspect(request.aspectRatio));
+        addField("quality", m_imageQuality);
+        addField("complexity", m_imageComplexity);
+        addField("output_format", QStringLiteral("jpeg"));
+        addField("output_compression", QStringLiteral("90"));
+        addField("background", QStringLiteral("opaque"));
+
+        for (qsizetype i = 0; i < validRefs.size(); ++i) {
+            const Ai::ImageRequest::ReferenceImage &ref = validRefs.at(i);
+            const QString mime = sanitizeImageMime(ref.mimeType);
+            const QByteArray ext = (mime == QLatin1String("image/png"))
+                                       ? QByteArrayLiteral("png")
+                                       : (mime == QLatin1String("image/webp") ? QByteArrayLiteral("webp")
+                                                                              : QByteArrayLiteral("jpg"));
+            QHttpPart imgPart;
+            imgPart.setHeader(QNetworkRequest::ContentTypeHeader, mime.toLatin1());
+            imgPart.setHeader(QNetworkRequest::ContentDispositionHeader,
+                              QByteArrayLiteral("form-data; name=\"image[]\"; filename=\"ref") +
+                                  QByteArray::number(i) + QByteArrayLiteral(".") + ext + QByteArrayLiteral("\""));
+            imgPart.setBody(ref.bytes);
+            multiPart->append(imgPart);
+        }
+        // Do NOT set Content-Type: application/json — Qt writes multipart/form-data; boundary=...
+        QNetworkRequest netReq = makeRequest(QStringLiteral("/images/edits"), {}, kImageTimeoutMs, false);
+        netReply = m_network.post(netReq, multiPart);
+        multiPart->setParent(netReply);
+    }
+
+    return new OpenAiCompatReply(netReply, OpenAiCompatReply::Image, name(), m_imageModel, feature, false,
+                                 m_maxBodyBytes, estimatedTokens, this);
 }

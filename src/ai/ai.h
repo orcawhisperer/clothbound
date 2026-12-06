@@ -22,6 +22,9 @@ struct Usage {
     qint64 cachedTokens = 0;
     qint64 thoughtTokens = 0;
     qint64 audioTokens = 0;
+    // Portion of inputTokens attributed to image inputs (e.g. OpenAI GPT-Image
+    // reference edits billed at $8/1M vs $5/1M for text input tokens).
+    qint64 imageInputTokens = 0;
     // Exact server-reported timings in nanoseconds (when available, e.g. Ollama),
     // excluding cold model-load latency.
     qint64 promptEvalNs = 0;

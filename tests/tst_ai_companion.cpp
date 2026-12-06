@@ -679,7 +679,7 @@ void ClothboundTests::servicesKeepOnlyWorkingKeysAndCountCosts() {
         QCOMPARE(byId[QStringLiteral("openai")].value(QStringLiteral("envVar")).toString(), QStringLiteral("OPENAI_API_KEY"));
         QVERIFY(byId[QStringLiteral("openai")].value(QStringLiteral("supportsSpeech")).toBool());
         QVERIFY(byId[QStringLiteral("openai")].value(QStringLiteral("supportsEmbeddings")).toBool());
-        QVERIFY(!byId[QStringLiteral("openai")].value(QStringLiteral("supportsImages")).toBool());
+        QVERIFY(byId[QStringLiteral("openai")].value(QStringLiteral("supportsImages")).toBool());
         QCOMPARE(byId[QStringLiteral("anthropic")].value(QStringLiteral("envVar")).toString(), QStringLiteral("ANTHROPIC_API_KEY"));
         QVERIFY(!byId[QStringLiteral("anthropic")].value(QStringLiteral("supportsSpeech")).toBool());
         QVERIFY(!byId[QStringLiteral("anthropic")].value(QStringLiteral("supportsEmbeddings")).toBool());
@@ -2768,7 +2768,7 @@ void ClothboundTests::fixAiMcpSseLocalModelsAndWavValidation() {
             QVERIFY(defOai.text() != nullptr);
             QVERIFY(defOai.embedder() != nullptr);
             QVERIFY(defOai.speech() != nullptr);
-            QVERIFY(defOai.images() == nullptr);
+            QVERIFY(defOai.images() != nullptr);
 
             OpenAiCompatProvider defOr(OpenAiCompatProvider::Preset::OpenRouter);
             QCOMPARE(defOr.id(), QStringLiteral("openrouter"));
@@ -5086,4 +5086,520 @@ void ClothboundTests::illustratorArtBibleAndCharacterReferenceContinuity() {
         store.clearBookHistory(bookId);
         QVERIFY(store.loadArtBible(bookId).isEmpty());
     }
+}
+
+void ClothboundTests::openAiGptImageGenerationsEditsPricingAndSecurity() {
+    // 1. Pure OpenAiWire image helpers & allowlists.
+    QCOMPARE(OpenAiWire::imageSizeForAspect(QStringLiteral("4:3")), QStringLiteral("1536x1024"));
+    QCOMPARE(OpenAiWire::imageSizeForAspect(QStringLiteral("1:1")), QStringLiteral("1024x1024"));
+    QCOMPARE(OpenAiWire::imageSizeForAspect(QStringLiteral("3:4")), QStringLiteral("1024x1536"));
+    QCOMPARE(OpenAiWire::imageSizeForAspect(QStringLiteral("unknown")), QStringLiteral("1536x1024"));
+
+    Ai::ImageRequest freshReq;
+    freshReq.prompt = QStringLiteral("Sangam-era chieftain overlooking misty kurinji hills at dawn.");
+    freshReq.aspectRatio = QStringLiteral("4:3");
+    const QJsonObject genBody = OpenAiWire::imageGenerationBody(QStringLiteral("gpt-image-2.6-sunburst"), freshReq);
+    QCOMPARE(genBody.value(QStringLiteral("model")).toString(), QStringLiteral("gpt-image-2.6-sunburst"));
+    QCOMPARE(genBody.value(QStringLiteral("n")).toInt(), 1);
+    QCOMPARE(genBody.value(QStringLiteral("size")).toString(), QStringLiteral("1536x1024"));
+    QCOMPARE(genBody.value(QStringLiteral("quality")).toString(), QStringLiteral("medium"));
+    QCOMPARE(genBody.value(QStringLiteral("complexity")).toString(), QStringLiteral("high"));
+    QCOMPARE(genBody.value(QStringLiteral("output_format")).toString(), QStringLiteral("jpeg"));
+    QCOMPARE(genBody.value(QStringLiteral("output_compression")).toInt(), 90);
+    QCOMPARE(genBody.value(QStringLiteral("background")).toString(), QStringLiteral("opaque"));
+    // Must omit deprecated DALL-E / gpt-image-1.5 parameters.
+    QVERIFY(!genBody.contains(QStringLiteral("response_format")));
+    QVERIFY(!genBody.contains(QStringLiteral("input_fidelity")));
+
+    // Reference prompt framing explicitly specifies PRESERVE vs CHANGE.
+    QByteArray sampleJpeg;
+    {
+        QImage img(48, 36, QImage::Format_RGB32);
+        img.fill(Qt::darkRed);
+        QBuffer buf(&sampleJpeg);
+        QVERIFY(buf.open(QIODevice::WriteOnly));
+        QVERIFY(img.save(&buf, "JPEG", 85));
+    }
+    Ai::ImageRequest editReq = freshReq;
+    editReq.references.append({sampleJpeg, QStringLiteral("image/jpeg"), QStringLiteral("Earlier plate featuring Pari")});
+    const QString wrappedPrompt = OpenAiWire::imagePromptWithReferences(editReq);
+    QVERIFY(wrappedPrompt.contains(QStringLiteral("PRESERVE")));
+    QVERIFY(wrappedPrompt.contains(QStringLiteral("CHANGE")));
+    QVERIFY(wrappedPrompt.contains(QStringLiteral("Earlier plate featuring Pari")));
+    QVERIFY(wrappedPrompt.contains(freshReq.prompt));
+
+    // Response parsing: magic-byte sniffing, corrupt base64 guard, split token usage.
+    const QByteArray samplePng = png(40, 30);
+    const QJsonObject fakeResp{
+        {QStringLiteral("data"),
+         QJsonArray{QJsonObject{{QStringLiteral("b64_json"), QString::fromLatin1(samplePng.toBase64())}}}},
+        {QStringLiteral("usage"),
+         QJsonObject{
+             {QStringLiteral("input_tokens"), 1200},
+             {QStringLiteral("output_tokens"), 2000},
+             {QStringLiteral("input_tokens_details"),
+              QJsonObject{{QStringLiteral("text_tokens"), 200}, {QStringLiteral("image_tokens"), 1000}}},
+         }},
+    };
+    const OpenAiWire::ImageResult parsed =
+        OpenAiWire::parseImageResponse(QJsonDocument(fakeResp).toJson(QJsonDocument::Compact), QStringLiteral("jpeg"));
+    QVERIFY2(parsed.error.isEmpty(), qPrintable(parsed.error));
+    QCOMPARE(parsed.bytes, samplePng);
+    // Magic-byte sniffing detects PNG truthfully even when expectedFormat was "jpeg".
+    QCOMPARE(parsed.mimeType, QStringLiteral("image/png"));
+    QCOMPARE(parsed.usage.inputTokens, 1200);
+    QCOMPARE(parsed.usage.imageInputTokens, 1000);
+    QCOMPARE(parsed.usage.outputTokens, 2000);
+
+    // Exact split GPT-Image-2.6 pricing: 200*$5/1M + 1000*$8/1M + 2000*$30/1M = $0.069.
+    const double expectedUsd = (200.0 * 5.0 + 1000.0 * 8.0 + 2000.0 * 30.0) / 1e6;
+    const double actualUsd = AiUsageLedger::costForProvider(
+        QStringLiteral("openai"), QStringLiteral("gpt-image-2.6-sunburst"), parsed.usage, QDate(2026, 12, 6), false);
+    QVERIFY2(qAbs(actualUsd - expectedUsd) < 1e-9, qPrintable(QString::number(actualUsd, 'f', 9)));
+    const double flareUsd = AiUsageLedger::costForProvider(
+        QStringLiteral("openai"), QStringLiteral("gpt-image-2.6-flare"), parsed.usage, QDate(2026, 12, 6), false);
+    QVERIFY(qAbs(flareUsd - expectedUsd) < 1e-9);
+
+    // Corrupt base64 fails cleanly without echoing payload.
+    const QByteArray badB64Resp = R"({"data":[{"b64_json":"!!!not-valid-base64!!!"}]})";
+    const OpenAiWire::ImageResult badParsed = OpenAiWire::parseImageResponse(badB64Resp);
+    QVERIFY(!badParsed.error.isEmpty());
+    QVERIFY(badParsed.bytes.isEmpty());
+
+    // 2. Preset isolation & allowlist migration (retired gpt-image-1.5 -> gpt-image-2.6-sunburst).
+    FakeServer srv;
+    OpenAiCompatProvider oai(OpenAiCompatProvider::Preset::OpenAi, nullptr,
+                             QUrl(srv.origin() + QStringLiteral("/v1")));
+    oai.setKey(QStringLiteral("sk-test-image"));
+    QVERIFY(oai.images() != nullptr);
+    QCOMPARE(oai.imageModelName(), QStringLiteral("gpt-image-2.6-sunburst"));
+    oai.setImageModel(QStringLiteral("gpt-image-1.5"));
+    QCOMPARE(oai.imageModelName(), QStringLiteral("gpt-image-2.6-sunburst"));
+    oai.setImageModel(QStringLiteral("gpt-image-2.6-flare"));
+    QCOMPARE(oai.imageModelName(), QStringLiteral("gpt-image-2.6-flare"));
+    oai.setImageModel(QStringLiteral("gpt-image-2.6-sunburst"));
+
+    OpenAiCompatProvider orProv(OpenAiCompatProvider::Preset::OpenRouter);
+    QVERIFY(orProv.images() == nullptr);
+    OpenAiCompatProvider customProv(OpenAiCompatProvider::Preset::Custom);
+    QVERIFY(customProv.images() == nullptr);
+
+    // 3. End-to-end POST /v1/images/generations (JSON).
+    const QJsonObject jpegResp{
+        {QStringLiteral("data"),
+         QJsonArray{QJsonObject{{QStringLiteral("b64_json"), QString::fromLatin1(sampleJpeg.toBase64())}}}},
+        {QStringLiteral("usage"),
+         QJsonObject{
+             {QStringLiteral("input_tokens"), 150},
+             {QStringLiteral("output_tokens"), 1600},
+             {QStringLiteral("input_tokens_details"),
+              QJsonObject{{QStringLiteral("text_tokens"), 150}, {QStringLiteral("image_tokens"), 0}}},
+         }},
+    };
+    srv.responses.append({200, "application/json", QJsonDocument(jpegResp).toJson(QJsonDocument::Compact)});
+    std::unique_ptr<Ai::Reply> genReply(oai.generateImage(freshReq));
+    QTRY_VERIFY_WITH_TIMEOUT(genReply->isFinished(), 5000);
+    QVERIFY2(!genReply->error(), qPrintable(genReply->error().message));
+    QCOMPARE(genReply->image(), sampleJpeg);
+    QCOMPARE(genReply->imageMimeType(), QStringLiteral("image/jpeg"));
+    QCOMPARE(genReply->usage().outputTokens, 1600);
+    QCOMPARE(srv.requests.size(), 1);
+    QCOMPARE(srv.requests[0].method, QByteArray("POST"));
+    QCOMPARE(srv.requests[0].path, QByteArray("/v1/images/generations"));
+    QCOMPARE(srv.requests[0].headers.value("authorization"), QByteArray("Bearer sk-test-image"));
+    QVERIFY(srv.requests[0].headers.value("content-type").contains("application/json"));
+
+    // 4. End-to-end POST /v1/images/edits (multipart/form-data with image[] reference plates).
+    srv.responses.append({200, "application/json", QJsonDocument(fakeResp).toJson(QJsonDocument::Compact)});
+    editReq.references.append({samplePng, QStringLiteral("image/png"), QStringLiteral("Style anchor")});
+    std::unique_ptr<Ai::Reply> editReply(oai.generateImage(editReq));
+    QTRY_VERIFY_WITH_TIMEOUT(editReply->isFinished(), 5000);
+    QVERIFY2(!editReply->error(), qPrintable(editReply->error().message));
+    QCOMPARE(editReply->image(), samplePng);
+    QCOMPARE(editReply->usage().imageInputTokens, 1000);
+    QCOMPARE(srv.requests.size(), 2);
+    QCOMPARE(srv.requests[1].method, QByteArray("POST"));
+    QCOMPARE(srv.requests[1].path, QByteArray("/v1/images/edits"));
+    QVERIFY2(srv.requests[1].headers.value("content-type").contains("multipart/form-data"),
+             srv.requests[1].headers.value("content-type").constData());
+    QVERIFY(!srv.requests[1].headers.value("content-type").contains("application/json"));
+    QVERIFY(srv.requests[1].body.contains("name=\"image[]\"; filename=\"ref0.jpg\""));
+    QVERIFY(srv.requests[1].body.contains("name=\"image[]\"; filename=\"ref1.png\""));
+    QVERIFY(srv.requests[1].body.contains("gpt-image-2.6-sunburst"));
+    QVERIFY(srv.requests[1].body.contains(sampleJpeg));
+
+    // 5. Security & error mapping: 403 org verification, moderation_blocked, 429 Retry-After, 302 redirect blocked.
+    srv.responses.append(
+        {403,
+         "application/json",
+         R"({"error":{"message":"Your organization must be verified to use the model `gpt-image-2.6-sunburst`.","type":"invalid_request_error"}})"});
+    std::unique_ptr<Ai::Reply> orgReply(oai.generateImage(freshReq));
+    QTRY_VERIFY_WITH_TIMEOUT(orgReply->isFinished(), 5000);
+    QCOMPARE(orgReply->error().kind, Ai::Error::BadKey);
+    QVERIFY(orgReply->error().message.contains(QStringLiteral("organization verification")));
+
+    srv.responses.append(
+        {400,
+         "application/json",
+         R"({"error":{"message":"Rejected by safety system.","code":"moderation_blocked","type":"image_generation_user_error"}})"});
+    std::unique_ptr<Ai::Reply> modReply(oai.generateImage(freshReq));
+    QTRY_VERIFY_WITH_TIMEOUT(modReply->isFinished(), 5000);
+    QCOMPARE(modReply->error().kind, Ai::Error::Refused);
+
+    srv.responses.append(
+        {429,
+         "application/json",
+         R"({"error":{"message":"Rate limit exceeded","code":"rate_limit_exceeded"}})",
+         {{"Retry-After", "7"}}});
+    std::unique_ptr<Ai::Reply> rateReply(oai.generateImage(freshReq));
+    QTRY_VERIFY_WITH_TIMEOUT(rateReply->isFinished(), 5000);
+    QCOMPARE(rateReply->error().kind, Ai::Error::Limited);
+    QCOMPARE(rateReply->error().retryAfterSeconds, 7);
+
+    srv.responses.append({302, "text/plain", "", {{"Location", "https://evil.example/steal"}}});
+    std::unique_ptr<Ai::Reply> redirReply(oai.generateImage(freshReq));
+    QTRY_VERIFY_WITH_TIMEOUT(redirReply->isFinished(), 5000);
+    QCOMPARE(redirReply->error().kind, Ai::Error::Refused);
+    QVERIFY(redirReply->error().message.contains(QStringLiteral("redirect")));
+}
+
+void ClothboundTests::decoupledCloudImageRoutingProvenanceAndLocalPrivacy() {
+    const QByteArray origGem = qgetenv("GEMINI_API_KEY");
+    const QByteArray origOai = qgetenv("OPENAI_API_KEY");
+    const QByteArray origAnt = qgetenv("ANTHROPIC_API_KEY");
+    const QString settingsPath =
+        QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) + QStringLiteral("/settings.ini");
+    auto restore = qScopeGuard([&] {
+        auto put = [](const char *k, const QByteArray &v) {
+            if (v.isEmpty())
+                qunsetenv(k);
+            else
+                qputenv(k, v);
+        };
+        put("GEMINI_API_KEY", origGem);
+        put("OPENAI_API_KEY", origOai);
+        put("ANTHROPIC_API_KEY", origAnt);
+        QSettings s(settingsPath, QSettings::IniFormat);
+        s.remove(QStringLiteral("ai"));
+        s.remove(QStringLiteral("illustrator"));
+    });
+    qunsetenv("GEMINI_API_KEY");
+    qunsetenv("OPENAI_API_KEY");
+    qunsetenv("ANTHROPIC_API_KEY");
+    {
+        QSettings s(settingsPath, QSettings::IniFormat);
+        s.remove(QStringLiteral("ai"));
+        s.remove(QStringLiteral("illustrator"));
+    }
+
+    QTemporaryDir dir;
+    Library library(dir.filePath(QStringLiteral("data")), dir.filePath(QStringLiteral("cache")));
+    QVERIFY(library.open());
+    const QString epubPath = dir.filePath(QStringLiteral("velpari.epub"));
+    QVERIFY(TestBooks::write(epubPath, TestBooks::epub2(png(20, 20))));
+    const int bookId = library.addBookFile(epubPath);
+    QVERIFY(bookId > 0);
+    BookScheme scheme;
+    Reader reader(&library, &scheme);
+    QVERIFY(reader.openBook(bookId));
+    reader.relocated({{"chapter", 0}, {"offset", 0}, {"end", 200}, {"page", 0}, {"pages", 1}});
+
+    // Legacy illustrations table without `provider` upgrades cleanly and defaults to Gemini provenance.
+    {
+        QSqlQuery legacy(library.database());
+        QVERIFY(legacy.exec(QStringLiteral(
+            "CREATE TABLE illustrations (id INTEGER PRIMARY KEY, book_id INTEGER NOT NULL, "
+            "chapter INTEGER NOT NULL, offset INTEGER NOT NULL, caption TEXT NOT NULL, prompt TEXT NOT NULL, "
+            "file TEXT NOT NULL, created INTEGER NOT NULL, style TEXT NOT NULL DEFAULT 'auto', "
+            "passage TEXT NOT NULL DEFAULT '', characters TEXT NOT NULL DEFAULT '[]')")));
+        const QString legacyFile = dir.filePath(QStringLiteral("legacy-gemini.png"));
+        QVERIFY(TestBooks::write(legacyFile, png(64, 48)));
+        QSqlQuery ins(library.database());
+        ins.prepare(QStringLiteral(
+            "INSERT INTO illustrations (book_id, chapter, offset, caption, prompt, file, created) "
+            "VALUES (?, 0, 10, 'Earlier Gemini plate', 'Prompt', ?, 100)"));
+        ins.addBindValue(bookId);
+        ins.addBindValue(legacyFile);
+        QVERIFY(ins.exec());
+    }
+
+    FakeServer antSrv;
+    FakeServer oaiSrv;
+    FakeServer gemSrv;
+    AnthropicProvider anthropic(nullptr, QUrl(antSrv.origin() + QStringLiteral("/v1")));
+    OpenAiCompatProvider openai(OpenAiCompatProvider::Preset::OpenAi, nullptr,
+                                QUrl(oaiSrv.origin() + QStringLiteral("/v1")));
+    GeminiProvider gemini(nullptr, gemSrv.origin() + QStringLiteral("/v1beta"));
+
+    MemoryKeyStore keys;
+    keys.save(QStringLiteral("anthropic"), QStringLiteral("sk-ant-key"));
+    keys.save(QStringLiteral("openai"), QStringLiteral("sk-oai-key"));
+    keys.save(QStringLiteral("gemini"), QStringLiteral("AIza-gem-key"));
+
+    AiServices ai(&gemini, &keys, library.database().connectionName());
+    ai.registerCloudProvider(QStringLiteral("openai"), &openai);
+    ai.registerCloudProvider(QStringLiteral("anthropic"), &anthropic);
+    ai.setCloudProvider(QStringLiteral("anthropic"));
+    ai.setPreset(QStringLiteral("cloud"));
+
+    // Active Text AI is Anthropic (no image generator), yet Pictures decouples to OpenAI automatically!
+    QCOMPARE(ai.cloudProvider(), QStringLiteral("anthropic"));
+    QCOMPARE(ai.imageProvider(), static_cast<Ai::Provider *>(&openai));
+    QCOMPARE(ai.imagePromptProvider(), static_cast<Ai::Provider *>(&anthropic));
+    QCOMPARE(ai.routeFor(QStringLiteral("illustrate")), QStringLiteral("cloud"));
+    QCOMPARE(ai.activeImageProviderName(), QStringLiteral("OpenAI"));
+    QVERIFY(ai.whereFor(QStringLiteral("illustrate")).contains(QStringLiteral("OpenAI")));
+
+    Illustrator illustrator(&ai, &reader, library.database().connectionName(), dir.filePath(QStringLiteral("pics")));
+    QVERIFY(illustrator.available());
+    QCOMPARE(illustrator.providerName(), QStringLiteral("OpenAI"));
+    QCOMPARE(illustrator.where(), QStringLiteral("OpenAI · sent to OpenAI"));
+
+    // Prompt drafted by Anthropic; plate rendered by OpenAI via /v1/images/edits (since legacy plate exists as style ref!).
+    const QJsonObject storyJson{
+        {QStringLiteral("prompt"), QStringLiteral("Classical Sangam gouache plate of Pari upon misty Parambu cliffs.")},
+        {QStringLiteral("caption"), QStringLiteral("Pari above the jasmine hills.")},
+        {QStringLiteral("era"), QStringLiteral("Sangam era South India")},
+        {QStringLiteral("setting"), QStringLiteral("Misty Parambu mountain forest")},
+        {QStringLiteral("palette"), QStringLiteral("Ochre, monsoon indigo, forest green")},
+        {QStringLiteral("medium"), QStringLiteral("Natural pigment gouache plate")},
+        {QStringLiteral("sceneCharacters"), QJsonArray{QStringLiteral("Pari")}},
+        {QStringLiteral("characterUpdates"), QJsonArray{}},
+    };
+    const QJsonObject antResp{
+        {QStringLiteral("content"),
+         QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("text")},
+                                {QStringLiteral("text"), QString::fromUtf8(QJsonDocument(storyJson).toJson(QJsonDocument::Compact))}}}},
+        {QStringLiteral("usage"), QJsonObject{{QStringLiteral("input_tokens"), 120}, {QStringLiteral("output_tokens"), 90}}},
+    };
+    QByteArray plateJpeg;
+    {
+        QImage im(80, 60, QImage::Format_RGB32);
+        im.fill(Qt::darkGreen);
+        QBuffer b(&plateJpeg);
+        QVERIFY(b.open(QIODevice::WriteOnly));
+        QVERIFY(im.save(&b, "JPEG", 88));
+    }
+    const QJsonObject oaiImgResp{
+        {QStringLiteral("data"),
+         QJsonArray{QJsonObject{{QStringLiteral("b64_json"), QString::fromLatin1(plateJpeg.toBase64())}}}},
+        {QStringLiteral("usage"),
+         QJsonObject{{QStringLiteral("input_tokens"), 400},
+                     {QStringLiteral("output_tokens"), 1500},
+                     {QStringLiteral("input_tokens_details"),
+                      QJsonObject{{QStringLiteral("text_tokens"), 150}, {QStringLiteral("image_tokens"), 250}}}}},
+    };
+    antSrv.responses.append({200, "application/json", QJsonDocument(antResp).toJson(QJsonDocument::Compact)});
+    oaiSrv.responses.append({200, "application/json", QJsonDocument(oaiImgResp).toJson(QJsonDocument::Compact)});
+
+    QSignalSpy madeSpy(&illustrator, &Illustrator::made);
+    illustrator.illustrate(QStringLiteral("Pari stood upon the rain-washed crag"), 0, 180);
+    QTRY_COMPARE_WITH_TIMEOUT(madeSpy.count(), 1, 5000);
+    QVERIFY2(illustrator.problem().isEmpty(), qPrintable(illustrator.problem()));
+    QCOMPARE(antSrv.requests.size(), 1);
+    QCOMPARE(oaiSrv.requests.size(), 1);
+    QCOMPARE(gemSrv.requests.size(), 0);
+
+    // Per-plate provenance: new plate says OpenAI, older legacy plate keeps Gemini!
+    const QVariantList pics = illustrator.pictures();
+    QCOMPARE(pics.size(), 2);
+    QCOMPARE(pics[0].toMap().value(QStringLiteral("provider")).toString(), QStringLiteral("openai"));
+    QCOMPARE(pics[0].toMap().value(QStringLiteral("where")).toString(), QStringLiteral("OpenAI · sent to OpenAI"));
+    QCOMPARE(pics[1].toMap().value(QStringLiteral("provider")).toString(), QString());
+    QCOMPARE(pics[1].toMap().value(QStringLiteral("where")).toString(), QStringLiteral("Gemini · sent to Google"));
+
+    // Usage ledger attributed text spend to Anthropic and image spend to OpenAI.
+    QSqlQuery usageQ(library.database());
+    QVERIFY(usageQ.exec(QStringLiteral("SELECT provider, COUNT(*) FROM ai_usage GROUP BY provider ORDER BY provider")));
+    QMap<QString, int> provCounts;
+    while (usageQ.next())
+        provCounts.insert(usageQ.value(0).toString(), usageQ.value(1).toInt());
+    QCOMPARE(provCounts.value(QStringLiteral("anthropic")), 1);
+    QCOMPARE(provCounts.value(QStringLiteral("openai")), 1);
+
+    // Switching cloudImageProvider explicitly to Gemini updates activeImageProviderName without altering saved OpenAI plate.
+    ai.setCloudImageProvider(QStringLiteral("gemini"));
+    QCOMPARE(ai.imageProvider(), static_cast<Ai::Provider *>(&gemini));
+    QCOMPARE(illustrator.providerName(), QStringLiteral("Gemini"));
+    QCOMPARE(illustrator.pictures()[0].toMap().value(QStringLiteral("where")).toString(),
+             QStringLiteral("OpenAI · sent to OpenAI"));
+
+    // Cross-provider error attribution: Anthropic Text AI + failing OpenAI 401 blames OpenAI, NEVER Anthropic!
+    ai.setCloudImageProvider(QStringLiteral("openai"));
+    antSrv.responses.append({200, "application/json", QJsonDocument(antResp).toJson(QJsonDocument::Compact)});
+    oaiSrv.responses.append(
+        {401, "application/json", R"({"error":{"message":"Incorrect API key provided: sk-secret1234567890","code":"invalid_api_key"}})"});
+    illustrator.illustrate(QStringLiteral("Pari stood upon the rain-washed crag"), 0, 180);
+    QTRY_VERIFY_WITH_TIMEOUT(!illustrator.problem().isEmpty(), 5000);
+    QVERIFY2(illustrator.problem().contains(QStringLiteral("OpenAI")), qPrintable(illustrator.problem()));
+    QVERIFY2(!illustrator.problem().contains(QStringLiteral("Anthropic")), qPrintable(illustrator.problem()));
+    QVERIFY2(!illustrator.problem().contains(QStringLiteral("sk-secret1234567890")), qPrintable(illustrator.problem()));
+
+    // Strict local-only privacy invariant: even with OpenAI + Gemini keys, `preset = "local"` disables Pictures completely.
+    ai.setPreset(QStringLiteral("local"));
+    QVERIFY(ai.imageProvider() == nullptr);
+    QVERIFY(ai.images() == nullptr);
+    QVERIFY(ai.routeFor(QStringLiteral("illustrate")).isEmpty());
+    QVERIFY(!illustrator.available());
+}
+
+void ClothboundTests::openAiTtsLanguageHonestyAndProviderAuthDiagnostics() {
+    const QByteArray origOaiKey = qgetenv("OPENAI_API_KEY");
+    const QByteArray origOaiOrg = qgetenv("OPENAI_ORGANIZATION");
+    const QByteArray origOaiProj = qgetenv("OPENAI_PROJECT");
+    const QByteArray origAntKey = qgetenv("ANTHROPIC_API_KEY");
+    const QByteArray origAntWs = qgetenv("ANTHROPIC_WORKSPACE_ID");
+    const QString settingsPath =
+        QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) + QStringLiteral("/settings.ini");
+    auto restore = qScopeGuard([&] {
+        auto put = [](const char *k, const QByteArray &v) {
+            if (v.isEmpty())
+                qunsetenv(k);
+            else
+                qputenv(k, v);
+        };
+        put("OPENAI_API_KEY", origOaiKey);
+        put("OPENAI_ORGANIZATION", origOaiOrg);
+        put("OPENAI_PROJECT", origOaiProj);
+        put("ANTHROPIC_API_KEY", origAntKey);
+        put("ANTHROPIC_WORKSPACE_ID", origAntWs);
+        QSettings(settingsPath, QSettings::IniFormat).remove(QStringLiteral("ai"));
+    });
+    QSettings(settingsPath, QSettings::IniFormat).remove(QStringLiteral("ai"));
+
+    // 1. OpenAI TTS language honesty (Scope B).
+    QVERIFY(OpenAiCompatProvider::supportsSpeechLanguage(QStringLiteral("en-US")));
+    QVERIFY(OpenAiCompatProvider::supportsSpeechLanguage(QStringLiteral("fr-FR")));
+    QVERIFY(OpenAiCompatProvider::supportsSpeechLanguage(QStringLiteral("ja-JP")));
+    QVERIFY(!OpenAiCompatProvider::supportsSpeechLanguage(QStringLiteral("ta")));
+    QVERIFY(!OpenAiCompatProvider::supportsSpeechLanguage(QStringLiteral("ta-IN")));
+    QVERIFY(!OpenAiCompatProvider::supportsSpeechLanguage(QStringLiteral("te-IN")));
+    QVERIFY(!OpenAiCompatProvider::supportsSpeechLanguage(QStringLiteral("ml")));
+    QVERIFY(!OpenAiCompatProvider::supportsSpeechLanguage(QStringLiteral("hi-IN")));
+
+    Ai::VoiceDesign tamilDesign;
+    tamilDesign.description = QStringLiteral("Warm literary narrator.");
+    tamilDesign.language = QStringLiteral("ta-IN");
+    QVERIFY(!OpenAiCompatProvider::buildPersonaInstructions(tamilDesign).contains(QStringLiteral("ta-IN")));
+
+    Ai::VoiceDesign frenchDesign;
+    frenchDesign.description = QStringLiteral("Warm literary narrator.");
+    frenchDesign.language = QStringLiteral("fr-FR");
+    QVERIFY(OpenAiCompatProvider::buildPersonaInstructions(frenchDesign).contains(QStringLiteral("Speak in fr-FR.")));
+
+    QTemporaryDir dir;
+    Library library(dir.filePath(QStringLiteral("data")), dir.filePath(QStringLiteral("cache")));
+    QVERIFY(library.open());
+    BookScheme scheme;
+    Reader reader(&library, &scheme);
+    AudioCache cache(dir.filePath(QStringLiteral("audio")), library.database().connectionName());
+    FakeServer oaiSrv;
+    FakeServer antSrv;
+    FakeServer gemSrv;
+    OpenAiCompatProvider oai(OpenAiCompatProvider::Preset::OpenAi, nullptr,
+                             QUrl(oaiSrv.origin() + QStringLiteral("/v1")));
+    AnthropicProvider ant(nullptr, QUrl(antSrv.origin() + QStringLiteral("/v1")));
+    GeminiProvider gem(nullptr, gemSrv.origin() + QStringLiteral("/v1beta"));
+
+    qputenv("OPENAI_API_KEY", "sk-env-oai-key");
+    qputenv("OPENAI_ORGANIZATION", "org-test-123");
+    qputenv("OPENAI_PROJECT", "proj-test-456");
+    qputenv("ANTHROPIC_API_KEY", "sk-ant-env-key");
+    qputenv("ANTHROPIC_WORKSPACE_ID", "ws-test-789");
+
+    MemoryKeyStore keys;
+    AiServices ai(&gem, &keys, library.database().connectionName());
+    ai.registerCloudProvider(QStringLiteral("openai"), &oai);
+    ai.registerCloudProvider(QStringLiteral("anthropic"), &ant);
+    ai.setCloudVoiceProvider(QStringLiteral("openai"));
+
+    VoiceCatalog catalog(&ai, &cache, &reader, library.database().connectionName(),
+                         dir.filePath(QStringLiteral("voices.json")));
+    catalog.setVoicesForProvider(QStringLiteral("openai"), OpenAiCompatProvider::builtinOpenAiVoices());
+    QVERIFY(!catalog.providerSupportsLanguage(QStringLiteral("openai"), QStringLiteral("ta-IN")));
+    QVERIFY(catalog.providerSupportsLanguage(QStringLiteral("gemini"), QStringLiteral("ta-IN")));
+    QVERIFY(catalog.providerSupportsLanguage(QStringLiteral("openai"), QStringLiteral("en-US")));
+
+    // OpenAI suggestions for Tamil must NOT badge voices with `suggested: true` ("Suits this book").
+    const QVariantList tamilVoices = catalog.suggestions(QStringLiteral("ta-IN"));
+    QVERIFY(!tamilVoices.isEmpty());
+    for (const QVariant &v : tamilVoices)
+        QVERIFY(!v.toMap().value(QStringLiteral("suggested")).toBool());
+
+    const QVariantList englishVoices = catalog.suggestions(QStringLiteral("en-US"));
+    QVERIFY(englishVoices.size() >= 2);
+    QVERIFY(englishVoices[0].toMap().value(QStringLiteral("suggested")).toBool());
+
+    // 2. Provider auth diagnostics, clean GET (no Content-Type), env workspace headers, and restricted OpenAI scope 403 (Scope C).
+    oaiSrv.responses.append(
+        {403,
+         "application/json",
+         R"({"error":{"message":"You have insufficient permissions for this operation. Missing scopes: api.model.read.","type":"server_error"}})"});
+    std::unique_ptr<Ai::Reply> scopedCheck(oai.check());
+    QTRY_VERIFY_WITH_TIMEOUT(scopedCheck->isFinished(), 5000);
+    QVERIFY2(!scopedCheck->error(), qPrintable(scopedCheck->error().message));
+    QVERIFY(scopedCheck->result().value(QStringLiteral("scoped")).toBool());
+    QCOMPARE(oaiSrv.requests.size(), 1);
+    QCOMPARE(oaiSrv.requests[0].method, QByteArray("GET"));
+    QVERIFY(!oaiSrv.requests[0].headers.contains("content-type"));
+
+    // Env-sourced OpenAI key attaches OpenAI-Organization and OpenAI-Project on actual requests (not candidate checkKey).
+    oaiSrv.responses.append(
+        {200, "application/json", R"({"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]})"});
+    Ai::TextRequest pingReq;
+    pingReq.messages = {{true, QStringLiteral("hi")}};
+    std::unique_ptr<Ai::Reply> oaiChat(oai.generate(pingReq));
+    QTRY_VERIFY_WITH_TIMEOUT(oaiChat->isFinished(), 5000);
+    QCOMPARE(oaiSrv.requests[1].headers.value("openai-organization"), QByteArray("org-test-123"));
+    QCOMPARE(oaiSrv.requests[1].headers.value("openai-project"), QByteArray("proj-test-456"));
+
+    // Candidate checkKey() must NOT leak stale env org/project headers.
+    oaiSrv.responses.append({200, "application/json", R"({"data":[{"id":"gpt-4.1-mini"}]})"});
+    std::unique_ptr<Ai::Reply> candCheck(oai.checkKey(QStringLiteral("sk-brand-new-proj")));
+    QTRY_VERIFY_WITH_TIMEOUT(candCheck->isFinished(), 5000);
+    QVERIFY(!oaiSrv.requests[2].headers.contains("openai-organization"));
+    QVERIFY(!oaiSrv.requests[2].headers.contains("openai-project"));
+
+    // Anthropic env key attaches anthropic-workspace-id on POST and omits Content-Type on GET /models.
+    antSrv.responses.append({200, "application/json", R"({"data":[{"id":"claude-sonnet-4-5"}]})"});
+    std::unique_ptr<Ai::Reply> antCheck(ant.check());
+    QTRY_VERIFY_WITH_TIMEOUT(antCheck->isFinished(), 5000);
+    QVERIFY(!antSrv.requests[0].headers.contains("content-type"));
+    antSrv.responses.append(
+        {200, "application/json", R"({"content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":5,"output_tokens":2}})"});
+    std::unique_ptr<Ai::Reply> antMsg(ant.generate(pingReq));
+    QTRY_VERIFY_WITH_TIMEOUT(antMsg->isFinished(), 5000);
+    QCOMPARE(antSrv.requests[1].headers.value("anthropic-workspace-id"), QByteArray("ws-test-789"));
+
+    // Gemini GET /models also omits Content-Type.
+    gemSrv.responses.append({200, "application/json", R"({"models":[{"name":"models/gemini-4-hydrogen"}]})"});
+    std::unique_ptr<Ai::Reply> gemCheck(gem.checkKey(QStringLiteral("AIza-test")));
+    QTRY_VERIFY_WITH_TIMEOUT(gemCheck->isFinished(), 5000);
+    QVERIFY(!gemSrv.requests[0].headers.contains("content-type"));
+
+    // Saving a new key in UI sets preferKeyring so subsequent launches keep the keyring key over stale env var!
+    oaiSrv.responses.append({200, "application/json", R"({"data":[{"id":"gpt-4.1-mini"}]})"});
+    QSignalSpy keySpy(&ai, &AiServices::keyChecked);
+    ai.setKeyFor(QStringLiteral("openai"), QStringLiteral("sk-keyring-override-key"));
+    QTRY_COMPARE_WITH_TIMEOUT(keySpy.count(), 1, 5000);
+    QVERIFY(keySpy[0][0].toBool());
+    QCOMPARE(keys.load(QStringLiteral("openai")), QStringLiteral("sk-keyring-override-key"));
+
+    OpenAiCompatProvider oaiRestart(OpenAiCompatProvider::Preset::OpenAi, nullptr,
+                                    QUrl(oaiSrv.origin() + QStringLiteral("/v1")));
+    GeminiProvider gemRestart;
+    AiServices aiRestart(&gemRestart, &keys, library.database().connectionName());
+    aiRestart.registerCloudProvider(QStringLiteral("openai"), &oaiRestart);
+    aiRestart.setCloudProvider(QStringLiteral("openai"));
+    QVERIFY(!aiRestart.keyFromEnvironment());
+    QCOMPARE(aiRestart.maskedKeyFor(QStringLiteral("openai")), QStringLiteral("sk-k••••-key"));
+
+    // describeFor() preserves helpful provider detail while redacting secret tokens.
+    const QString badKeyMsg = ai.describeFor(
+        &oai, Ai::Error::BadKey, QStringLiteral("Invalid key sk-live1234567890 for workspace"));
+    QVERIFY(badKeyMsg.contains(QStringLiteral("OpenAI didn't accept the key")));
+    QVERIFY(badKeyMsg.contains(QStringLiteral("[redacted]")));
+    QVERIFY(!badKeyMsg.contains(QStringLiteral("sk-live1234567890")));
+    const QString refusedMsg = ai.describeFor(&ant, Ai::Error::Refused, QStringLiteral("Your credit balance is too low."));
+    QVERIFY(refusedMsg.contains(QStringLiteral("Anthropic refused this request: Your credit balance is too low.")));
 }

@@ -278,4 +278,7 @@ private slots:
     void openAiAll13VoicesPcmStreamingAndPersonaDesigner();
     void decoupledTextVoiceRoutingCatalogAndFourFamilyCast();
     void illustratorArtBibleAndCharacterReferenceContinuity();
+    void openAiGptImageGenerationsEditsPricingAndSecurity();
+    void decoupledCloudImageRoutingProvenanceAndLocalPrivacy();
+    void openAiTtsLanguageHonestyAndProviderAuthDiagnostics();
 };

@@ -171,6 +171,126 @@ QJsonObject speechBody(const QString &model, const QString &text, const QString 
     return body;
 }
 
+QString imageSizeForAspect(const QString &aspectRatio) {
+    const QString norm = aspectRatio.trimmed().toLower();
+    if (norm == QLatin1String("1:1"))
+        return QStringLiteral("1024x1024");
+    if (norm == QLatin1String("3:4") || norm == QLatin1String("2:3") || norm == QLatin1String("9:16"))
+        return QStringLiteral("1024x1536");
+    return QStringLiteral("1536x1024");
+}
+
+QString imagePromptWithReferences(const Ai::ImageRequest &request) {
+    const QString base = request.prompt.trimmed();
+    if (request.references.isEmpty())
+        return base;
+    QStringList refNotes;
+    int count = 0;
+    for (const Ai::ImageRequest::ReferenceImage &ref : request.references) {
+        if (ref.bytes.isEmpty())
+            continue;
+        ++count;
+        const QString note = ref.note.simplified();
+        if (!note.isEmpty())
+            refNotes.append(QStringLiteral("Reference plate %1: %2.").arg(count).arg(note));
+        if (count >= 2)
+            break;
+    }
+    if (count == 0)
+        return base;
+    QString preamble = QStringLiteral(
+        "Use the attached reference plate(s) strictly for visual continuity from earlier in the same book.\n"
+        "PRESERVE identically from the reference plate(s): the characters' faces, age, build, skin tone, hair, "
+        "period garments, artistic medium, linework/brushwork texture, and color palette.\n"
+        "CHANGE completely for this new plate: create an entirely new scene, pose, camera framing, lighting, "
+        "and background matching the brief below — do NOT copy the previous pose or layout.");
+    if (!refNotes.isEmpty())
+        preamble += QStringLiteral("\n") + refNotes.join(QLatin1Char(' '));
+    return preamble + QStringLiteral("\n\nNew scene to illustrate:\n") + base;
+}
+
+QJsonObject imageGenerationBody(const QString &model, const Ai::ImageRequest &request, const QString &quality,
+                                const QString &complexity, const QString &outputFormat, int outputCompression) {
+    const QString fmt = outputFormat.trimmed().toLower().isEmpty() ? QStringLiteral("jpeg")
+                                                                   : outputFormat.trimmed().toLower();
+    QJsonObject body{
+        {QStringLiteral("model"), model},
+        {QStringLiteral("prompt"), imagePromptWithReferences(request)},
+        {QStringLiteral("n"), 1},
+        {QStringLiteral("size"), imageSizeForAspect(request.aspectRatio)},
+        {QStringLiteral("quality"), quality.trimmed().isEmpty() ? QStringLiteral("medium") : quality.trimmed()},
+        {QStringLiteral("complexity"),
+         complexity.trimmed().isEmpty() ? QStringLiteral("high") : complexity.trimmed()},
+        {QStringLiteral("output_format"), fmt},
+        {QStringLiteral("background"), QStringLiteral("opaque")},
+    };
+    if (fmt == QLatin1String("jpeg") || fmt == QLatin1String("webp"))
+        body.insert(QStringLiteral("output_compression"), qBound(1, outputCompression, 100));
+    return body;
+}
+
+ImageResult parseImageResponse(const QByteArray &body, const QString &expectedFormat) {
+    ImageResult out;
+    QJsonParseError parseErr;
+    const QJsonDocument doc = QJsonDocument::fromJson(body, &parseErr);
+    if (parseErr.error != QJsonParseError::NoError || !doc.isObject()) {
+        out.error = QStringLiteral("OpenAI returned an incomplete image response.");
+        return out;
+    }
+    const QJsonObject json = doc.object();
+    const QJsonArray data = json.value(QStringLiteral("data")).toArray();
+    if (data.isEmpty()) {
+        out.error = QStringLiteral("No image came back from OpenAI.");
+        return out;
+    }
+    const QJsonObject first = data.at(0).toObject();
+    const QString b64 = first.value(QStringLiteral("b64_json")).toString();
+    if (b64.isEmpty()) {
+        out.error = QStringLiteral("No image data came back from OpenAI.");
+        return out;
+    }
+    const auto decoded = QByteArray::fromBase64Encoding(b64.toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
+    if (decoded.decodingStatus != QByteArray::Base64DecodingStatus::Ok || decoded.decoded.isEmpty()) {
+        out.error = QStringLiteral("The image data from OpenAI was corrupted.");
+        return out;
+    }
+    out.bytes = decoded.decoded;
+    out.revisedPrompt = first.value(QStringLiteral("revised_prompt")).toString();
+
+    // Sniff actual magic bytes so extension and MIME match payload truthfully.
+    if (out.bytes.size() >= 3 && static_cast<unsigned char>(out.bytes[0]) == 0xFF &&
+        static_cast<unsigned char>(out.bytes[1]) == 0xD8 && static_cast<unsigned char>(out.bytes[2]) == 0xFF) {
+        out.mimeType = QStringLiteral("image/jpeg");
+    } else if (out.bytes.size() >= 8 && out.bytes.startsWith("\x89PNG\r\n\x1a\n")) {
+        out.mimeType = QStringLiteral("image/png");
+    } else if (out.bytes.size() >= 12 && out.bytes.startsWith("RIFF") && out.bytes.mid(8, 4) == "WEBP") {
+        out.mimeType = QStringLiteral("image/webp");
+    } else {
+        const QString fmt = expectedFormat.trimmed().toLower();
+        if (fmt == QLatin1String("png"))
+            out.mimeType = QStringLiteral("image/png");
+        else if (fmt == QLatin1String("webp"))
+            out.mimeType = QStringLiteral("image/webp");
+        else
+            out.mimeType = QStringLiteral("image/jpeg");
+    }
+
+    const QJsonObject usage = json.value(QStringLiteral("usage")).toObject();
+    if (!usage.isEmpty()) {
+        const qint64 inputTotal = usage.value(QStringLiteral("input_tokens")).toInteger();
+        const qint64 outputTotal = usage.value(QStringLiteral("output_tokens")).toInteger();
+        const QJsonObject inputDetails = usage.value(QStringLiteral("input_tokens_details")).toObject();
+        const qint64 textIn = inputDetails.value(QStringLiteral("text_tokens")).toInteger();
+        const qint64 imageIn = inputDetails.value(QStringLiteral("image_tokens")).toInteger();
+        const qint64 cachedIn = inputDetails.value(QStringLiteral("cached_tokens")).toInteger();
+        out.usage.inputTokens = inputTotal > 0 ? inputTotal : (textIn + imageIn);
+        out.usage.imageInputTokens = qMax<qint64>(0, imageIn);
+        out.usage.cachedTokens = qMax<qint64>(0, cachedIn);
+        out.usage.outputTokens = qMax<qint64>(0, outputTotal);
+    }
+    return out;
+}
+
 ChatChunk parseChatChunk(const QByteArray &data) {
     ChatChunk out;
     const QByteArray trimmed = data.trimmed();
@@ -292,6 +412,9 @@ Ai::Error parseHttpError(int status, const QByteArray &body, bool operationCance
     } else if (status == 429 || errCode == QLatin1String("rate_limit_exceeded") ||
                errCode == QLatin1String("insufficient_quota") || errType == QLatin1String("rate_limit_error")) {
         result.kind = Ai::Error::Limited;
+    } else if (errCode == QLatin1String("moderation_blocked") || errCode == QLatin1String("content_policy_violation") ||
+               errCode == QLatin1String("safety_violations") || errType == QLatin1String("image_generation_user_error")) {
+        result.kind = Ai::Error::Refused;
     } else if (status == 403 || errType == QLatin1String("permission_error")) {
         result.kind = Ai::Error::Refused;
     } else if (status == 404 || errCode == QLatin1String("model_not_found") ||

@@ -198,9 +198,10 @@ FocusScope {
     readonly property string headerWhereLabel: {
         void(AppAi.preset); void(AppAi.hasKey); void(AppAi.hasLocal); void(AppAi.localIsLoopback)
         void(AppAi.localName); void(AppAi.overrideCount); void(AppAi.providerName); void(AppAi.cloudProvider)
-        void(AppIllustrator.available); void(AppIllustrator.budgetOk)
+        void(AppAi.cloudImageProvider); void(AppAi.activeImageProviderName)
+        void(AppIllustrator.available); void(AppIllustrator.budgetOk); void(AppIllustrator.providerName)
         if (panel.tab === "pictures")
-            return !AppIllustrator.available ? qsTr("Unavailable") : (AppIllustrator.budgetOk ? qsTr("Gemini") : qsTr("Budget cap"))
+            return !AppIllustrator.available ? qsTr("Unavailable") : (AppIllustrator.budgetOk ? (AppIllustrator.providerName || qsTr("Cloud")) : qsTr("Budget cap"))
         if (panel.tab === "selection" && panel.activeSelectionFeature === "define" && panel.activeSelectionWhereLocal)
             return panel.activeSelectionWhere === qsTr("Dictionary on this computer") ? qsTr("Dictionary") : qsTr("This computer")
         const route = AppAi.routeFor(panel.routeFeature)

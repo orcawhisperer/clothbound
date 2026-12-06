@@ -1,3 +1,4 @@
+#include "ai/openaiwire.h"
 #include "ai/sseparser.h"
 
 #include <QByteArray>
@@ -14,7 +15,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
     const QByteArray raw(reinterpret_cast<const char *>(data), qsizetype(size));
 
-    // 1. Single-chunk pass.
+    // 1. Single-chunk pass + OpenAI wire JSON/image/base64 response parsing.
     {
         SseParser parser;
         const auto events = parser.feed(raw);
@@ -22,6 +23,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         (void)events.size();
         (void)tail.size();
         (void)parser.overflowed();
+        const auto chunk = OpenAiWire::parseChatChunk(raw);
+        (void)chunk.done;
+        const auto img = OpenAiWire::parseImageResponse(raw);
+        (void)img.bytes.size();
     }
 
     // 2. Variable-sized chunked streaming pass (exercises BOM split, CRLF split, partial events).

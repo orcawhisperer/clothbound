@@ -68,6 +68,9 @@ public:
     // language, only voices that speak it.
     Q_INVOKABLE QVariantList search(const QString &text, const QString &language, int limit = 80) const;
     Q_INVOKABLE QVariantMap voice(const QString &id) const;
+    // Whether a cloud voice provider reliably speaks `language` (e.g. OpenAI
+    // gpt-4o-mini-tts garbles Indic scripts such as Tamil; Gemini/ElevenLabs handle them).
+    Q_INVOKABLE bool providerSupportsLanguage(const QString &providerId, const QString &language) const;
 
     // A voice reading `text`: from the cache when it's been heard before.
     Q_INVOKABLE void preview(const QString &voiceId, const QString &text);

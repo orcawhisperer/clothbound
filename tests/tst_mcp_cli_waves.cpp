@@ -1685,7 +1685,7 @@ void ClothboundTests::wave2CompanionRecapsFirstSeenResumeSdcvSseGeminiIllustrato
         gemini.setKey({});
         services.setPreset(QStringLiteral("cloud"));
         QVERIFY(!illustrator.available());
-        QVERIFY(illustrator.unavailableReason().contains(QStringLiteral("add your key")));
+        QVERIFY(illustrator.unavailableReason().contains(QStringLiteral("add a key")));
 
         // Key present, strict local mode
         gemini.setKey(QStringLiteral("test-gemini-key"));

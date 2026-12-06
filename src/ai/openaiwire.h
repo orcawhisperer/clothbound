@@ -22,6 +22,7 @@
 namespace OpenAiWire {
 
 inline constexpr qsizetype kMaxTextBodyBytes = 16 * 1024 * 1024;
+inline constexpr qsizetype kMaxImageBodyBytes = 32 * 1024 * 1024;
 inline constexpr qsizetype kMaxSpeechBodyBytes = 64 * 1024 * 1024;
 
 struct ChatBodyOptions {
@@ -44,6 +45,14 @@ struct ChatChunk {
 struct EmbeddingsResult {
     QList<QList<float>> vectors;
     Ai::Usage usage;
+};
+
+struct ImageResult {
+    QByteArray bytes;
+    QString mimeType;
+    Ai::Usage usage;
+    QString revisedPrompt;
+    QString error;
 };
 
 // Joins a base URL (e.g. https://api.openai.com/v1 or http://127.0.0.1:8080/proxy)
@@ -71,6 +80,26 @@ QJsonObject embeddingsBody(const QStringList &inputs, const QString &model);
 // Builds an OpenAI `/v1/audio/speech` request payload.
 QJsonObject speechBody(const QString &model, const QString &text, const QString &voice,
                        const QString &instructions = {}, const QString &responseFormat = QStringLiteral("wav"));
+
+// Maps a Clothbound aspect ratio ("4:3", "1:1", "3:4", etc.) to a supported
+// GPT-Image output size ("1536x1024", "1024x1024", "1024x1536").
+QString imageSizeForAspect(const QString &aspectRatio);
+
+// Wraps an illustration prompt with explicit preserve-vs-change continuity
+// framing when Visual Bible reference images are attached.
+QString imagePromptWithReferences(const Ai::ImageRequest &request);
+
+// Builds an OpenAI `/v1/images/generations` JSON payload for GPT-Image-2.6/2.5.
+QJsonObject imageGenerationBody(const QString &model, const Ai::ImageRequest &request,
+                                const QString &quality = QStringLiteral("medium"),
+                                const QString &complexity = QStringLiteral("high"),
+                                const QString &outputFormat = QStringLiteral("jpeg"),
+                                int outputCompression = 90);
+
+// Parses an OpenAI `/v1/images/generations` or `/v1/images/edits` JSON body,
+// decoding `data[0].b64_json` safely, sniffing real image magic bytes, and
+// extracting split text/image input + output token usage.
+ImageResult parseImageResponse(const QByteArray &body, const QString &expectedFormat = QStringLiteral("jpeg"));
 
 // Parses one OpenAI SSE `data:` frame or a non-streaming chat completion JSON body.
 ChatChunk parseChatChunk(const QByteArray &data);

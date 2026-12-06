@@ -24,6 +24,8 @@ public:
     void setTextModel(const QString &model);
     QString textModelOverride() const { return m_modelOverride; }
     QString defaultTextModel() const { return m_textModel; }
+    // Optional Anthropic workspace header (applied when key is sourced from env).
+    void setWorkspaceId(const QString &workspaceId);
 
     void setMaxBodyBytes(qsizetype bytes);
     qsizetype maxBodyBytes() const { return m_maxBodyBytes; }
@@ -65,6 +67,7 @@ private:
     QNetworkAccessManager m_network;
     QUrl m_baseUrl;
     QString m_key;
+    QString m_workspaceId;
     QString m_textModel = QStringLiteral("claude-sonnet-4-5");
     QString m_fastModel = QStringLiteral("claude-haiku-4-5");
     QString m_modelOverride;

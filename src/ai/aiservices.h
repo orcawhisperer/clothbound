@@ -36,6 +36,10 @@ class AiServices : public QObject {
     Q_PROPERTY(QString cloudVoiceProvider READ cloudVoiceProvider WRITE setCloudVoiceProvider NOTIFY changed)
     Q_PROPERTY(QVariantList cloudVoiceProviders READ cloudVoiceProviders NOTIFY changed)
     Q_PROPERTY(bool hasAnyCloudSpeechKey READ hasAnyCloudSpeechKey NOTIFY changed)
+    Q_PROPERTY(QString cloudImageProvider READ cloudImageProvider WRITE setCloudImageProvider NOTIFY changed)
+    Q_PROPERTY(QVariantList cloudImageProviders READ cloudImageProviders NOTIFY changed)
+    Q_PROPERTY(bool hasAnyCloudImageKey READ hasAnyCloudImageKey NOTIFY changed)
+    Q_PROPERTY(QString activeImageProviderName READ activeImageProviderName NOTIFY changed)
     Q_PROPERTY(QString elevenLabsModel READ elevenLabsModel WRITE setElevenLabsModel NOTIFY changed)
     Q_PROPERTY(QString cloudModel READ cloudModel WRITE setCloudModel NOTIFY changed)
     Q_PROPERTY(QString keyLocation READ keyLocation NOTIFY changed)
@@ -114,11 +118,11 @@ public:
     }
     void setDefaultVoiceForProvider(const QString &providerId, const QString &voiceId);
     QString defaultVoiceForProvider(const QString &providerId) const;
-    // Pictures: Gemini's (making them on a computer needs a large graphics
-    // card, and nothing local is wired up for it).
-    Ai::ImageGenerator *images() const {
-        return (m_provider && m_provider->hasKey()) ? m_provider->images() : nullptr;
-    }
+    // Pictures: decoupled cloud illustration provider (OpenAI GPT-Image or Gemini).
+    // Returns nullptr in strict local mode or when Pictures is overridden to local.
+    Ai::Provider *imageProvider() const;
+    Ai::Provider *imagePromptProvider() const;
+    Ai::ImageGenerator *images() const;
 
     // --- Routing: which model does a feature's text work --------------------
     // Features: "director", "casting", "define", "translate", "whoswho",
@@ -176,6 +180,11 @@ public:
     void setCloudVoiceProvider(const QString &id);
     QVariantList cloudVoiceProviders() const;
     bool hasAnyCloudSpeechKey() const;
+    QString cloudImageProvider() const { return m_savedCloudImageProvider; }
+    void setCloudImageProvider(const QString &id);
+    QVariantList cloudImageProviders() const;
+    bool hasAnyCloudImageKey() const;
+    QString activeImageProviderName() const;
     QString elevenLabsModel() const { return m_elevenLabsModel; }
     void setElevenLabsModel(const QString &model);
     QString cloudModel() const;
@@ -247,6 +256,7 @@ private:
         // The currently verified active key (kept in sync even when keyring storage fails).
         QString activeKey;
         bool fromEnvironment = false;
+        bool preferKeyring = false;
         bool connected = false;
         bool checking = false;
         bool checkFailed = false;
@@ -273,6 +283,10 @@ private:
     QString m_cloudVoiceProviderId;
     QString m_savedCloudVoiceProvider;
     bool m_explicitCloudVoiceProvider = false;
+    QString m_savedCloudImageProvider;
+    QString m_openAiImageModel;
+    QString m_openAiImageQuality;
+    QString m_openAiImageComplexity;
     QString m_elevenLabsModel = QStringLiteral("eleven_multilingual_v2");
     QHash<QString, QString> m_defaultProviderVoices;
     bool m_asyncKeyLookup = false;

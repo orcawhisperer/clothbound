@@ -345,6 +345,13 @@ void AnthropicProvider::setTextModel(const QString &model) {
     m_modelOverride = clean;
 }
 
+void AnthropicProvider::setWorkspaceId(const QString &workspaceId) {
+    QString clean = workspaceId.trimmed();
+    clean.remove(QLatin1Char('\r'));
+    clean.remove(QLatin1Char('\n'));
+    m_workspaceId = clean;
+}
+
 void AnthropicProvider::setMaxBodyBytes(qsizetype bytes) {
     m_maxBodyBytes = qBound<qsizetype>(1024, bytes, OpenAiWire::kMaxSpeechBodyBytes);
 }
@@ -461,14 +468,18 @@ QNetworkReply *AnthropicProvider::send(const QByteArray &method, const QString &
     QUrl url = OpenAiWire::joinEndpointUrl(m_baseUrl, path);
     url.setUserInfo({});
     QNetworkRequest request(url);
-    request.setHeader(QNetworkRequest::ContentTypeHeader, QByteArrayLiteral("application/json"));
+    const bool isGet = (method == "GET");
+    if (!isGet)
+        request.setHeader(QNetworkRequest::ContentTypeHeader, QByteArrayLiteral("application/json"));
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     const QString effectiveKey = (keyOverride.isNull() ? m_key : keyOverride).trimmed();
     if (!effectiveKey.isEmpty())
         request.setRawHeader("x-api-key", effectiveKey.toUtf8());
+    if (keyOverride.isNull() && !m_workspaceId.isEmpty())
+        request.setRawHeader("anthropic-workspace-id", m_workspaceId.toUtf8());
     request.setRawHeader("anthropic-version", kAnthropicVersion);
     request.setTransferTimeout(90000);
-    if (method == "GET")
+    if (isGet)
         return m_network.get(request);
     return m_network.post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
 }

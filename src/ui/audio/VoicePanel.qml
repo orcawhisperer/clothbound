@@ -646,6 +646,39 @@ FocusScope {
                         onRetryRequested: AppVoices.refresh(true, AppAi.cloudVoiceProvider)
                     }
 
+                    Rectangle {
+                        id: langCautionCard
+                        readonly property bool showCaution: panel.source === "cloud"
+                            && AppAi.cloudVoiceProvider === "openai"
+                            && AppReader.language !== ""
+                            && !AppVoices.providerSupportsLanguage("openai", AppReader.language)
+                        readonly property string recommendedProvider: AppAi.canSpeakWithProvider("gemini") ? "gemini"
+                            : AppAi.canSpeakWithProvider("elevenlabs") ? "elevenlabs" : ""
+                        visible: langCautionCard.showCaution
+                        Layout.fillWidth: true; Layout.leftMargin: 18; Layout.rightMargin: 18; Layout.bottomMargin: 8
+                        implicitHeight: langCautionRow.implicitHeight + 16
+                        radius: Ui.radius(8, AppTheme.radius)
+                        color: Ui.tint(AppTheme.accent, 0.08)
+                        border.width: 1; border.color: Ui.tint(AppTheme.accent, 0.22)
+                        RowLayout {
+                            id: langCautionRow
+                            anchors.fill: parent; anchors.margins: 8; spacing: 10
+                            Label {
+                                Layout.fillWidth: true
+                                text: qsTr("OpenAI voices work best for English and European languages and may mispronounce this book's language. Gemini or ElevenLabs are recommended here.")
+                                color: AppTheme.ink2; font.pixelSize: 12; lineHeight: 1.4; wrapMode: Text.Wrap
+                            }
+                            TextButton {
+                                visible: langCautionCard.recommendedProvider !== ""
+                                size: "compact"; primary: true
+                                text: langCautionCard.recommendedProvider === "gemini"
+                                      ? qsTr("Use Gemini") : qsTr("Use ElevenLabs")
+                                Accessible.role: Accessible.Button
+                                onClicked: panel.switchCloudProvider(langCautionCard.recommendedProvider)
+                            }
+                        }
+                    }
+
                     ListView {
                         id: voiceList
                         Layout.fillWidth: true; Layout.fillHeight: true; clip: true

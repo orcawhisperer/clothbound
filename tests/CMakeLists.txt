@@ -305,8 +305,11 @@ if(CLOTHBOUND_BUILD_FUZZERS)
     )
 
     clothbound_add_fuzzer(fuzz_sseparser
+        AUTOMOC
         SOURCES
             fuzz/fuzz_sseparser.cpp
+            "${CMAKE_SOURCE_DIR}/src/ai/ai.h"
+            "${CMAKE_SOURCE_DIR}/src/ai/openaiwire.cpp"
             "${CMAKE_SOURCE_DIR}/src/ai/sseparser.cpp"
         LIBS Qt6::Core
     )

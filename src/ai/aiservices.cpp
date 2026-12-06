@@ -8,6 +8,7 @@
 
 #include <QFutureWatcher>
 #include <QJsonArray>
+#include <QRegularExpression>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QThread>
@@ -47,6 +48,42 @@ QString maskKeyString(const QString &key) {
     if (trimmed.size() < 12)
         return QStringLiteral("••••••••");
     return trimmed.left(4) + QStringLiteral("••••") + trimmed.right(4);
+}
+
+void applyEnvScopeHeaders(Ai::Provider *provider, bool fromEnvironment) {
+    if (!provider)
+        return;
+    if (auto *oa = qobject_cast<OpenAiCompatProvider *>(provider)) {
+        if (oa->preset() == OpenAiCompatProvider::Preset::OpenAi) {
+            if (fromEnvironment) {
+                oa->setOrganization(QString::fromUtf8(qgetenv("OPENAI_ORGANIZATION")));
+                oa->setProject(QString::fromUtf8(qgetenv("OPENAI_PROJECT")));
+            } else {
+                oa->setOrganization({});
+                oa->setProject({});
+            }
+        }
+    } else if (auto *an = qobject_cast<AnthropicProvider *>(provider)) {
+        an->setWorkspaceId(fromEnvironment ? QString::fromUtf8(qgetenv("ANTHROPIC_WORKSPACE_ID")) : QString());
+    }
+}
+
+QString sanitizeProviderDetail(const QString &raw) {
+    QString clean = raw.simplified();
+    if (clean.isEmpty())
+        return {};
+    // Defensively scrub any leaked API key tokens before surfacing upstream text.
+    static const QRegularExpression keyToken(
+        QStringLiteral("\\b(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{10,}|xi-[A-Za-z0-9_-]{8,})\\b"));
+    clean.replace(keyToken, QStringLiteral("[redacted]"));
+    // Skip generic boilerplate that adds no diagnostic value over our copy.
+    static const QRegularExpression genericHttp(QStringLiteral("^\\S+\\s+answered\\s+\\d{3}\\.?$"),
+                                                QRegularExpression::CaseInsensitiveOption);
+    if (genericHttp.match(clean).hasMatch())
+        return {};
+    if (clean.size() > 220)
+        clean = clean.left(217).trimmed() + QStringLiteral("…");
+    return clean;
 }
 
 }  // namespace
@@ -123,6 +160,12 @@ AiServices::AiServices(Ai::Provider *provider, KeyStore *keys, const QString &da
     m_explicitCloudProvider = !m_savedCloudProvider.isEmpty();
     m_savedCloudVoiceProvider = s.value(QStringLiteral("ai/cloudVoiceProvider")).toString().trimmed().toLower();
     m_explicitCloudVoiceProvider = !m_savedCloudVoiceProvider.isEmpty();
+    m_savedCloudImageProvider = s.value(QStringLiteral("ai/cloudImageProvider")).toString().trimmed().toLower();
+    if (m_savedCloudImageProvider != QLatin1String("openai") && m_savedCloudImageProvider != QLatin1String("gemini"))
+        m_savedCloudImageProvider.clear();
+    m_openAiImageModel = s.value(QStringLiteral("ai/openAiImageModel")).toString().trimmed();
+    m_openAiImageQuality = s.value(QStringLiteral("ai/openAiImageQuality")).toString().trimmed();
+    m_openAiImageComplexity = s.value(QStringLiteral("ai/openAiImageComplexity")).toString().trimmed();
     const QString savedElModel = s.value(QStringLiteral("ai/elevenLabsModel")).toString().trimmed();
     m_elevenLabsModel = (savedElModel == QLatin1String("eleven_v3"))
                             ? QStringLiteral("eleven_v3")
@@ -176,12 +219,21 @@ const AiServices::CloudEntry *AiServices::activeEntry() const {
 void AiServices::applyModelOverride(const CloudEntry &entry) {
     if (!entry.provider)
         return;
-    if (auto *oa = qobject_cast<OpenAiCompatProvider *>(entry.provider))
+    if (auto *oa = qobject_cast<OpenAiCompatProvider *>(entry.provider)) {
         oa->setTextModel(entry.modelOverride);
-    else if (auto *an = qobject_cast<AnthropicProvider *>(entry.provider))
+        if (oa->preset() == OpenAiCompatProvider::Preset::OpenAi) {
+            if (!m_openAiImageModel.isEmpty())
+                oa->setImageModel(m_openAiImageModel);
+            if (!m_openAiImageQuality.isEmpty())
+                oa->setImageQuality(m_openAiImageQuality);
+            if (!m_openAiImageComplexity.isEmpty())
+                oa->setImageComplexity(m_openAiImageComplexity);
+        }
+    } else if (auto *an = qobject_cast<AnthropicProvider *>(entry.provider)) {
         an->setTextModel(entry.modelOverride);
-    else if (auto *el = qobject_cast<ElevenLabsProvider *>(entry.provider))
+    } else if (auto *el = qobject_cast<ElevenLabsProvider *>(entry.provider)) {
         el->setStandardModel(m_elevenLabsModel);
+    }
 }
 
 void AiServices::syncCloudVoiceProvider() {
@@ -261,19 +313,30 @@ void AiServices::registerCloudProvider(const QString &id, Ai::Provider *provider
     entry.modelOverride = savedModel;
     applyModelOverride(entry);
 
-    // A key in the environment wins for its provider, so scripts and coding
-    // agents can activate cleanly without editing files or clicking dialogs.
+    entry.preferKeyring = s.value(QStringLiteral("ai/preferKeyring/") + normId, false).toBool();
+
+    // A key in the environment wins by default (so CLI/scripts/agents work cleanly),
+    // unless the user explicitly saved a replacement key in the system keyring.
     const QString envVar = envVarForProvider(normId);
     const QByteArray envValue = envVar.isEmpty() ? QByteArray() : qgetenv(envVar.toLatin1().constData()).trimmed();
-    if (!envValue.isEmpty()) {
+    if (entry.preferKeyring && m_keys && !m_asyncKeyLookup) {
+        entry.savedKey = m_keys->load(normId).trimmed();
+        if (!entry.savedKey.isEmpty()) {
+            entry.activeKey = entry.savedKey;
+            provider->setKey(entry.savedKey);
+            entry.fromEnvironment = false;
+        }
+    }
+    if (entry.activeKey.isEmpty() && !envValue.isEmpty()) {
         entry.activeKey = QString::fromUtf8(envValue).trimmed();
         provider->setKey(entry.activeKey);
         entry.fromEnvironment = true;
-    } else if (m_keys && !m_asyncKeyLookup) {
+    } else if (entry.activeKey.isEmpty() && m_keys && !m_asyncKeyLookup) {
         entry.savedKey = m_keys->load(normId).trimmed();
         entry.activeKey = entry.savedKey;
         provider->setKey(entry.savedKey);
     }
+    applyEnvScopeHeaders(provider, entry.fromEnvironment);
     entry.status = provider->hasKey() ? tr("Ready") : tr("No key yet");
 
     if (!m_cloudOrder.contains(normId))
@@ -318,7 +381,8 @@ Ai::Provider *AiServices::cloudProviderById(const QString &id) const {
 }
 
 void AiServices::startKeyLookup(CloudEntry &entry) {
-    if (!m_keys || !entry.provider || entry.fromEnvironment || entry.keyChangedHere || entry.lookupStarted)
+    if (!m_keys || !entry.provider || (entry.fromEnvironment && !entry.preferKeyring) || entry.keyChangedHere ||
+        entry.lookupStarted)
         return;
     entry.lookupStarted = true;
     if (!entry.provider->hasKey())
@@ -331,11 +395,16 @@ void AiServices::startKeyLookup(CloudEntry &entry) {
         if (it == m_cloudEntries.end())
             return;
         CloudEntry &target = it.value();
-        if (target.keyChangedHere || target.fromEnvironment || !target.provider)
+        if (target.keyChangedHere || (target.fromEnvironment && !target.preferKeyring) || !target.provider)
             return;
-        target.savedKey = watcher->result().trimmed();
+        const QString keyringKey = watcher->result().trimmed();
+        if (target.fromEnvironment && keyringKey.isEmpty())
+            return;
+        target.savedKey = keyringKey;
         target.activeKey = target.savedKey;
+        target.fromEnvironment = false;
         target.provider->setKey(target.savedKey);
+        applyEnvScopeHeaders(target.provider, false);
         target.status = target.provider->hasKey() ? tr("Ready") : tr("No key yet");
         bool switched = false;
         if (target.provider->text() != nullptr && !m_explicitCloudProvider &&
@@ -486,6 +555,122 @@ bool AiServices::hasAnyCloudSpeechKey() const {
             return true;
     }
     return false;
+}
+
+void AiServices::setCloudImageProvider(const QString &id) {
+    Q_ASSERT(QThread::currentThread() == thread());
+    const QString target = id.trimmed().toLower();
+    if (!target.isEmpty()) {
+        auto it = m_cloudEntries.find(target);
+        if (it == m_cloudEntries.end() || !it->provider || !it->provider->images())
+            return;
+    }
+    if (target == m_savedCloudImageProvider)
+        return;
+    m_savedCloudImageProvider = target;
+    QSettings s = settings();
+    if (target.isEmpty())
+        s.remove(QStringLiteral("ai/cloudImageProvider"));
+    else
+        s.setValue(QStringLiteral("ai/cloudImageProvider"), target);
+    emit routingChanged();
+    emit changed();
+}
+
+QVariantList AiServices::cloudImageProviders() const {
+    QStringList order = {QStringLiteral("openai"), QStringLiteral("gemini")};
+    for (const QString &id : std::as_const(m_cloudOrder)) {
+        if (!order.contains(id))
+            order.append(id);
+    }
+    QVariantList list;
+    for (const QString &id : std::as_const(order)) {
+        const auto it = m_cloudEntries.constFind(id);
+        if (it == m_cloudEntries.cend() || !it->provider || !it->provider->images())
+            continue;
+        const CloudEntry &entry = it.value();
+        Ai::ImageGenerator *gen = entry.provider->images();
+        const bool keyPresent = entry.provider->hasKey();
+        const bool isConnected = entry.connected || (keyPresent && !entry.checkFailed);
+        list.append(QVariantMap{
+            {QStringLiteral("id"), entry.id},
+            {QStringLiteral("name"), displayNameForProvider(entry.id, entry.provider)},
+            {QStringLiteral("hasKey"), keyPresent},
+            {QStringLiteral("connected"), isConnected},
+            {QStringLiteral("verified"), entry.connected},
+            {QStringLiteral("imageModel"), gen->imageModelName()},
+            {QStringLiteral("imageCost"), gen->imageCost()},
+            {QStringLiteral("privacyNote"), entry.provider->privacyNote()},
+        });
+    }
+    return list;
+}
+
+bool AiServices::hasAnyCloudImageKey() const {
+    for (auto it = m_cloudEntries.cbegin(); it != m_cloudEntries.cend(); ++it) {
+        if (it->provider && it->provider->images() && it->provider->hasKey())
+            return true;
+    }
+    return false;
+}
+
+Ai::Provider *AiServices::imageProvider() const {
+    const QString overrideRoute = overrideFor(QStringLiteral("illustrate"));
+    const QString mode = preset();
+    // Strict privacy boundary: never contact cloud image models in local-only mode.
+    if (overrideRoute == QLatin1String("local") || (mode == QLatin1String("local") && overrideRoute.isEmpty()))
+        return nullptr;
+
+    auto readyImageProvider = [this](const QString &id) -> Ai::Provider * {
+        const auto it = m_cloudEntries.constFind(id);
+        if (it != m_cloudEntries.cend() && it->provider && it->provider->images() && it->provider->hasKey())
+            return it->provider;
+        return nullptr;
+    };
+
+    if (!m_savedCloudImageProvider.isEmpty()) {
+        if (Ai::Provider *explicitProv = readyImageProvider(m_savedCloudImageProvider))
+            return explicitProv;
+    }
+    if (m_provider && m_provider->images() && m_provider->hasKey())
+        return m_provider;
+    for (const QString &cand : {QStringLiteral("openai"), QStringLiteral("gemini")}) {
+        if (Ai::Provider *p = readyImageProvider(cand))
+            return p;
+    }
+    for (const QString &cand : std::as_const(m_cloudOrder)) {
+        if (Ai::Provider *p = readyImageProvider(cand))
+            return p;
+    }
+    return nullptr;
+}
+
+Ai::Provider *AiServices::imagePromptProvider() const {
+    Ai::Provider *imgProv = imageProvider();
+    if (!imgProv)
+        return nullptr;
+    // Prefer the active Text AI when configured and keyed; fall back to the
+    // image provider's own text model (both OpenAI and Gemini implement text())
+    // or a local model in Hybrid mode so Pictures works seamlessly even when
+    // the primary Text AI has no key.
+    if (m_provider && m_provider->hasKey() && m_provider->text())
+        return m_provider;
+    if (imgProv->text() && imgProv->hasKey())
+        return imgProv;
+    if (hasLocal() && m_localModels && m_localModels->text())
+        return m_localModels;
+    return nullptr;
+}
+
+Ai::ImageGenerator *AiServices::images() const {
+    Ai::Provider *p = imageProvider();
+    return p ? p->images() : nullptr;
+}
+
+QString AiServices::activeImageProviderName() const {
+    if (Ai::Provider *p = imageProvider())
+        return displayNameForProvider(p->id(), p);
+    return {};
 }
 
 void AiServices::setElevenLabsModel(const QString &model) {
@@ -727,9 +912,13 @@ void AiServices::setKeyFor(const QString &providerId, const QString &key) {
             doneEntry.checkFailed = false;
             doneEntry.activeKey = trimmed;
             doneEntry.provider->setKey(trimmed);
-            if (saved)
+            if (saved) {
                 doneEntry.savedKey = trimmed;
+                doneEntry.preferKeyring = true;
+                settings().setValue(QStringLiteral("ai/preferKeyring/") + id, true);
+            }
             doneEntry.fromEnvironment = false;
+            applyEnvScopeHeaders(doneEntry.provider, false);
             doneEntry.connected = true;
             doneEntry.status =
                 saved ? tr("Connected")
@@ -779,8 +968,11 @@ void AiServices::forgetKeyFor(const QString &providerId) {
     entry.savedKey.clear();
     entry.activeKey.clear();
     entry.keyChangedHere = true;
+    entry.preferKeyring = false;
+    settings().remove(QStringLiteral("ai/preferKeyring/") + id);
     entry.provider->setKey({});
     entry.fromEnvironment = false;
+    applyEnvScopeHeaders(entry.provider, false);
     entry.connected = false;
     entry.status = tr("No key yet");
     syncCloudVoiceProvider();
@@ -952,14 +1144,22 @@ QString AiServices::describeFor(const Ai::Provider *provider, int errorKind, con
     case Ai::Error::NoKey:
         return isGemini ? tr("Add your Gemini key to use this.") : tr("Add your %1 key to use this.").arg(who);
     case Ai::Error::BadKey: {
-        if (isGemini)
-            return tr("Gemini didn't accept the key. You can check it at aistudio.google.com/apikey.");
-        const QString url = consoleUrlForProvider(id);
-        if (!url.isEmpty()) {
-            const QString hostPath = url.startsWith(QLatin1String("https://")) ? url.mid(8) : url;
-            return tr("%1 didn't accept the key. You can check it at %2.").arg(who, hostPath);
+        const QString clean = sanitizeProviderDetail(detail);
+        if (!clean.isEmpty() && clean.startsWith(who, Qt::CaseInsensitive))
+            return clean;
+        QString base;
+        if (isGemini) {
+            base = tr("Gemini didn't accept the key. You can check it at aistudio.google.com/apikey.");
+        } else {
+            const QString url = consoleUrlForProvider(id);
+            if (!url.isEmpty()) {
+                const QString hostPath = url.startsWith(QLatin1String("https://")) ? url.mid(8) : url;
+                base = tr("%1 didn't accept the key. You can check it at %2.").arg(who, hostPath);
+            } else {
+                base = tr("%1 didn't accept the key.").arg(who);
+            }
         }
-        return tr("%1 didn't accept the key.").arg(who);
+        return clean.isEmpty() ? base : tr("%1 (%2)").arg(base, clean);
     }
     case Ai::Error::Limited:
         return isGemini
@@ -970,9 +1170,14 @@ QString AiServices::describeFor(const Ai::Provider *provider, int errorKind, con
     case Ai::Error::Offline:
         return isGemini ? tr("Can't reach Gemini. Check your connection.")
                         : tr("Can't reach %1. Check your connection.").arg(who);
-    case Ai::Error::Refused:
+    case Ai::Error::Refused: {
+        const QString clean = sanitizeProviderDetail(detail);
+        if (!clean.isEmpty())
+            return isGemini ? tr("Gemini refused this request: %1").arg(clean)
+                            : tr("%1 refused this request: %2").arg(who, clean);
         return isGemini ? tr("Gemini refused this request with your key.")
                         : tr("%1 refused this request with your key.").arg(who);
+    }
     case Ai::Error::Server:
         return isGemini ? tr("Gemini had a problem. Try again in a moment.")
                         : tr("%1 had a problem. Try again in a moment.").arg(who);
@@ -1139,10 +1344,9 @@ QString AiServices::routeFor(const QString &feature) const {
     const QString overrideRoute = overrideFor(feature);
     const QString mode = preset();
     if (feature == QLatin1String("illustrate")) {
-        // Pictures require a provider with image generation (Gemini): never route to cloud in strict local mode.
-        if (overrideRoute == QLatin1String("local") || (mode == QLatin1String("local") && overrideRoute.isEmpty()))
-            return {};
-        return (m_provider && m_provider->hasKey() && m_provider->images()) ? QStringLiteral("cloud") : QString();
+        // Pictures require an image-capable cloud provider (OpenAI or Gemini)
+        // and never contact cloud in strict local mode.
+        return (imageProvider() && imagePromptProvider()) ? QStringLiteral("cloud") : QString();
     }
     if (feature == QLatin1String("search")) {
         Ai::Provider *provider = embedderProvider();
@@ -1217,14 +1421,13 @@ Ai::Embedder *AiServices::embedder() const {
 
 QString AiServices::whereFor(const QString &feature) const {
     if (feature == QLatin1String("illustrate")) {
-        if (routeFor(feature).isEmpty()) {
-            if (m_provider && !m_provider->images())
-                return tr("Unavailable with %1 (pictures need Gemini).").arg(providerName());
-            return (m_provider && m_provider->hasKey())
-                       ? tr("Unavailable in This computer mode (pictures need Gemini).")
-                       : tr("Not available: add a Gemini key.");
+        Ai::Provider *imgProv = imageProvider();
+        if (!imgProv || !imagePromptProvider()) {
+            if (overrideFor(feature) == QLatin1String("local") || preset() == QLatin1String("local"))
+                return tr("Unavailable in This computer mode (pictures need OpenAI or Gemini).");
+            return tr("Not available: add an OpenAI or Gemini key.");
         }
-        return tr("Sent to %1").arg(m_provider->name());
+        return tr("Sent to %1").arg(displayNameForProvider(imgProv->id(), imgProv));
     }
     Ai::Provider *provider = feature == QLatin1String("search") ? embedderProvider() : textProviderFor(feature);
     if (!provider) {

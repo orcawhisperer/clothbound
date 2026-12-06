@@ -559,9 +559,14 @@ QVariantList SystemCheck::judge(double voiceSpeed, double promptRate, double ans
     out.append(verdict(tr("Search by meaning"), embeds ? tr("Ready") : tr("Needs Gemini or a local embedding model"),
                        embeds ? QStringLiteral("good") : QStringLiteral("no"),
                        embeds ? QString() : tr("Qwen3-Embedding 0.6B or EmbeddingGemma are small and fast.")));
-    out.append(verdict(tr("Illustrate"), hasKey ? tr("With Gemini") : tr("Needs a Gemini key"),
-                       hasKey ? QStringLiteral("good") : QStringLiteral("no"),
-                       tr("Pictures need a large graphics card to make on a computer; Clothbound makes them with Gemini.")));
+    const bool hasImageKey = m_ai && m_ai->hasAnyCloudImageKey();
+    const QString imageProvName = m_ai ? m_ai->activeImageProviderName() : QString();
+    out.append(verdict(
+        tr("Illustrate"),
+        hasImageKey ? (!imageProvName.isEmpty() ? tr("With %1").arg(imageProvName) : tr("With OpenAI or Gemini"))
+                    : tr("Needs an OpenAI or Gemini key"),
+        hasImageKey ? QStringLiteral("good") : QStringLiteral("no"),
+        tr("Pictures need a large graphics card to make on a computer; Clothbound makes them with OpenAI or Gemini.")));
     return out;
 }
 

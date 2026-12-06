@@ -289,9 +289,10 @@ void CompanionStore::ensurePictureTable() {
         "CREATE TABLE IF NOT EXISTS illustrations (id INTEGER PRIMARY KEY, book_id INTEGER NOT NULL, "
         "chapter INTEGER NOT NULL, offset INTEGER NOT NULL, caption TEXT NOT NULL, prompt TEXT NOT NULL, "
         "file TEXT NOT NULL, created INTEGER NOT NULL, style TEXT NOT NULL DEFAULT 'auto', "
-        "passage TEXT NOT NULL DEFAULT '', characters TEXT NOT NULL DEFAULT '[]')"));
+        "passage TEXT NOT NULL DEFAULT '', characters TEXT NOT NULL DEFAULT '[]', "
+        "provider TEXT NOT NULL DEFAULT '')"));
     query.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS illustrations_book ON illustrations (book_id)"));
-    bool hasStyle = false, hasPassage = false, hasCharacters = false;
+    bool hasStyle = false, hasPassage = false, hasCharacters = false, hasProvider = false;
     QSqlQuery info(db);
     if (info.exec(QStringLiteral("PRAGMA table_info(illustrations)"))) {
         while (info.next()) {
@@ -302,6 +303,8 @@ void CompanionStore::ensurePictureTable() {
                 hasPassage = true;
             else if (col == QLatin1String("characters"))
                 hasCharacters = true;
+            else if (col == QLatin1String("provider"))
+                hasProvider = true;
         }
     }
     if (!hasStyle)
@@ -310,6 +313,8 @@ void CompanionStore::ensurePictureTable() {
         query.exec(QStringLiteral("ALTER TABLE illustrations ADD COLUMN passage TEXT NOT NULL DEFAULT ''"));
     if (!hasCharacters)
         query.exec(QStringLiteral("ALTER TABLE illustrations ADD COLUMN characters TEXT NOT NULL DEFAULT '[]'"));
+    if (!hasProvider)
+        query.exec(QStringLiteral("ALTER TABLE illustrations ADD COLUMN provider TEXT NOT NULL DEFAULT ''"));
     query.exec(QStringLiteral(
         "CREATE TABLE IF NOT EXISTS illustration_bible ("
         " book_id INTEGER PRIMARY KEY,"
@@ -908,7 +913,7 @@ QList<CompanionStore::PictureRecord> CompanionStore::loadPictures(int bookId) co
         return out;
     QSqlQuery query(db);
     query.prepare(QStringLiteral(
-        "SELECT id, book_id, chapter, offset, caption, prompt, file, created, style, passage, characters "
+        "SELECT id, book_id, chapter, offset, caption, prompt, file, created, style, passage, characters, provider "
         "FROM illustrations WHERE book_id = ? ORDER BY created DESC, id DESC"));
     query.addBindValue(bookId);
     if (!query.exec())
@@ -926,6 +931,7 @@ QList<CompanionStore::PictureRecord> CompanionStore::loadPictures(int bookId) co
         rec.style = query.value(8).toString();
         rec.passage = query.value(9).toString();
         rec.characters = charactersFromJson(query.value(10).toString());
+        rec.provider = query.value(11).toString();
         out.append(std::move(rec));
     }
     return out;
@@ -938,8 +944,8 @@ int CompanionStore::insertPicture(const PictureRecord &record) {
         return 0;
     QSqlQuery query(db);
     query.prepare(QStringLiteral(
-        "INSERT INTO illustrations (book_id, chapter, offset, caption, prompt, file, created, style, passage, characters) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"));
+        "INSERT INTO illustrations (book_id, chapter, offset, caption, prompt, file, created, style, passage, "
+        "characters, provider) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"));
     auto nonNull = [](const QString &s) { return s.isNull() ? QStringLiteral("") : s; };
     query.addBindValue(record.bookId);
     query.addBindValue(record.chapter);
@@ -951,6 +957,7 @@ int CompanionStore::insertPicture(const PictureRecord &record) {
     query.addBindValue(record.style.isEmpty() ? QStringLiteral("auto") : record.style);
     query.addBindValue(nonNull(record.passage));
     query.addBindValue(charactersToJson(record.characters));
+    query.addBindValue(nonNull(record.provider.trimmed().toLower()));
     return query.exec() ? query.lastInsertId().toInt() : 0;
 }
 
@@ -964,13 +971,13 @@ bool CompanionStore::findPicture(int id, int bookId, PictureRecord *out) const {
     QSqlQuery query(db);
     if (bookId > 0) {
         query.prepare(QStringLiteral(
-            "SELECT id, book_id, chapter, offset, caption, prompt, file, created, style, passage, characters "
+            "SELECT id, book_id, chapter, offset, caption, prompt, file, created, style, passage, characters, provider "
             "FROM illustrations WHERE id = ? AND book_id = ?"));
         query.addBindValue(id);
         query.addBindValue(bookId);
     } else {
         query.prepare(QStringLiteral(
-            "SELECT id, book_id, chapter, offset, caption, prompt, file, created, style, passage, characters "
+            "SELECT id, book_id, chapter, offset, caption, prompt, file, created, style, passage, characters, provider "
             "FROM illustrations WHERE id = ?"));
         query.addBindValue(id);
     }
@@ -987,6 +994,7 @@ bool CompanionStore::findPicture(int id, int bookId, PictureRecord *out) const {
     out->style = query.value(8).toString();
     out->passage = query.value(9).toString();
     out->characters = charactersFromJson(query.value(10).toString());
+    out->provider = query.value(11).toString();
     return true;
 }
 

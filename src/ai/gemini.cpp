@@ -372,7 +372,8 @@ QNetworkReply *GeminiProvider::send(const QByteArray &method, const QString &pat
     const QString &effectiveKey = keyOverride.isNull() ? m_key : keyOverride;
     request.setRawHeader("x-goog-api-key", effectiveKey.toUtf8());
     request.setRawHeader("Api-Revision", "2026-05-20");
-    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    if (method != "GET" && method != "DELETE")
+        request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     // Long enough for a designed voice (about 25 s) or a long clip; the
     // timer restarts with every byte, so streams never time out mid-way.
@@ -702,9 +703,11 @@ QJsonObject GeminiProvider::imageBody(const Ai::ImageRequest &request) {
     QJsonArray parts;
     if (!validRefs.isEmpty()) {
         parts.append(QJsonObject{
-            {"text", QStringLiteral("Use these earlier illustrations from the same book as visual continuity "
-                                    "references for art style, palette, and recurring character appearance. "
-                                    "Draw a fresh scene matching the new description below:")}});
+            {"text", QStringLiteral("Use these earlier illustrations from the same book strictly as visual continuity references.\n"
+                                    "PRESERVE identically: character faces, age, build, skin tone, hair, period clothing, "
+                                    "artistic medium, linework/brushwork, and color palette.\n"
+                                    "CHANGE completely: invent a fresh scene, pose, camera framing, lighting, and setting "
+                                    "matching the new brief below — do not copy the previous pose or layout:")}});
         for (const Ai::ImageRequest::ReferenceImage &ref : std::as_const(validRefs)) {
             const QString note = ref.note.trimmed();
             if (!note.isEmpty())

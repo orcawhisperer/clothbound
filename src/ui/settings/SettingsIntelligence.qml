@@ -85,6 +85,20 @@ ColumnLayout {
             if (list[i].id === cur) return String(list[i].name || "")
         return AppAi.providerName
     }
+    function activeImageProviderName() {
+        const active = String(AppAi.activeImageProviderName || "")
+        if (active !== "") return active
+        const list = AppAi.cloudImageProviders || []
+        for (let i = 0; i < list.length; ++i)
+            if (list[i].hasKey) return String(list[i].name || "")
+        return qsTr("OpenAI / Gemini")
+    }
+    function hasImageProviderKey(id) {
+        const list = AppAi.cloudImageProviders || []
+        for (let i = 0; i < list.length; ++i)
+            if (list[i].id === id) return !!list[i].hasKey
+        return false
+    }
     function narrationRoute() {
         const hasBuiltin = AppVoicePacks.engineInstalled && AppVoicePacks.installedVoiceCount > 0
         const hasStudio = AppAi.localSpeechModel !== ""
@@ -97,6 +111,7 @@ ColumnLayout {
         void(AppAi.overrideCount); void(AppAi.preset); void(AppAi.hasKey); void(AppAi.hasLocal)
         void(AppAi.localUrl); void(AppAi.localEmbeddingModel); void(AppAi.localSpeechModel); void(AppAi.canSpeak)
         void(AppAi.hasAnyCloudSpeechKey); void(AppAi.cloudVoiceProvider); void(AppAi.cloudVoiceProviders)
+        void(AppAi.hasAnyCloudImageKey); void(AppAi.cloudImageProvider); void(AppAi.cloudImageProviders); void(AppAi.activeImageProviderName)
         void(AppVoicePacks.engineInstalled); void(AppVoicePacks.installedVoiceCount)
         if (!ids || ids.length === 0) return page.narrationRoute()
         let seenLocal = false, seenCloud = false, seenNone = false
@@ -222,22 +237,24 @@ ColumnLayout {
                             void(AppAi.overrideCount); void(AppAi.preset); void(AppAi.hasKey); void(AppAi.hasLocal)
                             void(AppAi.cloudProvider); void(AppAi.providerName); void(AppAi.canSpeak)
                             void(AppAi.hasAnyCloudSpeechKey); void(AppAi.cloudVoiceProvider); void(AppAi.cloudVoiceProviders)
+                            void(AppAi.hasAnyCloudImageKey); void(AppAi.cloudImageProvider); void(AppAi.cloudImageProviders); void(AppAi.activeImageProviderName)
+                            void(AppIllustrator.cost)
                             void(AppVoicePacks.engineInstalled); void(AppVoicePacks.installedVoiceCount)
-                            const prov = AppAi.providerName
                             const picNote = AppAi.routeFor("illustrate") !== ""
-                                ? qsTr("About %1 each").arg(page.formatCents(AppIllustrator.cost || 0.03))
+                                ? qsTr("About %1 each").arg(page.formatCents(AppIllustrator.cost || 0.05))
                                 : (AppAi.overrideFor("illustrate") === "local" || AppAi.preset === "local")
                                   ? qsTr("Disabled in local-only mode (cloud only)")
-                                  : (page.activeProvider && !page.activeProvider.supportsImages)
-                                    ? qsTr("Not supported by %1").arg(prov) : qsTr("Needs a %1 key").arg(prov)
+                                  : AppAi.hasAnyCloudImageKey
+                                    ? qsTr("Needs a text model to describe scenes")
+                                    : qsTr("Needs an OpenAI or Gemini key")
                             return [
-                                { name: qsTr("Narration"), note: page.narrationRoute() === "none" ? qsTr("Download a built-in voice or add a cloud voice key in Settings › Voices") : qsTr("Falls back to a built-in voice here when offline"), ids: [], editable: false, cloudOnly: false },
-                                { name: qsTr("Scene moods"), note: qsTr("How the narrator reads each scene"), ids: ["director", "cast"], editable: true, cloudOnly: false },
-                                { name: qsTr("Define, translate, who's who"), note: qsTr("Short answers"), ids: ["define", "translate", "whoswho"], editable: true, cloudOnly: false },
-                                { name: qsTr("Explain, Previously…"), note: qsTr("Careful answers"), ids: ["explain", "recap"], editable: true, cloudOnly: false },
-                                { name: qsTr("Ask the book"), note: (AppAi.preset === "local" || AppAi.overrideFor("ask") === "local") ? (AppAi.hasLocal ? qsTr("Matched passages here · 32 GB for whole book") : qsTr("Needs a local model (32 GB for whole book)")) : qsTr("Reads the book up to your page"), ids: ["ask"], editable: true, cloudOnly: false },
-                                { name: qsTr("Search by meaning"), note: qsTr("Finds passages, not just words"), ids: ["search"], editable: true, cloudOnly: false },
-                                { name: qsTr("Pictures"), note: picNote, ids: ["illustrate"], editable: true, cloudOnly: true }
+                                { name: qsTr("Narration"), note: page.narrationRoute() === "none" ? qsTr("Download a built-in voice or add a cloud voice key in Settings › Voices") : qsTr("Falls back to a built-in voice here when offline"), ids: [], editable: false, cloudOnly: false, isPictures: false },
+                                { name: qsTr("Scene moods"), note: qsTr("How the narrator reads each scene"), ids: ["director", "cast"], editable: true, cloudOnly: false, isPictures: false },
+                                { name: qsTr("Define, translate, who's who"), note: qsTr("Short answers"), ids: ["define", "translate", "whoswho"], editable: true, cloudOnly: false, isPictures: false },
+                                { name: qsTr("Explain, Previously…"), note: qsTr("Careful answers"), ids: ["explain", "recap"], editable: true, cloudOnly: false, isPictures: false },
+                                { name: qsTr("Ask the book"), note: (AppAi.preset === "local" || AppAi.overrideFor("ask") === "local") ? (AppAi.hasLocal ? qsTr("Matched passages here · 32 GB for whole book") : qsTr("Needs a local model (32 GB for whole book)")) : qsTr("Reads the book up to your page"), ids: ["ask"], editable: true, cloudOnly: false, isPictures: false },
+                                { name: qsTr("Search by meaning"), note: qsTr("Finds passages, not just words"), ids: ["search"], editable: true, cloudOnly: false, isPictures: false },
+                                { name: qsTr("Pictures"), note: picNote, ids: ["illustrate"], editable: true, cloudOnly: true, isPictures: true }
                             ]
                         }
 
@@ -261,15 +278,65 @@ ColumnLayout {
                                         showDot: true; interactive: !!featRow.modelData.editable
                                         where: page.routePillWhere(featRow.route)
                                         text: (featRow.modelData.ids.length === 0 && featRow.route === "cloud")
-                                              ? page.activeVoiceProviderName() : page.routePillLabel(featRow.route)
+                                              ? page.activeVoiceProviderName()
+                                              : (featRow.modelData.isPictures && featRow.route === "cloud")
+                                                ? page.activeImageProviderName()
+                                                : page.routePillLabel(featRow.route)
                                         Accessible.role: Accessible.Button
                                         Accessible.name: qsTr("%1 route: %2").arg(featRow.modelData.name).arg(routePill.text)
-                                        onClicked: if (featRow.modelData.editable) routeMenu.popup(routePill, 0, routePill.height + 4)
+                                        onClicked: {
+                                            if (featRow.modelData.isPictures)
+                                                picturesMenu.popup(routePill, 0, routePill.height + 4)
+                                            else if (featRow.modelData.editable)
+                                                routeMenu.popup(routePill, 0, routePill.height + 4)
+                                        }
                                         Menu {
                                             id: routeMenu
                                             MenuItem { text: qsTr("Follow preset"); checkable: true; checked: featRow.currentOverride === ""; onTriggered: page.setGroupOverride(featRow.modelData.ids, "") }
                                             MenuItem { text: AppAi.providerName; checkable: true; checked: featRow.currentOverride === "cloud"; onTriggered: page.setGroupOverride(featRow.modelData.ids, "cloud") }
                                             MenuItem { text: featRow.modelData.cloudOnly ? qsTr("Off (local only)") : qsTr("This computer"); checkable: true; checked: featRow.currentOverride === "local"; onTriggered: page.setGroupOverride(featRow.modelData.ids, "local") }
+                                        }
+                                        Menu {
+                                            id: picturesMenu
+                                            MenuItem {
+                                                text: qsTr("Auto")
+                                                checkable: true
+                                                checked: featRow.currentOverride !== "local" && AppAi.cloudImageProvider === ""
+                                                onTriggered: {
+                                                    AppAi.cloudImageProvider = ""
+                                                    AppAi.setOverride("illustrate", "")
+                                                }
+                                            }
+                                            MenuItem {
+                                                id: openaiPicItem
+                                                readonly property bool ready: page.hasImageProviderKey("openai")
+                                                text: openaiPicItem.ready ? qsTr("OpenAI") : qsTr("OpenAI (add key)")
+                                                enabled: openaiPicItem.ready
+                                                checkable: true
+                                                checked: featRow.currentOverride !== "local" && AppAi.cloudImageProvider === "openai"
+                                                onTriggered: {
+                                                    AppAi.cloudImageProvider = "openai"
+                                                    AppAi.setOverride("illustrate", AppAi.preset === "local" ? "cloud" : "")
+                                                }
+                                            }
+                                            MenuItem {
+                                                id: geminiPicItem
+                                                readonly property bool ready: page.hasImageProviderKey("gemini")
+                                                text: geminiPicItem.ready ? qsTr("Gemini") : qsTr("Gemini (add key)")
+                                                enabled: geminiPicItem.ready
+                                                checkable: true
+                                                checked: featRow.currentOverride !== "local" && AppAi.cloudImageProvider === "gemini"
+                                                onTriggered: {
+                                                    AppAi.cloudImageProvider = "gemini"
+                                                    AppAi.setOverride("illustrate", AppAi.preset === "local" ? "cloud" : "")
+                                                }
+                                            }
+                                            MenuItem {
+                                                text: qsTr("Off (local only)")
+                                                checkable: true
+                                                checked: featRow.currentOverride === "local"
+                                                onTriggered: AppAi.setOverride("illustrate", "local")
+                                            }
                                         }
                                     }
                                 }
@@ -327,17 +394,25 @@ ColumnLayout {
                                 required property var modelData
                                 readonly property string rawRoute: {
                                     void(AppAi.overrideCount); void(AppAi.preset); void(AppAi.hasKey); void(AppAi.hasLocal); void(AppAi.localUrl); void(AppAi.localEmbeddingModel); void(AppAi.cloudProvider)
+                                    void(AppAi.hasAnyCloudImageKey); void(AppAi.cloudImageProvider); void(AppAi.activeImageProviderName)
                                     return AppAi.routeFor(advRow.modelData.id)
                                 }
                                 readonly property string displayRoute: advRow.rawRoute === "local" ? (AppAi.localIsLoopback ? "local" : "remoteLocal") : (advRow.rawRoute === "cloud" ? "cloud" : "none")
                                 readonly property string override: { void(AppAi.overrideCount); void(AppAi.preset); return AppAi.overrideFor(advRow.modelData.id) }
                                 Layout.fillWidth: true; spacing: 10
                                 Label { Layout.fillWidth: true; text: advRow.modelData.label; color: AppTheme.ink2; font.pixelSize: 12; elide: Text.ElideRight }
-                                Badge { showDot: true; where: page.routePillWhere(advRow.displayRoute); text: page.routePillLabel(advRow.displayRoute) }
+                                Badge {
+                                    showDot: true
+                                    where: page.routePillWhere(advRow.displayRoute)
+                                    text: (advRow.modelData.id === "illustrate" && advRow.displayRoute === "cloud")
+                                          ? page.activeImageProviderName() : page.routePillLabel(advRow.displayRoute)
+                                }
                                 ComboBox {
                                     Layout.preferredWidth: 124
                                     Accessible.role: Accessible.ComboBox; Accessible.name: qsTr("%1 routing").arg(advRow.modelData.label)
-                                    model: advRow.modelData.cloudOnly ? [qsTr("Auto"), AppAi.providerName, qsTr("Off (local)")] : [qsTr("Auto"), AppAi.providerName, qsTr("Local")]
+                                    model: advRow.modelData.cloudOnly
+                                           ? [qsTr("Auto"), page.activeImageProviderName(), qsTr("Off (local)")]
+                                           : [qsTr("Auto"), AppAi.providerName, qsTr("Local")]
                                     currentIndex: advRow.override === "cloud" ? 1 : advRow.override === "local" ? 2 : 0
                                     onActivated: (index) => AppAi.setOverride(advRow.modelData.id, ["", "cloud", "local"][index])
                                 }
@@ -524,8 +599,8 @@ ColumnLayout {
                     RowLayout {
                         Layout.fillWidth: true; spacing: 8
                         TextButton {
-                            size: "compact"; visible: AppAi.hasKey && !AppAi.keyFromEnvironment
-                            text: page.replacing ? qsTr("Cancel") : qsTr("Change key")
+                            size: "compact"; visible: AppAi.hasKey
+                            text: page.replacing ? qsTr("Cancel") : (AppAi.keyFromEnvironment ? qsTr("Use another key") : qsTr("Change key"))
                             Accessible.role: Accessible.Button; Accessible.name: text
                             onClicked: { if (page.replacing) page.cancelReplace(); else { page.replacing = true; keyInput.forceActiveFocus() } }
                         }

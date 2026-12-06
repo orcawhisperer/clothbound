@@ -34,8 +34,9 @@ class Illustrator : public QObject {
     Q_PROPERTY(QString unavailableReason READ unavailableReason NOTIFY changed)
     // About what a picture costs, in US dollars.
     Q_PROPERTY(double cost READ cost NOTIFY changed)
-    // Provenance line for pictures.
-    Q_PROPERTY(QString where READ where CONSTANT)
+    // Provenance line and active provider name for pictures.
+    Q_PROPERTY(QString where READ where NOTIFY changed)
+    Q_PROPERTY(QString providerName READ providerName NOTIFY changed)
     // Preferred art style ("auto", "engraving", "watercolor", "ink", "editorial"), persisted.
     Q_PROPERTY(QString style READ style WRITE setStyle NOTIFY styleChanged)
     Q_PROPERTY(QVariantList styles READ styles CONSTANT)
@@ -56,6 +57,7 @@ public:
     QString unavailableReason() const;
     double cost() const;
     QString where() const;
+    QString providerName() const;
     QString style() const { return m_style; }
     void setStyle(const QString &style);
     QVariantList styles() const;
