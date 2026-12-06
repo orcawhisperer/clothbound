@@ -296,7 +296,7 @@ void BookScheme::resolveRequestAsync(const QUrl &url, const QByteArray &referer,
             std::lock_guard<std::mutex> lock(m_deliveryMutex);
             m_pendingDeliveries.push_back({reqId, std::move(res)});
         }
-        QMetaObject::invokeMethod(this, &BookScheme::drainDeliveries, Qt::QueuedConnection);
+        Clothbound::invokeQueued(this, &BookScheme::drainDeliveries);
     };
 
     if (url.host() != QStringLiteral("local")) {

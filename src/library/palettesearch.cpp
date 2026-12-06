@@ -450,7 +450,7 @@ int PaletteSearchService::searchAsync(const QString &query, int currentBookId, i
                 std::lock_guard<std::mutex> lock(m_deliveryMutex);
                 m_deliveries.push_back({requestId, std::move(payload)});
             }
-            QMetaObject::invokeMethod(this, &PaletteSearchService::drainDeliveries, Qt::QueuedConnection);
+            Clothbound::invokeQueued(this, &PaletteSearchService::drainDeliveries);
         });
 
     return requestId;

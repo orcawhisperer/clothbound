@@ -5,6 +5,7 @@
 #include "ai/passageindex.h"
 #include "formats/epubbook.h"
 #include "formats/pdfbook.h"
+#include "formats/tsanhandoff.h"
 #include "library/library.h"
 
 #include <QCoreApplication>
@@ -487,7 +488,7 @@ void BookSearch::find(const QString &query) {
     }
     auto cache = m_cache;
     QPointer<BookSearch> self(this);
-    QThreadPool::globalInstance()->start([self, cancel, path, needle, pdf, cache] {
+    Clothbound::startPoolTask(QThreadPool::globalInstance(), [self, cancel, path, needle, pdf, cache] {
         std::unique_ptr<EpubBook> epub;
         std::unique_ptr<PdfBook> pages;
         auto ensureOpen = [&]() -> bool {
@@ -547,27 +548,21 @@ void BookSearch::find(const QString &query) {
             found += int(hits.size());
             if (hits.isEmpty())
                 continue;
-            QMetaObject::invokeMethod(
-                qApp,
-                [self, cancel, hits] {
-                    if (!self || *cancel)
-                        return;
-                    self->m_results += hits;
-                    emit self->changed();
-                },
-                Qt::QueuedConnection);
-        }
-        const bool capped = found >= limit;
-        QMetaObject::invokeMethod(
-            qApp,
-            [self, cancel, capped] {
+            Clothbound::invokeQueued(qApp, [self, cancel, hits] {
                 if (!self || *cancel)
                     return;
-                self->m_searching = false;
-                self->m_capped = capped;
+                self->m_results += hits;
                 emit self->changed();
-            },
-            Qt::QueuedConnection);
+            });
+        }
+        const bool capped = found >= limit;
+        Clothbound::invokeQueued(qApp, [self, cancel, capped] {
+            if (!self || *cancel)
+                return;
+            self->m_searching = false;
+            self->m_capped = capped;
+            emit self->changed();
+        });
     });
 }
 
@@ -831,7 +826,8 @@ void BookSearch::findByMeaning(const QString &query) {
     auto cancel = std::make_shared<std::atomic_bool>(false);
     m_cancel = cancel;
     QPointer<BookSearch> self(this);
-    QThreadPool::globalInstance()->start(
+    Clothbound::startPoolTask(
+        QThreadPool::globalInstance(),
         [self, cancel, path, format, run, wanted, bookId, spoilerFree, limitChapter, limitOffset] {
         if (*cancel)
             return;
@@ -848,9 +844,7 @@ void BookSearch::findByMeaning(const QString &query) {
         }
         if (*cancel)
             return;
-        QMetaObject::invokeMethod(
-            qApp,
-            [self, cancel, passages, texts, run, wanted, bookId, spoilerFree] {
+        Clothbound::invokeQueued(qApp, [self, cancel, passages, texts, run, wanted, bookId, spoilerFree] {
                 if (!self || *cancel || run != self->m_meaningRun)
                     return;
                 const auto search = [self, cancel, run, wanted, bookId, passages, texts] {
@@ -904,7 +898,6 @@ void BookSearch::findByMeaning(const QString &query) {
                         search();
                     },
                     !spoilerFree);
-            },
-            Qt::QueuedConnection);
+            });
     });
 }

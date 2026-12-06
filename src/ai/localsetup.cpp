@@ -2,6 +2,7 @@
 
 #include "ai/aiservices.h"
 #include "ai/localmodels.h"
+#include "formats/tsanhandoff.h"
 
 #include <QCoreApplication>
 #include <QFileInfo>
@@ -145,18 +146,15 @@ void LocalSetup::refresh() {
         if (asyncProbe) {
             m_inspecting = true;
             QPointer<LocalSetup> self(this);
-            QThreadPool::globalInstance()->start([self, asyncProbe = std::move(asyncProbe)] {
+            Clothbound::startPoolTask(QThreadPool::globalInstance(), [self, asyncProbe = std::move(asyncProbe)] {
                 const LocalHardwareInfo machine = asyncProbe();
                 if (QCoreApplication *app = QCoreApplication::instance()) {
-                    QMetaObject::invokeMethod(
-                        app,
-                        [self, machine] {
-                            if (!self)
-                                return;
-                            self->m_inspecting = false;
-                            self->applyMachine(machine);
-                        },
-                        Qt::QueuedConnection);
+                    Clothbound::invokeQueued(app, [self, machine] {
+                        if (!self)
+                            return;
+                        self->m_inspecting = false;
+                        self->applyMachine(machine);
+                    });
                 }
             });
         } else {

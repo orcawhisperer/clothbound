@@ -4,6 +4,7 @@
 #include "formats/epubbook.h"
 #include "formats/pdfbook.h"
 #include "formats/pdfpages.h"
+#include "formats/tsanhandoff.h"
 #include "library/library.h"
 #include "reader/readerimageprovider.h"
 #include "reader/surfacebridge.h"
@@ -59,13 +60,10 @@ struct MainThreadPdfRelease {
             return;
         if (QCoreApplication *app = QCoreApplication::instance(); app && QThread::currentThread() != app->thread()) {
             auto keep = std::move(handle);
-            QMetaObject::invokeMethod(
-                app,
-                [b = std::move(keep), app]() mutable {
-                    Q_ASSERT(QThread::currentThread() == app->thread());
-                    b.reset();
-                },
-                Qt::QueuedConnection);
+            Clothbound::invokeQueued(app, [b = std::move(keep), app]() mutable {
+                Q_ASSERT(QThread::currentThread() == app->thread());
+                b.reset();
+            });
         }
     }
 };

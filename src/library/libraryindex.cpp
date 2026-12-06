@@ -575,19 +575,16 @@ void LibraryIndex::next() {
                                 [&] { return worker->isBookAllowed(book); });
             }
         }
-        QMetaObject::invokeMethod(
-            this,
-            [this, gen, cancelToken] {
-                if (gen != m_generation || cancelToken->load(std::memory_order_acquire))
-                    return;
-                m_activeBookId = 0;
-                m_activeMtime = 0;
-                m_activePath.clear();
-                ++m_done;
-                emit progressChanged();
-                next();
-            },
-            Qt::QueuedConnection);
+        Clothbound::invokeQueued(this, [this, gen, cancelToken] {
+            if (gen != m_generation || cancelToken->load(std::memory_order_acquire))
+                return;
+            m_activeBookId = 0;
+            m_activeMtime = 0;
+            m_activePath.clear();
+            ++m_done;
+            emit progressChanged();
+            next();
+        });
     });
 }
 
@@ -645,16 +642,13 @@ void LibraryIndex::rebuild() {
                     tx.commit();
             }
         }
-        QMetaObject::invokeMethod(
-            this,
-            [this, gen, cancelToken] {
-                if (gen != m_generation || cancelToken->load(std::memory_order_acquire))
-                    return;
-                m_rebuilding = false;
-                m_indexing = false;
-                update(m_last);
-            },
-            Qt::QueuedConnection);
+        Clothbound::invokeQueued(this, [this, gen, cancelToken] {
+            if (gen != m_generation || cancelToken->load(std::memory_order_acquire))
+                return;
+            m_rebuilding = false;
+            m_indexing = false;
+            update(m_last);
+        });
     });
 }
 

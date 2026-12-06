@@ -180,7 +180,7 @@ public:
 
     void run() override {
         auto finishAsync = [this] {
-            QMetaObject::invokeMethod(this, &QQuickImageResponse::finished, Qt::QueuedConnection);
+            Clothbound::invokeQueued(this, &QQuickImageResponse::finished);
         };
         Clothbound::acquirePoolRunnable(this);
         if (m_cancelled.load(std::memory_order_relaxed)) {

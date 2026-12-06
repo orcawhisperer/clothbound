@@ -1,6 +1,7 @@
 #include "online/opdsclient.h"
 
 #include "ai/keystore.h"
+#include "formats/tsanhandoff.h"
 #include "library/library.h"
 #include "online/urlguard.h"
 
@@ -106,7 +107,7 @@ class ImmediateOpdsCoverResponse : public QQuickImageResponse {
 public:
     explicit ImmediateOpdsCoverResponse(QImage image, QString error = {})
         : m_image(std::move(image)), m_error(std::move(error)) {
-        QMetaObject::invokeMethod(this, &QQuickImageResponse::finished, Qt::QueuedConnection);
+        Clothbound::invokeQueued(this, &QQuickImageResponse::finished);
     }
 
     QQuickTextureFactory *textureFactory() const override {
@@ -1685,14 +1686,16 @@ public:
     }
 
     void run() override {
+        Clothbound::acquirePoolRunnable(this);
+        auto finishAsync = [this] { Clothbound::invokeQueued(this, &QQuickImageResponse::finished); };
         if (isCancelled()) {
-            emit finished();
+            finishAsync();
             return;
         }
         if (m_cacheGet) {
             if (const QImage hit = m_cacheGet(m_cacheKey); !hit.isNull()) {
                 m_image = hit;
-                emit finished();
+                finishAsync();
                 return;
             }
         }
@@ -1700,7 +1703,7 @@ public:
         QString guardReason;
         if (!UrlGuard::isAllowedUrl(m_url, m_allowLocalNetwork, &guardReason)) {
             m_error = guardReason;
-            emit finished();
+            finishAsync();
             return;
         }
 
@@ -1716,12 +1719,12 @@ public:
         const PinnedHttpResponse resp =
             UrlGuard::fetchPinnedSync(std::move(opts), &m_cancelled, m_providerShutdown.get());
         if (isCancelled()) {
-            emit finished();
+            finishAsync();
             return;
         }
         if (!resp.ok || resp.httpStatus < 200 || resp.httpStatus >= 300 || resp.body.isEmpty()) {
             m_error = resp.error.isEmpty() ? QStringLiteral("Could not load cover image.") : resp.error;
-            emit finished();
+            finishAsync();
             return;
         }
 
@@ -1731,7 +1734,7 @@ public:
         if (ctLower.contains(QLatin1String("svg")) || headLower.startsWith("<svg") ||
             headLower.contains("<svg")) {
             m_error = QStringLiteral("SVG cover thumbnails are not allowed.");
-            emit finished();
+            finishAsync();
             return;
         }
 
@@ -1744,7 +1747,7 @@ public:
         const QByteArray fmt = reader.format().toLower();
         if (fmt == "svg" || fmt == "svgz" || !reader.canRead()) {
             m_error = QStringLiteral("Unsupported cover image format.");
-            emit finished();
+            finishAsync();
             return;
         }
 
@@ -1754,7 +1757,7 @@ public:
             nativeSize.height() > OpdsCoverProvider::maxImageDimension ||
             qint64(nativeSize.width()) * qint64(nativeSize.height()) > OpdsCoverProvider::maxImagePixels) {
             m_error = QStringLiteral("Cover image dimensions exceed safety limits.");
-            emit finished();
+            finishAsync();
             return;
         }
 
@@ -1770,7 +1773,7 @@ public:
         if (decoded.isNull() || decoded.width() > OpdsCoverProvider::maxImageDimension ||
             decoded.height() > OpdsCoverProvider::maxImageDimension) {
             m_error = QStringLiteral("Could not decode cover image.");
-            emit finished();
+            finishAsync();
             return;
         }
 
@@ -1779,7 +1782,7 @@ public:
                 m_cachePut(m_cacheKey, decoded);
             m_image = decoded;
         }
-        emit finished();
+        finishAsync();
     }
 
 private:
@@ -1858,6 +1861,6 @@ QQuickImageResponse *OpdsCoverProvider::requestImageResponse(const QString &id, 
         cacheKey, url, allowLocal, requestedSize, m_shutdown,
         [cache](const QString &k) { return cache->get(k); },
         [cache](const QString &k, const QImage &img) { cache->insert(k, img); });
-    m_pool.start(response);
+    Clothbound::startPoolRunnable(&m_pool, response);
     return response;
 }

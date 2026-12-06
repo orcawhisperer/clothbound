@@ -278,24 +278,21 @@ void Scanner::scan(const QStringList &folders, const QStringList &files,
         Listing listing = list(folders, files, known, cancelled);
         if (cancelled->load(std::memory_order_acquire))
             return;
-        QMetaObject::invokeMethod(
-            this,
-            [this, generation, cancelled, listing = std::move(listing)]() mutable {
-                if (generation != m_generation || cancelled->load(std::memory_order_acquire))
-                    return;
-                emit listed(listing.all, listing.folders);
-                m_queue = std::move(listing.toRead);
-                m_total = int(m_queue.size());
-                emit progressChanged(0, m_total);
-                if (m_queue.isEmpty()) {
-                    m_running = false;
-                    emit finished();
-                    return;
-                }
-                for (int i = 0; i < m_pool.maxThreadCount(); ++i)
-                    readNext();
-            },
-            Qt::QueuedConnection);
+        Clothbound::invokeQueued(this, [this, generation, cancelled, listing = std::move(listing)]() mutable {
+            if (generation != m_generation || cancelled->load(std::memory_order_acquire))
+                return;
+            emit listed(listing.all, listing.folders);
+            m_queue = std::move(listing.toRead);
+            m_total = int(m_queue.size());
+            emit progressChanged(0, m_total);
+            if (m_queue.isEmpty()) {
+                m_running = false;
+                emit finished();
+                return;
+            }
+            for (int i = 0; i < m_pool.maxThreadCount(); ++i)
+                readNext();
+        });
     });
 }
 
@@ -317,19 +314,16 @@ void Scanner::readNext() {
         ScannedBook book = readWithCancel(path, coverDir, cancelled);
         if (cancelled->load(std::memory_order_acquire))
             return;
-        QMetaObject::invokeMethod(
-            this,
-            [this, generation, cancelled, book = std::move(book)]() {
-                // A replaced scan's last workers report nothing and count for
-                // nothing; the scan that replaced it finishes on its own.
-                if (generation != m_generation || cancelled->load(std::memory_order_acquire))
-                    return;
-                --m_inFlight;
-                ++m_done;
-                emit bookRead(book);
-                emit progressChanged(m_done, m_total);
-                readNext();
-            },
-            Qt::QueuedConnection);
+        Clothbound::invokeQueued(this, [this, generation, cancelled, book = std::move(book)]() {
+            // A replaced scan's last workers report nothing and count for
+            // nothing; the scan that replaced it finishes on its own.
+            if (generation != m_generation || cancelled->load(std::memory_order_acquire))
+                return;
+            --m_inFlight;
+            ++m_done;
+            emit bookRead(book);
+            emit progressChanged(m_done, m_total);
+            readNext();
+        });
     });
 }

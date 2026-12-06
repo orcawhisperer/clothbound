@@ -162,15 +162,12 @@ void LibraryFinder::find(const QStringList &watched) {
         QVariantList results = search(places, watched, home);
         if (m_cancelled.load(std::memory_order_acquire))
             return;
-        QMetaObject::invokeMethod(
-            this,
-            [this, generation, results = std::move(results)]() mutable {
-                if (generation != m_generation || m_cancelled.load(std::memory_order_acquire))
-                    return;
-                m_found = std::move(results);
-                m_searching = false;
-                emit changed();
-            },
-            Qt::QueuedConnection);
+        Clothbound::invokeQueued(this, [this, generation, results = std::move(results)]() mutable {
+            if (generation != m_generation || m_cancelled.load(std::memory_order_acquire))
+                return;
+            m_found = std::move(results);
+            m_searching = false;
+            emit changed();
+        });
     });
 }

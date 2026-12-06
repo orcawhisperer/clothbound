@@ -559,13 +559,10 @@ void AudioCache::decode(const QString &file, int sampleRate, QObject *context,
     QObject *target = context ? context : this;
     QPointer<QObject> guard(target);
     auto defer = [target, guard, done](const QByteArray &pcm, bool ok) {
-        QMetaObject::invokeMethod(
-            target,
-            [guard, done, pcm, ok] {
-                if (guard)
-                    done(pcm, ok);
-            },
-            Qt::QueuedConnection);
+        Clothbound::invokeQueued(target, [guard, done, pcm, ok] {
+            if (guard)
+                done(pcm, ok);
+        });
     };
     if (sampleRate <= 0 || !QFileInfo::exists(file)) {
         defer({}, false);
@@ -579,7 +576,7 @@ void AudioCache::decode(const QString &file, int sampleRate, QObject *context,
             const QByteArray bytes = wav.open(QIODevice::ReadOnly) ? wav.readAll() : QByteArray();
             QByteArray pcm;
             const bool ok = decodeWavPcm(bytes, sampleRate, pcm);
-            QMetaObject::invokeMethod(
+            Clothbound::invokeQueued(
                 this,
                 [this, file, guard, done = std::move(done), pcm = std::move(pcm), ok, clearGen]() mutable {
                     const int left = m_activeDecodeFiles.value(file) - 1;
@@ -593,16 +590,14 @@ void AudioCache::decode(const QString &file, int sampleRate, QObject *context,
                     if (guard->thread() == QThread::currentThread()) {
                         done(valid ? pcm : QByteArray(), valid);
                     } else {
-                        QMetaObject::invokeMethod(
+                        Clothbound::invokeQueued(
                             guard.data(),
                             [guard, done = std::move(done), pcm = std::move(pcm), valid] {
                                 if (guard)
                                     done(valid ? pcm : QByteArray(), valid);
-                            },
-                            Qt::QueuedConnection);
+                            });
                     }
-                },
-                Qt::QueuedConnection);
+                });
         });
         return;
     }
@@ -805,13 +800,10 @@ void AudioCache::clear() {
     const auto queuedDecodes = std::exchange(m_decodeQueue, {});
     for (const DecodeJob &job : queuedDecodes) {
         if (job.context && job.done) {
-            QMetaObject::invokeMethod(
-                job.context,
-                [guard = job.context, done = job.done] {
-                    if (guard)
-                        done({}, false);
-                },
-                Qt::QueuedConnection);
+            Clothbound::invokeQueued(job.context, [guard = job.context, done = job.done] {
+                if (guard)
+                    done({}, false);
+            });
         }
     }
     const auto decodeProcs = m_decodeProcesses;

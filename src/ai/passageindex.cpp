@@ -2,6 +2,7 @@
 
 #include "ai/aiservices.h"
 #include "ai/aiusage.h"
+#include "formats/tsanhandoff.h"
 #include "library/libraryschema.h"
 
 #include <QCoreApplication>
@@ -16,9 +17,9 @@
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QThread>
+#include <QThreadPool>
 #include <QUrl>
 #include <QUuid>
-#include <QtConcurrentRun>
 #include <QtEndian>
 #include <algorithm>
 #include <cmath>
@@ -1035,29 +1036,30 @@ void PassageIndex::loadVectorsAsync(int bookId, const QString &modelName, int ex
     }
     QPointer<PassageIndex> self(this);
     auto cache = m_cache;
-    (void)QtConcurrent::run([self, cache, dbPath, bookId, modelName, stillValid = std::move(stillValid),
-                             then = std::move(then)]() mutable {
-        const QHash<QString, QByteArray> loaded = loadFromFile(dbPath, bookId, modelName);
-        if (QCoreApplication *app = QCoreApplication::instance()) {
-            QMetaObject::invokeMethod(
-                app,
-                [self, cache, bookId, modelName, loaded, stillValid = std::move(stillValid), then = std::move(then)] {
-                    if (!self || (stillValid && !stillValid()))
-                        return;
-                    const qint64 nowVer = self->currentDataVersion();
-                    {
-                        QMutexLocker lock(&cache->mutex);
-                        cache->bookId = bookId;
-                        cache->model = modelName;
-                        cache->dataVersion = nowVer;
-                        cache->vectors = loaded;
-                        cache->loaded = true;
-                    }
-                    then(loaded);
-                },
-                Qt::QueuedConnection);
-        }
-    });
+    Clothbound::startPoolTask(
+        QThreadPool::globalInstance(),
+        [self, cache, dbPath, bookId, modelName, stillValid = std::move(stillValid), then = std::move(then)]() mutable {
+            const QHash<QString, QByteArray> loaded = loadFromFile(dbPath, bookId, modelName);
+            if (QCoreApplication *app = QCoreApplication::instance()) {
+                Clothbound::invokeQueued(
+                    app,
+                    [self, cache, bookId, modelName, loaded, stillValid = std::move(stillValid),
+                     then = std::move(then)] {
+                        if (!self || (stillValid && !stillValid()))
+                            return;
+                        const qint64 nowVer = self->currentDataVersion();
+                        {
+                            QMutexLocker lock(&cache->mutex);
+                            cache->bookId = bookId;
+                            cache->model = modelName;
+                            cache->dataVersion = nowVer;
+                            cache->vectors = loaded;
+                            cache->loaded = true;
+                        }
+                        then(loaded);
+                    });
+            }
+        });
 }
 
 int PassageIndex::indexed(int bookId) const {
@@ -1377,17 +1379,14 @@ void PassageIndex::search(int bookId, const QList<Passage> &passages, const QStr
     const int searchGen = m_searchGeneration;
     auto runWordFallback = [this, passages, query, count, done, searchGen] {
         QPointer<PassageIndex> self(this);
-        (void)QtConcurrent::run([self, passages, query, count, done, searchGen] {
+        Clothbound::startPoolTask(QThreadPool::globalInstance(), [self, passages, query, count, done, searchGen] {
             const QList<Hit> hits = byWords(passages, query, count);
             if (QCoreApplication *app = QCoreApplication::instance()) {
-                QMetaObject::invokeMethod(
-                    app,
-                    [self, hits, done, searchGen] {
-                        if (!self || searchGen != self->m_searchGeneration)
-                            return;
-                        done(hits, false);
-                    },
-                    Qt::QueuedConnection);
+                Clothbound::invokeQueued(app, [self, hits, done, searchGen] {
+                    if (!self || searchGen != self->m_searchGeneration)
+                        return;
+                    done(hits, false);
+                });
             }
         });
     };
@@ -1477,29 +1476,28 @@ void PassageIndex::search(int bookId, const QList<Passage> &passages, const QStr
                         }
                         const QList<float> asked = reply->vectors().first();
                         QPointer<PassageIndex> self(this);
-                        (void)QtConcurrent::run([self, passages, matchedVectors, asked, query, count, done, searchGen] {
-                            const PreparedQuery pq = prepareQuery(asked);
-                            QList<double> cosines;
-                            cosines.reserve(passages.size());
-                            for (const QByteArray &blob : matchedVectors) {
-                                if (!pq.valid || blob.isEmpty()) {
-                                    cosines.append(0.0);
-                                    continue;
+                        Clothbound::startPoolTask(
+                            QThreadPool::globalInstance(),
+                            [self, passages, matchedVectors, asked, query, count, done, searchGen] {
+                                const PreparedQuery pq = prepareQuery(asked);
+                                QList<double> cosines;
+                                cosines.reserve(passages.size());
+                                for (const QByteArray &blob : matchedVectors) {
+                                    if (!pq.valid || blob.isEmpty()) {
+                                        cosines.append(0.0);
+                                        continue;
+                                    }
+                                    cosines.append(scoreRawBlob(pq, blob.constData(), blob.size()));
                                 }
-                                cosines.append(scoreRawBlob(pq, blob.constData(), blob.size()));
-                            }
-                            const QList<Hit> hits = fuseHybrid(passages, cosines, query, count);
-                            if (QCoreApplication *app = QCoreApplication::instance()) {
-                                QMetaObject::invokeMethod(
-                                    app,
-                                    [self, hits, done, searchGen] {
+                                const QList<Hit> hits = fuseHybrid(passages, cosines, query, count);
+                                if (QCoreApplication *app = QCoreApplication::instance()) {
+                                    Clothbound::invokeQueued(app, [self, hits, done, searchGen] {
                                         if (!self || searchGen != self->m_searchGeneration)
                                             return;
                                         done(hits, true);
-                                    },
-                                    Qt::QueuedConnection);
-                            }
-                        });
+                                    });
+                                }
+                            });
                     });
         });
 }
@@ -2261,16 +2259,15 @@ void PassageIndex::searchLibrary(const QString &query, int count, std::function<
             done(rankLibraryInDb(db, name, asked, count, minSemanticScore, bookIds));
             return;
         }
-        (void)QtConcurrent::run([self, path, name, asked, count, done, bookIds, libGen] {
+        Clothbound::startPoolTask(QThreadPool::globalInstance(),
+                                  [self, path, name, asked, count, done, bookIds, libGen] {
             const QList<LibraryHit> hits = rankLibrary(path, name, asked, count, minSemanticScore, bookIds);
-            if (QCoreApplication *app = QCoreApplication::instance())
-                QMetaObject::invokeMethod(
-                    app,
-                    [self, hits, done, libGen] {
-                        if (self && libGen == self->m_libraryGeneration)
-                            done(hits);
-                    },
-                    Qt::QueuedConnection);
+            if (QCoreApplication *app = QCoreApplication::instance()) {
+                Clothbound::invokeQueued(app, [self, hits, done, libGen] {
+                    if (self && libGen == self->m_libraryGeneration)
+                        done(hits);
+                });
+            }
         });
     });
 }

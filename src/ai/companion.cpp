@@ -3,6 +3,7 @@
 #include "ai/aiservices.h"
 #include "ai/aiusage.h"
 #include "ai/localmodels.h"
+#include "formats/tsanhandoff.h"
 #include "reader/reader.h"
 
 #include <QCoreApplication>
@@ -13,7 +14,6 @@
 #include <QStandardPaths>
 #include <QThread>
 #include <QThreadPool>
-#include <QtConcurrentRun>
 #include <cmath>
 #include <utility>
 
@@ -879,14 +879,14 @@ void Companion::readChapters(bool wholeBook, int chapter, qint64 offset, qint64 
     auto cancel = std::make_shared<std::atomic_bool>(false);
     m_readCancel = cancel;
     QPointer<Companion> self(this);
-    QThreadPool::globalInstance()->start([self, wholeBook, path, format, chapter, offset, limit, cancel, generation, then] {
-        const QList<Chapter> chapters = wholeBook ? BookContextReader::textOfBook(path, format, limit, cancel)
-                                                  : BookContextReader::textUpTo(path, format, chapter, offset, limit, cancel);
-        if (cancel->load())
-            return;
-        QMetaObject::invokeMethod(
-            qApp,
-            [self, chapters, generation, then] {
+    Clothbound::startPoolTask(
+        QThreadPool::globalInstance(),
+        [self, wholeBook, path, format, chapter, offset, limit, cancel, generation, then] {
+            const QList<Chapter> chapters = wholeBook ? BookContextReader::textOfBook(path, format, limit, cancel)
+                                                      : BookContextReader::textUpTo(path, format, chapter, offset, limit, cancel);
+            if (cancel->load())
+                return;
+            Clothbound::invokeQueued(qApp, [self, chapters, generation, then] {
                 if (!self || self->m_generation != generation)
                     return;
                 QList<Chapter> titled = chapters;
@@ -894,9 +894,8 @@ void Companion::readChapters(bool wholeBook, int chapter, qint64 offset, qint64 
                     if (ch.title.isEmpty())
                         ch.title = self->m_reader->titleOfChapter(ch.index);
                 then(titled);
-            },
-            Qt::QueuedConnection);
-    });
+            });
+        });
 }
 
 void Companion::readSoFar(int chapter, qint64 offset, qint64 limit, std::function<void(const QList<Chapter> &)> then) {
@@ -1315,21 +1314,20 @@ void Companion::sendSnipRequest(const QByteArray &pngBytes, const QString &actio
     auto cancel = std::make_shared<std::atomic_bool>(false);
     m_readCancel = cancel;
     QPointer<Companion> self(this);
-    QThreadPool::globalInstance()->start([self, path, format, safePage, ctxClamp, cancel, generation, dispatch] {
-        const QString ctx = BookContextReader::readPageContext(path, format, safePage, ctxClamp, cancel);
-        if (cancel->load())
-            return;
-        if (QCoreApplication *app = QCoreApplication::instance()) {
-            QMetaObject::invokeMethod(
-                app,
-                [self, ctx, generation, dispatch] {
+    Clothbound::startPoolTask(
+        QThreadPool::globalInstance(),
+        [self, path, format, safePage, ctxClamp, cancel, generation, dispatch] {
+            const QString ctx = BookContextReader::readPageContext(path, format, safePage, ctxClamp, cancel);
+            if (cancel->load())
+                return;
+            if (QCoreApplication *app = QCoreApplication::instance()) {
+                Clothbound::invokeQueued(app, [self, ctx, generation, dispatch] {
                     if (!self || self->m_generation != generation)
                         return;
                     dispatch(ctx);
-                },
-                Qt::QueuedConnection);
-        }
-    });
+                });
+            }
+        });
 }
 
 void Companion::newConversation() {
@@ -1452,12 +1450,13 @@ void Companion::ask(const QString &question) {
                     m_asyncPostProcessing = true;
                     const QString answerCopy = m_answer;
                     QPointer<Companion> self(this);
-                    (void)QtConcurrent::run(
+                    Clothbound::startPoolTask(
+                        QThreadPool::globalInstance(),
                         [self, bookId, format, chapters, answerCopy, turnChapter, turnOffset, generation] {
                             const QList<Citation> finalSources =
                                 BookContextReader::citationsForAnswer(chapters, format, answerCopy, 3);
                             if (QCoreApplication *app = QCoreApplication::instance()) {
-                                QMetaObject::invokeMethod(
+                                Clothbound::invokeQueued(
                                     app,
                                     [self, bookId, finalSources, turnChapter, turnOffset, generation] {
                                         if (!self || self->m_generation != generation)
@@ -1465,8 +1464,7 @@ void Companion::ask(const QString &question) {
                                         self->m_asyncPostProcessing = false;
                                         self->commitAssistantTurn(bookId, finalSources, turnChapter, turnOffset);
                                         self->finishRunSuccess();
-                                    },
-                                    Qt::QueuedConnection);
+                                    });
                             }
                         });
                 });
@@ -1482,21 +1480,19 @@ void Companion::ask(const QString &question) {
                 }
             }
             QPointer<Companion> self(this);
-            (void)QtConcurrent::run([self, send, chapters, asked, fallbackQuery, format, wholeBook, currentChapter,
-                                     generation] {
-                const auto built = BookContextReader::buildCloudAskContext(chapters, asked, fallbackQuery, format,
-                                                                           wholeBook, currentChapter, cloudLimit);
-                if (QCoreApplication *app = QCoreApplication::instance()) {
-                    QMetaObject::invokeMethod(
-                        app,
-                        [self, send, built, generation] {
+            Clothbound::startPoolTask(
+                QThreadPool::globalInstance(),
+                [self, send, chapters, asked, fallbackQuery, format, wholeBook, currentChapter, generation] {
+                    const auto built = BookContextReader::buildCloudAskContext(chapters, asked, fallbackQuery, format,
+                                                                               wholeBook, currentChapter, cloudLimit);
+                    if (QCoreApplication *app = QCoreApplication::instance()) {
+                        Clothbound::invokeQueued(app, [self, send, built, generation] {
                             if (!self || self->m_generation != generation)
                                 return;
                             send(built.context, built.how, built.sources);
-                        },
-                        Qt::QueuedConnection);
-                }
-            });
+                        });
+                    }
+                });
             return;
         }
         // On this computer: split chapters into passages off the GUI thread, then find the
@@ -1504,21 +1500,22 @@ void Companion::ask(const QString &question) {
         QPointer<Companion> self(this);
         auto cancel = std::make_shared<std::atomic_bool>(false);
         m_readCancel = cancel;
-        (void)QtConcurrent::run([self, send, bookId, chapters, asked, format, wholeBook, currentChapter, cancel,
-                                 generation] {
-            QList<PassageIndex::Passage> passages;
-            for (const Chapter &chapter : chapters) {
+        Clothbound::startPoolTask(
+            QThreadPool::globalInstance(),
+            [self, send, bookId, chapters, asked, format, wholeBook, currentChapter, cancel, generation] {
+                QList<PassageIndex::Passage> passages;
+                for (const Chapter &chapter : chapters) {
+                    if (cancel->load())
+                        return;
+                    passages += PassageIndex::split(chapter.index, chapter.text);
+                }
                 if (cancel->load())
                     return;
-                passages += PassageIndex::split(chapter.index, chapter.text);
-            }
-            if (cancel->load())
-                return;
-            if (QCoreApplication *app = QCoreApplication::instance()) {
-                QMetaObject::invokeMethod(
-                    app,
-                    [self, send, bookId, chapters, passages = std::move(passages), asked, format, wholeBook,
-                     currentChapter, generation] {
+                if (QCoreApplication *app = QCoreApplication::instance()) {
+                    Clothbound::invokeQueued(
+                        app,
+                        [self, send, bookId, chapters, passages = std::move(passages), asked, format, wholeBook,
+                         currentChapter, generation] {
                         if (!self || self->m_generation != generation)
                             return;
                         const auto answer = [self, send, chapters, format, wholeBook, currentChapter,
@@ -1549,8 +1546,7 @@ void Companion::ask(const QString &question) {
                             return;
                         }
                         self->m_index.search(bookId, passages, asked, 8, answer);
-                    },
-                    Qt::QueuedConnection);
+                    });
             }
         });
     };
@@ -1600,14 +1596,16 @@ void Companion::askShelf(const QString &asked) {
             return;
         self->setStatus(tr("Reading matching passages…"));
 
-        (void)QtConcurrent::run([self, asked, bookId, shelfBooks, libHits, shelfName, cancel, generation] {
-            const auto resolved = BookContextReader::resolveShelfContext(shelfBooks, libHits, asked, cancel);
-            if (cancel->load())
-                return;
-            if (QCoreApplication *app = QCoreApplication::instance()) {
-                QMetaObject::invokeMethod(
-                    app,
-                    [self, bookId, resolved, shelfName, generation] {
+        Clothbound::startPoolTask(
+            QThreadPool::globalInstance(),
+            [self, asked, bookId, shelfBooks, libHits, shelfName, cancel, generation] {
+                const auto resolved = BookContextReader::resolveShelfContext(shelfBooks, libHits, asked, cancel);
+                if (cancel->load())
+                    return;
+                if (QCoreApplication *app = QCoreApplication::instance()) {
+                    Clothbound::invokeQueued(
+                        app,
+                        [self, bookId, resolved, shelfName, generation] {
                         if (!self || self->m_generation != generation)
                             return;
                         if (resolved.context.trimmed().isEmpty()) {
@@ -1651,8 +1649,7 @@ void Companion::askShelf(const QString &asked) {
                             }
                             self->commitAssistantTurn(bookId, self->m_currentSources, -1, -1);
                         });
-                    },
-                    Qt::QueuedConnection);
+                    });
             }
         });
     };
@@ -1878,39 +1875,39 @@ void Companion::runWhosWho(bool forceRefresh) {
                 const bool whereLocalSnap = m_whereLocal;
                 const QString modeSnap = m_readingMode;
                 QPointer<Companion> self(this);
-                (void)QtConcurrent::run([self, bookId, chapter, pageEnd, pageStart, cacheChapter, cacheOffset, isStudy,
-                                         wholeStudy, format, chapters, key, entriesArr, whereSnap, whereLocalSnap,
-                                         modeSnap, generation] {
-                    const QVariantList people =
-                        BookContextReader::parseWhosWhoEntries(entriesArr, chapters, format, isStudy);
-                    if (QCoreApplication *app = QCoreApplication::instance()) {
-                        QMetaObject::invokeMethod(
-                            app,
-                            [self, bookId, chapter, pageEnd, pageStart, cacheChapter, cacheOffset, wholeStudy, key,
-                             people, whereSnap, whereLocalSnap, modeSnap, generation] {
-                                if (!self || self->m_generation != generation)
-                                    return;
-                                self->m_asyncPostProcessing = false;
-                                if (!wholeStudy && self->isAheadOfReader(chapter, pageEnd)) {
+                Clothbound::startPoolTask(
+                    QThreadPool::globalInstance(),
+                    [self, bookId, chapter, pageEnd, pageStart, cacheChapter, cacheOffset, isStudy, wholeStudy, format,
+                     chapters, key, entriesArr, whereSnap, whereLocalSnap, modeSnap, generation] {
+                        const QVariantList people =
+                            BookContextReader::parseWhosWhoEntries(entriesArr, chapters, format, isStudy);
+                        if (QCoreApplication *app = QCoreApplication::instance()) {
+                            Clothbound::invokeQueued(
+                                app,
+                                [self, bookId, chapter, pageEnd, pageStart, cacheChapter, cacheOffset, wholeStudy, key,
+                                 people, whereSnap, whereLocalSnap, modeSnap, generation] {
+                                    if (!self || self->m_generation != generation)
+                                        return;
+                                    self->m_asyncPostProcessing = false;
+                                    if (!wholeStudy && self->isAheadOfReader(chapter, pageEnd)) {
+                                        self->finishRunSuccess();
+                                        return;
+                                    }
+                                    self->m_people = people;
+                                    self->m_peopleLoaded = true;
+                                    self->m_peopleChapter = cacheChapter;
+                                    self->m_peopleOffset = cacheOffset;
+                                    self->m_peopleKey = key;
+                                    self->m_peopleWhere = whereSnap;
+                                    self->m_peopleWhereLocal = whereLocalSnap;
+                                    self->m_answer.clear();
+                                    self->m_store.saveWhosWhoSnapshot(bookId, modeSnap, cacheChapter, cacheOffset,
+                                                                      wholeStudy ? 0 : pageStart, whereSnap,
+                                                                      whereLocalSnap, self->m_people);
                                     self->finishRunSuccess();
-                                    return;
-                                }
-                                self->m_people = people;
-                                self->m_peopleLoaded = true;
-                                self->m_peopleChapter = cacheChapter;
-                                self->m_peopleOffset = cacheOffset;
-                                self->m_peopleKey = key;
-                                self->m_peopleWhere = whereSnap;
-                                self->m_peopleWhereLocal = whereLocalSnap;
-                                self->m_answer.clear();
-                                self->m_store.saveWhosWhoSnapshot(bookId, modeSnap, cacheChapter, cacheOffset,
-                                                                  wholeStudy ? 0 : pageStart, whereSnap, whereLocalSnap,
-                                                                  self->m_people);
-                                self->finishRunSuccess();
-                            },
-                            Qt::QueuedConnection);
-                    }
-                });
+                                });
+                        }
+                    });
             });
     };
 

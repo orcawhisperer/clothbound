@@ -189,18 +189,15 @@ void SystemCheck::refresh(bool force) {
         const Machine found = inspect();
         if (cancelled->load(std::memory_order_acquire))
             return;
-        QMetaObject::invokeMethod(
-            this,
-            [this, found, cancelled] {
-                if (cancelled->load(std::memory_order_acquire))
-                    return;
-                m_machine = found;
-                m_inspected = true;
-                m_inspecting = false;
-                rebuildSummary();
-                emit changed();
-            },
-            Qt::QueuedConnection);
+        Clothbound::invokeQueued(this, [this, found, cancelled] {
+            if (cancelled->load(std::memory_order_acquire))
+                return;
+            m_machine = found;
+            m_inspected = true;
+            m_inspecting = false;
+            rebuildSummary();
+            emit changed();
+        });
     });
 }
 
@@ -398,17 +395,14 @@ void SystemCheck::run() {
         const Machine found = inspect();
         if (cancelled->load(std::memory_order_acquire))
             return;
-        QMetaObject::invokeMethod(
-            this,
-            [this, found, generation, cancelled] {
-                if (cancelled->load(std::memory_order_acquire) || generation != m_generation)
-                    return;
-                m_machine = found;
-                m_inspected = true;
-                emit changed();
-                startBenchmark(generation);
-            },
-            Qt::QueuedConnection);
+        Clothbound::invokeQueued(this, [this, found, generation, cancelled] {
+            if (cancelled->load(std::memory_order_acquire) || generation != m_generation)
+                return;
+            m_machine = found;
+            m_inspected = true;
+            emit changed();
+            startBenchmark(generation);
+        });
     });
 }
 

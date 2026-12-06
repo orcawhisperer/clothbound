@@ -149,12 +149,12 @@ public:
         Clothbound::acquirePoolRunnable(this);
         Q_ASSERT(!QCoreApplication::instance() || QThread::currentThread() != QCoreApplication::instance()->thread());
         if (m_cancelled.load(std::memory_order_relaxed) || (!m_isInline && !m_book)) {
-            emit finished();
+            Clothbound::invokeQueued(this, &QQuickImageResponse::finished);
             return;
         }
         if (const QImage hit = ReaderImageProvider::cached(m_cacheKey); !hit.isNull()) {
             m_image = hit;
-            emit finished();
+            Clothbound::invokeQueued(this, &QQuickImageResponse::finished);
             return;
         }
         QImage decoded = m_isInline
@@ -165,7 +165,7 @@ public:
             ReaderImageProvider::storeCached(m_token, m_cacheKey, decoded);
             m_image = std::move(decoded);
         }
-        emit finished();
+        Clothbound::invokeQueued(this, &QQuickImageResponse::finished);
     }
 
 private:

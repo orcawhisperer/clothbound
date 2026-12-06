@@ -2,6 +2,7 @@
 
 #include "ai/aiservices.h"
 #include "ai/bookcontextreader.h"
+#include "formats/tsanhandoff.h"
 #include "reader/reader.h"
 
 #include <QBuffer>
@@ -296,14 +297,16 @@ void Illustrator::illustrate(const QString &text, int chapter, qint64 end) {
     auto cancel = std::make_shared<std::atomic_bool>(false);
     m_readCancel = cancel;
     QPointer<Illustrator> self(this);
-    QThreadPool::globalInstance()->start([self, path, format, chapter, upTo, text, title, author, styleId, cancel, generation] {
-        const QList<BookContextReader::Chapter> chapters =
-            BookContextReader::textUpTo(path, format, chapter, upTo, 16000, cancel);
-        if (cancel->load())
-            return;
-        QMetaObject::invokeMethod(
-            qApp,
-            [self, chapters, chapter, upTo, text, title, author, styleId, generation] {
+    Clothbound::startPoolTask(
+        QThreadPool::globalInstance(),
+        [self, path, format, chapter, upTo, text, title, author, styleId, cancel, generation] {
+            const QList<BookContextReader::Chapter> chapters =
+                BookContextReader::textUpTo(path, format, chapter, upTo, 16000, cancel);
+            if (cancel->load())
+                return;
+            Clothbound::invokeQueued(
+                qApp,
+                [self, chapters, chapter, upTo, text, title, author, styleId, generation] {
                 if (!self || generation != self->m_generation)
                     return;
                 Ai::Provider *writerProvider = self->m_ai->textProviderFor(QStringLiteral("illustrate"));
@@ -370,8 +373,7 @@ void Illustrator::illustrate(const QString &text, int chapter, qint64 end) {
                                 prompt += QStringLiteral(" ") + guidance;
                             self->draw(prompt, result.value("caption").toString().trimmed(), chapter, upTo, styleId, selectedText);
                         });
-            },
-            Qt::QueuedConnection);
+            });
     });
 }
 
