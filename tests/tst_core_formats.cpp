@@ -22,6 +22,7 @@
 #include "formats/htmltokenizer.h"
 #include "formats/pdfbook.h"
 #include "formats/pdfpages.h"
+#include "formats/tsanhandoff.h"
 #include "formats/ziparchive.h"
 #include "library/library.h"
 #include "library/libraryindex.h"
@@ -58,6 +59,7 @@
 #include <QSet>
 #include <QSqlDatabase>
 #include <QSqlQuery>
+#include <future>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QUrlQuery>
@@ -3279,18 +3281,30 @@ void ClothboundTests::fixCorePdfPagesReleaseAndSystemCheckNullGuard() {
         QCOMPARE(pages.m_pool.maxThreadCount(), 1);
         QCOMPARE(pages.m_pool.expiryTimeout(), -1);
 
+        auto inspectWorker = [&pages]() {
+            auto prom = std::make_shared<std::promise<std::pair<bool, QString>>>();
+            auto fut = prom->get_future();
+            auto worker = pages.m_worker;
+            Clothbound::startPoolTask(&pages.m_pool, [worker, prom] {
+                prom->set_value({worker && worker->book != nullptr, worker ? worker->token : QString()});
+            });
+            return fut.get();
+        };
+
         std::unique_ptr<QQuickImageResponse> resp(
             pages.requestImageResponse(tok + QStringLiteral("/0?bg=%23ffffff&fg=%23000000"), QSize(180, 240)));
         QSignalSpy finishedSpy(resp.get(), &QQuickImageResponse::finished);
         QTRY_COMPARE_WITH_TIMEOUT(finishedSpy.count(), 1, 8000);
-        QVERIFY(pages.m_worker->book != nullptr);
-        QCOMPARE(pages.m_worker->token, tok);
+        const auto afterRender = inspectWorker();
+        QVERIFY(afterRender.first);
+        QCOMPARE(afterRender.second, tok);
 
         // remove() must asynchronously release worker's QPdfDocument on its affine thread.
         PdfPages::remove(tok);
         QVERIFY(pages.m_pool.waitForDone(5000));
-        QVERIFY(pages.m_worker->book == nullptr);
-        QVERIFY(pages.m_worker->token.isEmpty());
+        const auto afterRemove = inspectWorker();
+        QVERIFY(!afterRemove.first);
+        QVERIFY(afterRemove.second.isEmpty());
     }
 
     // SystemCheck must handle null m_ai cleanly without dereferencing.

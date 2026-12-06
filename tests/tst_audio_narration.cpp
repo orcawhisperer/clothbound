@@ -951,6 +951,7 @@ void ClothboundTests::voicesAreKeptForADay() {
 
 void ClothboundTests::voicesCastADesignedNarrator() {
     VoiceRig rig;
+    rig.catalog->m_player->setHeadless(true);
     auto castingReply = [this](const QString &name) {
         QJsonObject reply = QJsonDocument::fromJson(fixture("text-unary.json")).object();
         QJsonArray steps = reply["steps"].toArray();
@@ -979,6 +980,11 @@ void ClothboundTests::voicesCastADesignedNarrator() {
     QVERIFY(QJsonDocument(asked).toJson().contains("It was a dark and stormy night."));
     QVERIFY(QJsonDocument(asked).toJson().contains("\"female\""));
 
+    QStringList seenPreviewIds;
+    QObject::connect(rig.catalog.get(), &VoiceCatalog::previewChanged, rig.catalog.get(), [&] {
+        if (!rig.catalog->previewing().isEmpty())
+            seenPreviewIds.append(rig.catalog->previewing());
+    });
     rig.catalog->design(rig.catalog->proposal());
     QCOMPARE(rig.catalog->casting(), QString("designing"));
     QTRY_COMPARE(rig.catalog->casting(), QString("designed"));
@@ -993,7 +999,8 @@ void ClothboundTests::voicesCastADesignedNarrator() {
     QVERIFY(remembered.exec("SELECT name, description FROM designed_voices"));
     QVERIFY(remembered.next());
     QCOMPARE(remembered.value(0).toString(), QString("Victorian Gentleman"));
-    // Its sample plays at once.
+    // Its sample plays at once (headless SpeechPlayer ensures deterministic playback in CI containers).
+    QVERIFY(seenPreviewIds.contains(QString("voice_jtlkz7mcspcr")));
     QCOMPARE(rig.catalog->previewing(), QString("voice_jtlkz7mcspcr"));
 
     // Another idea differs from the ones already offered.

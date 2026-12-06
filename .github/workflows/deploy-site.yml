@@ -50,4 +50,4 @@ jobs:
 
       - name: Validate Cloudflare deploy (dry run)
         working-directory: site
-        run: npx cf deploy dist --dry-run
+        run: npx cf deploy --prebuilt --dry-run

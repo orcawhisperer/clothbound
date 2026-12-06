@@ -118,25 +118,25 @@ public:
         if (m_worker)
             assertWorkerAffinity(m_worker.get());
         if (m_cancelled.load(std::memory_order_relaxed)) {
-            emit finished();
+            Clothbound::invokeQueued(this, &QQuickImageResponse::finished);
             return;
         }
         if (m_tile.active) {
             if (const QImage hit = PdfPages::cachedTile(m_cacheKey); !hit.isNull()) {
                 m_image = hit;
-                emit finished();
+                Clothbound::invokeQueued(this, &QQuickImageResponse::finished);
                 return;
             }
         } else if (const QImage hit = PdfPages::cached(m_cacheKey); !hit.isNull()) {
             m_image = hit;
-            emit finished();
+            Clothbound::invokeQueued(this, &QQuickImageResponse::finished);
             return;
         }
         const QString path = PdfPages::pathFor(m_token);
         if (path.isEmpty()) {
             if (m_worker && m_worker->token == m_token)
                 resetWorkerBook(m_worker.get());
-            emit finished();
+            Clothbound::invokeQueued(this, &QQuickImageResponse::finished);
             return;
         }
         if (m_tile.active) {
@@ -152,7 +152,7 @@ public:
                     m_image = std::move(rendered);
                 }
             }
-            emit finished();
+            Clothbound::invokeQueued(this, &QQuickImageResponse::finished);
             return;
         }
         const QString rawKey = PdfPages::makeRawKey(m_token, m_page, m_size);
@@ -181,7 +181,7 @@ public:
                 m_image = std::move(rendered);
             }
         }
-        emit finished();
+        Clothbound::invokeQueued(this, &QQuickImageResponse::finished);
     }
 
 private:
