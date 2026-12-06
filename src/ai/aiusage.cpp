@@ -45,6 +45,13 @@ const QList<AiUsageLedger::Price> &AiUsageLedger::prices() {
         {"claude-3.5-haiku", QDate(2025, 1, 1), 0.80, 4.00, 0.08},
         {"claude-opus-4", QDate(2025, 1, 1), 15.00, 75.00, 1.50},
         {"claude-opus-4-1", QDate(2025, 1, 1), 15.00, 75.00, 1.50},
+
+        // ElevenLabs character-based TTS & Voice Design pricing (USD per 1M characters)
+        {"eleven_multilingual_v2", QDate(2025, 1, 1), 220.00, 0.0, 0.0},
+        {"eleven_v3", QDate(2025, 1, 1), 220.00, 0.0, 0.0},
+        {"eleven_flash_v2_5", QDate(2025, 1, 1), 110.00, 0.0, 0.0},
+        {"eleven_multilingual_ttv_v2", QDate(2025, 1, 1), 220.00, 0.0, 0.0},
+        {"eleven_ttv_v3", QDate(2025, 1, 1), 220.00, 0.0, 0.0},
     };
     return table;
 }
@@ -78,6 +85,8 @@ bool isKnownCloudModelId(const QString &normalized) {
         QLatin1String("tts-"),
         // Anthropic
         QLatin1String("claude-"),
+        // ElevenLabs
+        QLatin1String("eleven_"),
         // OpenRouter vendor slugs
         QLatin1String("openai/"),
         QLatin1String("anthropic/"),
@@ -103,6 +112,9 @@ bool isKnownCloudModelId(const QString &normalized) {
 }
 
 AiUsageLedger::Price conservativeCloudFallback(const QString &normalized) {
+    if (normalized.startsWith(QLatin1String("eleven_"))) {
+        return {"cloud-elevenlabs-fallback", QDate(2025, 1, 1), 220.00, 0.0, 0.0};
+    }
     if (normalized.contains(QLatin1String("image")) || normalized.contains(QLatin1String("nano-banana")) ||
         normalized.startsWith(QLatin1String("imagen-"))) {
         return {"cloud-image-fallback", QDate(2026, 1, 1), 1.50, 30.00, 0.0};
@@ -202,9 +214,15 @@ double AiUsageLedger::costForProvider(const QString &provider, const QString &mo
 
 double AiUsageLedger::listeningCost(const QString &model, double minutes, const QDate &day, bool flex) {
     Ai::Usage usage;
-    usage.outputTokens = qint64(minutes * 60 * 25);
-    // About 4 characters a token and 900 characters a minute of narration.
-    usage.inputTokens = qint64(minutes * 900 / 4);
+    if (normalizeModelName(model).startsWith(QLatin1String("eleven_"))) {
+        // ElevenLabs bills per character (~900 characters per minute of narration).
+        usage.inputTokens = qint64(minutes * 900.0);
+        usage.outputTokens = 0;
+    } else {
+        usage.outputTokens = qint64(minutes * 60 * 25);
+        // About 4 characters a token and 900 characters a minute of narration.
+        usage.inputTokens = qint64(minutes * 900 / 4);
+    }
     return cost(model, usage, day, flex);
 }
 

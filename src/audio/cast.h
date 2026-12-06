@@ -138,8 +138,8 @@ private:
     // chapter → paragraph → who
     QHash<int, QMap<int, Line>> m_lines;
     QSet<int> m_countedChapters;
-    // voice family ("kokoro" / "gemini") → speaker → voice, kept separately so
-    // switching to offline Kokoro never leaks a paid cloud voice.
+    // voice family ("kokoro" / "openai" / "elevenlabs" / "gemini") → speaker → voice,
+    // kept separately so switching families never leaks another provider's voice.
     QHash<QString, QMap<QString, QString>> m_familyVoices;
     QMap<QString, QString> m_genders;
     QMap<QString, int> m_counts;

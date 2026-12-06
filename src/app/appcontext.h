@@ -16,6 +16,7 @@ class BookSearch;
 class Cast;
 class Companion;
 class Download;
+class ElevenLabsProvider;
 class GeminiProvider;
 class Illustrator;
 class Instance;
@@ -197,6 +198,7 @@ private:
     std::unique_ptr<OpenAiCompatProvider> m_openai;
     std::unique_ptr<OpenAiCompatProvider> m_openrouter;
     std::unique_ptr<AnthropicProvider> m_anthropic;
+    std::unique_ptr<ElevenLabsProvider> m_elevenlabs;
     std::unique_ptr<LocalModels> m_localModels;
     std::unique_ptr<VoicePacks> m_voicePacks;
     std::unique_ptr<LocalSpeech> m_localSpeech;

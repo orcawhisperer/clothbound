@@ -85,6 +85,8 @@ private:
     struct Job {
         QString key;
         QString text;
+        QString previousText;
+        QString nextText;
         QStringList sentences;
         QString style;
         QString voice;

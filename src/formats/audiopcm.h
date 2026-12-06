@@ -35,4 +35,39 @@ QVector<float> resample(const QVector<float> &samples, int fromRate, int toRate)
 // Convenience pipeline: PCM16 -> float -> resample -> PCM16.
 QByteArray resamplePcm16(const QByteArray &pcm, int fromRate, int toRate);
 
+// Maintains 2-byte (16-bit mono PCM) sample alignment across arbitrary chunked
+// TCP/HTTP reads without extra allocations on already-aligned chunks.
+class PcmStreamAligner {
+public:
+    // Appends raw bytes and returns the largest even-byte slice ready for 16-bit PCM playback.
+    QByteArray feed(const QByteArray &chunk) {
+        if (chunk.isEmpty())
+            return {};
+        QByteArray out;
+        if (m_hasCarry) {
+            out.reserve(chunk.size() + 1);
+            out.append(m_carry);
+            out.append(chunk);
+            m_hasCarry = false;
+        } else {
+            out = chunk;
+        }
+        if ((out.size() & 1) != 0) {
+            m_carry = out.back();
+            m_hasCarry = true;
+            out.chop(1);
+        }
+        return out;
+    }
+
+    void reset() {
+        m_hasCarry = false;
+        m_carry = 0;
+    }
+
+private:
+    bool m_hasCarry = false;
+    char m_carry = 0;
+};
+
 }  // namespace AudioPcm

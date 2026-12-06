@@ -272,4 +272,9 @@ private slots:
     void w6CmakeAotExternalizedI18nAndWebEngineFreeMcp();
     void speechPlayerLiveResetAndReentrancySafety();
     void uxPolishSleepIconSmoothDockTopEdgeAndLibraryMiniPlayer();
+    void elevenLabsKeyCheckAndScopedFallback();
+    void elevenLabsStreamingPcmAlignmentAndContinuity();
+    void elevenLabsVoiceDesignAndForget();
+    void openAiAll13VoicesPcmStreamingAndPersonaDesigner();
+    void decoupledTextVoiceRoutingCatalogAndFourFamilyCast();
 };

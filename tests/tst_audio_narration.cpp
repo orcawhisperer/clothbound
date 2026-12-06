@@ -1,9 +1,12 @@
 #include "clothbound_tests.h"
 
 #include "ai/aiservices.h"
+#include "ai/anthropicprovider.h"
+#include "ai/elevenlabsprovider.h"
 #include "ai/gemini.h"
 #include "ai/keystore.h"
 #include "ai/localmodels.h"
+#include "ai/openaicompatprovider.h"
 #include "audio/audiobook.h"
 #include "audio/audiocache.h"
 #include "audio/cast.h"
@@ -43,6 +46,7 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSet>
+#include <QSettings>
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QTemporaryDir>
@@ -4240,4 +4244,290 @@ void ClothboundTests::speechPlayerLiveResetAndReentrancySafety() {
     player.pause();
     player.clear();
     QCoreApplication::processEvents();
+}
+
+void ClothboundTests::decoupledTextVoiceRoutingCatalogAndFourFamilyCast() {
+    qputenv("CLOTHBOUND_MUTE", "1");
+    const QByteArray origGem = qgetenv("GEMINI_API_KEY");
+    const QByteArray origOai = qgetenv("OPENAI_API_KEY");
+    const QByteArray origAnt = qgetenv("ANTHROPIC_API_KEY");
+    const QByteArray origOr = qgetenv("OPENROUTER_API_KEY");
+    const QByteArray origEl = qgetenv("ELEVENLABS_API_KEY");
+    const QString settingsPath =
+        QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) + QStringLiteral("/settings.ini");
+    auto cleanup = qScopeGuard([&] {
+        auto restoreVar = [](const char *name, const QByteArray &val) {
+            if (val.isEmpty())
+                qunsetenv(name);
+            else
+                qputenv(name, val);
+        };
+        restoreVar("GEMINI_API_KEY", origGem);
+        restoreVar("OPENAI_API_KEY", origOai);
+        restoreVar("ANTHROPIC_API_KEY", origAnt);
+        restoreVar("OPENROUTER_API_KEY", origOr);
+        restoreVar("ELEVENLABS_API_KEY", origEl);
+        QSettings(settingsPath, QSettings::IniFormat).remove(QStringLiteral("ai"));
+        QSettings(settingsPath, QSettings::IniFormat).remove(QStringLiteral("listen"));
+    });
+    qunsetenv("GEMINI_API_KEY");
+    qunsetenv("OPENAI_API_KEY");
+    qunsetenv("ANTHROPIC_API_KEY");
+    qunsetenv("OPENROUTER_API_KEY");
+    qunsetenv("ELEVENLABS_API_KEY");
+    QSettings(settingsPath, QSettings::IniFormat).remove(QStringLiteral("ai"));
+    QSettings(settingsPath, QSettings::IniFormat).remove(QStringLiteral("listen"));
+
+    QTemporaryDir dir;
+    const QString epubPath = dir.filePath(QStringLiteral("decoupled.epub"));
+    QVERIFY(TestBooks::write(epubPath, TestBooks::epub2(png(20, 30))));
+    Library library(dir.filePath(QStringLiteral("data")), dir.filePath(QStringLiteral("cache")));
+    QVERIFY(library.open());
+    const int bookId = library.addBookFile(epubPath);
+    QVERIFY(bookId > 0);
+    BookScheme scheme;
+    Reader reader(&library, &scheme);
+    QVERIFY(reader.openBook(bookId));
+
+    FakeServer gemSrv, oaiSrv, antSrv, orSrv, elSrv;
+    GeminiProvider gemini(nullptr, gemSrv.endpoint());
+    OpenAiCompatProvider openai(OpenAiCompatProvider::Preset::OpenAi, nullptr,
+                                QUrl(oaiSrv.origin() + QStringLiteral("/v1")));
+    AnthropicProvider anthropic(nullptr, QUrl(antSrv.origin() + QStringLiteral("/v1")));
+    OpenAiCompatProvider openrouter(OpenAiCompatProvider::Preset::OpenRouter, nullptr,
+                                    QUrl(orSrv.origin() + QStringLiteral("/v1")));
+    ElevenLabsProvider elevenlabs(nullptr, QUrl(elSrv.origin() + QStringLiteral("/v1")));
+
+    MemoryKeyStore keys;
+    keys.save(QStringLiteral("anthropic"), QStringLiteral("sk-ant-decoupled"));
+    keys.save(QStringLiteral("elevenlabs"), QStringLiteral("el-decoupled-key"));
+    keys.save(QStringLiteral("openai"), QStringLiteral("sk-oai-decoupled"));
+
+    AiServices services(&gemini, &keys, library.database().connectionName());
+    services.registerCloudProvider(QStringLiteral("openai"), &openai);
+    services.registerCloudProvider(QStringLiteral("anthropic"), &anthropic);
+    services.registerCloudProvider(QStringLiteral("openrouter"), &openrouter);
+    services.registerCloudProvider(QStringLiteral("elevenlabs"), &elevenlabs);
+
+    // 1. cloudProviders() lists ONLY the 4 Text AI providers (excludes ElevenLabs);
+    //    cloudVoiceProviders() lists the 3 Cloud Voice providers with full metadata.
+    const QVariantList textProviders = services.cloudProviders();
+    QCOMPARE(textProviders.size(), 4);
+    for (const QVariant &v : textProviders)
+        QVERIFY(v.toMap().value(QStringLiteral("id")).toString() != QLatin1String("elevenlabs"));
+
+    const QVariantList voiceProviders = services.cloudVoiceProviders();
+    QCOMPARE(voiceProviders.size(), 3);
+    QMap<QString, QVariantMap> vpById;
+    for (const QVariant &v : voiceProviders)
+        vpById.insert(v.toMap().value(QStringLiteral("id")).toString(), v.toMap());
+    QVERIFY(vpById.contains(QStringLiteral("openai")));
+    QVERIFY(vpById.contains(QStringLiteral("elevenlabs")));
+    QVERIFY(vpById.contains(QStringLiteral("gemini")));
+    QVERIFY(vpById[QStringLiteral("elevenlabs")].value(QStringLiteral("supportsDesigner")).toBool());
+    QVERIFY(vpById[QStringLiteral("elevenlabs")].value(QStringLiteral("supportsEconomy")).toBool());
+    QCOMPARE(vpById[QStringLiteral("elevenlabs")].value(QStringLiteral("envVar")).toString(),
+             QStringLiteral("ELEVENLABS_API_KEY"));
+    QVERIFY(vpById[QStringLiteral("openai")].value(QStringLiteral("supportsDesigner")).toBool());
+    QVERIFY(!vpById[QStringLiteral("openai")].value(QStringLiteral("supportsEconomy")).toBool());
+    QVERIFY(vpById[QStringLiteral("gemini")].value(QStringLiteral("supportsEconomy")).toBool());
+
+    // 2. Decoupled routing: Anthropic Text AI + ElevenLabs & OpenAI Voices simultaneously!
+    services.setCloudProvider(QStringLiteral("anthropic"));
+    services.setCloudVoiceProvider(QStringLiteral("elevenlabs"));
+    QCOMPARE(services.cloudProvider(), QStringLiteral("anthropic"));
+    QCOMPARE(services.cloudVoiceProvider(), QStringLiteral("elevenlabs"));
+    QVERIFY(services.text() == &anthropic);
+    QVERIFY(!services.canSpeak());  // Active Text AI (Anthropic) has no speech()
+    QVERIFY(services.hasAnyCloudSpeechKey());
+    QVERIFY(services.canSpeakWithProvider(QStringLiteral("elevenlabs")));
+    QVERIFY(services.canSpeakWithProvider(QStringLiteral("openai")));
+    QVERIFY(!services.canSpeakWithProvider(QStringLiteral("gemini")));
+    QVERIFY(services.canDesignVoicesFor(QStringLiteral("elevenlabs")));
+    QVERIFY(services.canDesignVoicesFor(QStringLiteral("openai")));
+    QVERIFY(!services.canDesignVoicesFor(QStringLiteral("gemini")));
+
+    QCOMPARE(services.providerFor(QStringLiteral("elevenlabs:v1")), static_cast<Ai::Provider *>(&elevenlabs));
+    QCOMPARE(services.speechFor(QStringLiteral("elevenlabs:v1")), static_cast<Ai::SpeechSynthesizer *>(&elevenlabs));
+    QCOMPARE(services.providerFor(QStringLiteral("openai:marin")), static_cast<Ai::Provider *>(&openai));
+    QCOMPARE(services.speechFor(QStringLiteral("openai:marin")), static_cast<Ai::SpeechSynthesizer *>(&openai));
+    QCOMPARE(services.providerFor(QStringLiteral("alloy")), static_cast<Ai::Provider *>(&openai));
+    QCOMPARE(services.providerFor(QStringLiteral("sulafat")), static_cast<Ai::Provider *>(&gemini));
+    QVERIFY(services.speechFor(QStringLiteral("sulafat")) == nullptr);  // Gemini has no key
+
+    // 3. ElevenLabs character-based pricing & true-provider attribution in AiUsageLedger.
+    const QDate today(2026, 6, 15);
+    QVERIFY(qAbs(AiUsageLedger::listeningCost(QStringLiteral("eleven_multilingual_v2"), 60, today, false) - 11.88) <
+            0.01);
+    QVERIFY(qAbs(AiUsageLedger::listeningCost(QStringLiteral("eleven_flash_v2_5"), 60, today, false) - 5.94) < 0.01);
+    QVERIFY(qAbs(services.listeningCostFor(QStringLiteral("elevenlabs:v1"), 60, false) - 11.88) < 0.01);
+    QVERIFY(qAbs(services.listeningCostFor(QStringLiteral("elevenlabs:v1"), 60, true) - 5.94) < 0.01);
+    QVERIFY(services.listeningCostFor(QStringLiteral("openai:marin"), 60, false) > 0.5);
+    QCOMPARE(services.listeningCostFor(QStringLiteral("builtin:kokoro:af_heart"), 60, false), 0.0);
+
+    // Track an Anthropic text reply + an ElevenLabs speech reply -> verify exact provider attribution in SQLite!
+    antSrv.responses.append(
+        {200, "application/json",
+         R"({"content":[{"type":"text","text":"Summary."}],"usage":{"input_tokens":100,"output_tokens":20}})"});
+    Ai::TextRequest tReq;
+    tReq.feature = QStringLiteral("ask");
+    tReq.messages = {{true, QStringLiteral("Summarize.")}};
+    std::unique_ptr<Ai::Reply> antReply(services.text()->generate(tReq));
+    services.track(antReply.get());
+    QTRY_VERIFY_WITH_TIMEOUT(antReply->isFinished(), 5000);
+
+    elSrv.responses.append(
+        {200, "application/octet-stream", QByteArray(4800, '\x10'), {{"x-character-count", "500"}}});
+    Ai::SpeechRequest sReq;
+    sReq.voice = QStringLiteral("elevenlabs:v1");
+    sReq.text = QStringLiteral("Read this aloud.");
+    std::unique_ptr<Ai::Reply> elReply(services.speechFor(sReq.voice)->synthesize(sReq));
+    services.track(elReply.get());
+    QTRY_VERIFY_WITH_TIMEOUT(elReply->isFinished(), 5000);
+
+    QMap<QString, QString> featureProvider;
+    {
+        QSqlQuery uq(library.database());
+        QVERIFY(uq.exec(QStringLiteral("SELECT feature, provider FROM ai_usage")));
+        while (uq.next())
+            featureProvider.insert(uq.value(0).toString(), uq.value(1).toString());
+    }
+    QCOMPARE(featureProvider.value(QStringLiteral("ask")), QStringLiteral("anthropic"));
+    QCOMPARE(featureProvider.value(QStringLiteral("listen")), QStringLiteral("elevenlabs"));
+
+    // 4. VoiceCatalog per-provider v2 cache isolation + transparent v1 migration into "gemini".
+    const QString cacheFile = dir.filePath(QStringLiteral("voices.json"));
+    write(cacheFile, R"({"fetched":"2026-06-15T12:00:00","voices":[
+        {"id":"sulafat","name":"Sulafat","language":"en-US","gender":"female","persona":"Storyteller"},
+        {"id":"gacrux","name":"Gacrux","language":"en-US","gender":"female","persona":"Storyteller"},
+        {"id":"achernar","name":"Achernar","language":"en-US","gender":"male","persona":"Storyteller"}
+    ]})");
+    AudioCache audioCache(dir.filePath(QStringLiteral("audio")), library.database().connectionName());
+    VoiceCatalog catalog(&services, &audioCache, &reader, library.database().connectionName(), cacheFile);
+    catalog.m_player->setHeadless(true);
+
+    auto makeElVoice = [](const QString &id, const QString &name, const QString &gender) {
+        Ai::Voice v;
+        v.id = QStringLiteral("elevenlabs:") + id;
+        v.name = name;
+        v.provider = QStringLiteral("elevenlabs");
+        v.gender = gender;
+        v.language = QStringLiteral("en-US");
+        v.persona = QStringLiteral("Storyteller");
+        return v;
+    };
+    catalog.setVoicesForProvider(QStringLiteral("elevenlabs"),
+                                 {makeElVoice(QStringLiteral("el1"), QStringLiteral("Rachel"), QStringLiteral("female")),
+                                  makeElVoice(QStringLiteral("el2"), QStringLiteral("George"), QStringLiteral("male")),
+                                  makeElVoice(QStringLiteral("el3"), QStringLiteral("Clara"), QStringLiteral("female"))});
+    catalog.setVoicesForProvider(QStringLiteral("openai"), OpenAiCompatProvider::builtinOpenAiVoices());
+
+    // Active provider is elevenlabs -> count/suggestions show ElevenLabs, while voice() finds ALL providers!
+    QCOMPARE(catalog.count(), 3);
+    QCOMPARE(catalog.suggestions(QStringLiteral("en-GB")).size(), 3);
+    QCOMPARE(catalog.voice(QStringLiteral("sulafat")).value(QStringLiteral("provider")).toString(),
+             QStringLiteral("gemini"));
+    QCOMPARE(catalog.voice(QStringLiteral("openai:marin")).value(QStringLiteral("provider")).toString(),
+             QStringLiteral("openai"));
+    QCOMPARE(catalog.voice(QStringLiteral("elevenlabs:el1")).value(QStringLiteral("providerName")).toString(),
+             QStringLiteral("ElevenLabs"));
+
+    services.setCloudVoiceProvider(QStringLiteral("openai"));
+    QCOMPARE(catalog.count(), 13);
+    QCOMPARE(catalog.suggestions(QStringLiteral("de-DE")).value(0).toMap().value(QStringLiteral("id")).toString(),
+             QStringLiteral("openai:marin"));
+    services.setCloudVoiceProvider(QStringLiteral("gemini"));
+    QCOMPARE(catalog.count(), 3);
+
+    // 5. 4-family Full Cast isolation: kokoro, openai, elevenlabs, gemini.
+    VoicePacks packs(dir.filePath(QStringLiteral("voices")), nullptr, QStringLiteral("aarch64"),
+                     packsManifest(QStringLiteral("http://x")));
+    fakeInstall(dir.filePath(QStringLiteral("voices")), QStringLiteral("engine-arm"));
+    fakeInstall(dir.filePath(QStringLiteral("voices")), QStringLiteral("kokoro-fp32"));
+    Cast cast(&services, &audioCache, &reader, &library, &catalog, &packs);
+    cast.setEnabled(true);
+
+    cast.setNarrator(QStringLiteral("openai:marin"));
+    QVERIFY(cast.available());
+    cast.learn(0, {{1, {QStringLiteral("Alice"), QStringLiteral("female")}},
+                   {2, {QStringLiteral("Bob"), QStringLiteral("male")}}});
+    const QString oaiAlice = cast.voiceAt(0, 1);
+    QVERIFY2(oaiAlice.startsWith(QStringLiteral("openai:")), qPrintable(oaiAlice));
+    QVERIFY(oaiAlice != QStringLiteral("openai:marin"));
+    // Cross-family assignment (ElevenLabs voice into OpenAI cast) MUST be rejected.
+    cast.setVoice(QStringLiteral("Alice"), QStringLiteral("elevenlabs:el3"));
+    QCOMPARE(cast.voiceAt(0, 1), oaiAlice);
+
+    cast.setNarrator(QStringLiteral("elevenlabs:el1"));
+    QVERIFY(cast.available());
+    const QString elAlice = cast.voiceAt(0, 1);
+    const QString elBob = cast.voiceAt(0, 2);
+    QVERIFY2(elAlice.startsWith(QStringLiteral("elevenlabs:")), qPrintable(elAlice));
+    QVERIFY2(elBob.startsWith(QStringLiteral("elevenlabs:")), qPrintable(elBob));
+    QVERIFY(elAlice != QStringLiteral("elevenlabs:el1"));
+
+    cast.setNarrator(QStringLiteral("sulafat"));
+    QVERIFY(cast.available());
+    QVERIFY(!cast.voiceAt(0, 1).startsWith(QStringLiteral("openai:")));
+    QVERIFY(!cast.voiceAt(0, 1).startsWith(QStringLiteral("elevenlabs:")));
+
+    cast.setNarrator(QStringLiteral("builtin:kokoro:af_heart"));
+    QVERIFY(cast.available());
+    QVERIFY(cast.voiceAt(0, 1).startsWith(QStringLiteral("builtin:kokoro:")));
+
+    // 6. Narration::fetch() populates previousText/nextText across adjacent clips in the same chapter!
+    Narration narration(&services, &audioCache, &reader, &library);
+    narration.m_player->setHeadless(true);
+    narration.setPerformance(QStringLiteral("plain"));
+    narration.setVoice(QStringLiteral("elevenlabs:el1"), QStringLiteral("Rachel"));
+    elSrv.responses.append({200, "application/octet-stream", QByteArray(960, '\x11')});
+    elSrv.responses.append({200, "application/octet-stream", QByteArray(960, '\x12')});
+    elSrv.responses.append({200, "application/octet-stream", QByteArray(960, '\x13')});
+    const int elReqsBefore = int(elSrv.requests.size());
+    narration.start(0, 0);
+    // Three medium paragraphs (>300 chars each, <1500 chars) so Speech::clipsFrom cuts 3 distinct clips.
+    const QString p0 =
+        QStringLiteral("First paragraph opening across the quiet harbour where the tide moved steadily beneath the "
+                       "stone piers and lanterns began to brighten along the waterfront as fishing boats returned "
+                       "through the mist from the outer channel while the watchman called out the evening hour to "
+                       "passengers waiting beside the timber wharf in the cool autumn twilight.");
+    const QString p1 =
+        QStringLiteral("Middle paragraph body continuing the story along the cobblestone lane past shuttered "
+                       "bookshops and warm bakery windows where voices murmured softly over bread and tea while "
+                       "raindrops tapped against copper gutters and a distant clock tower struck seven across the "
+                       "steep slate rooftops of the old coastal quarter.");
+    const QString p2 =
+        QStringLiteral("Final paragraph closing as the traveller paused at the brass gate of the observatory garden "
+                       "listening to wind rustling through cedar branches before opening the heavy oak door into "
+                       "the lamp-lit study where charts, notebooks, and brass instruments waited on the wide table "
+                       "for the night's observations to begin.");
+    QJsonArray blocks;
+    blocks.append(QJsonObject{{QStringLiteral("start"), 0}, {QStringLiteral("end"), int(p0.size())}, {QStringLiteral("text"), p0}, {QStringLiteral("kind"), QStringLiteral("text")}});
+    blocks.append(QJsonObject{{QStringLiteral("start"), int(p0.size() + 1)}, {QStringLiteral("end"), int(p0.size() + 1 + p1.size())}, {QStringLiteral("text"), p1}, {QStringLiteral("kind"), QStringLiteral("text")}});
+    blocks.append(QJsonObject{{QStringLiteral("start"), int(p0.size() + p1.size() + 2)}, {QStringLiteral("end"), int(p0.size() + p1.size() + 2 + p2.size())}, {QStringLiteral("text"), p2}, {QStringLiteral("kind"), QStringLiteral("text")}});
+    narration.addBlocks(0, QString::fromUtf8(QJsonDocument(blocks).toJson(QJsonDocument::Compact)));
+    QTRY_VERIFY_WITH_TIMEOUT(([&] {
+        for (int i = elReqsBefore; i < elSrv.requests.size(); ++i) {
+            const QJsonObject body = QJsonDocument::fromJson(elSrv.requests[i].body).object();
+            if (body.value(QStringLiteral("text")).toString().startsWith(QStringLiteral("Middle paragraph"))) {
+                const QString prevT = body.value(QStringLiteral("previous_text")).toString();
+                const QString nextT = body.value(QStringLiteral("next_text")).toString();
+                return !prevT.isEmpty() && prevT.size() <= 250 && !nextT.isEmpty() && nextT.size() <= 250 &&
+                       nextT.startsWith(QStringLiteral("Final paragraph"));
+            }
+        }
+        return false;
+    }()), 5000);
+    narration.stop();
+
+    // 7. ResponseSpeech::resolveVoice() respects active cloudVoiceProvider (openai -> openai:marin,
+    //    elevenlabs -> cached elevenlabs:el1) when no explicit saved voice is set.
+    QSettings(settingsPath, QSettings::IniFormat).remove(QStringLiteral("listen"));
+    SpeechPlayer dummyPlayer(24000);
+    dummyPlayer.setHeadless(true);
+    ResponseSpeech respSpeech(&services, &audioCache, &dummyPlayer);
+    services.setCloudVoiceProvider(QStringLiteral("openai"));
+    QCOMPARE(respSpeech.resolveVoice(), QStringLiteral("openai:marin"));
+    services.setCloudVoiceProvider(QStringLiteral("elevenlabs"));
+    QCOMPARE(respSpeech.resolveVoice(), QStringLiteral("elevenlabs:el1"));
 }

@@ -3,6 +3,7 @@
 #include "ai/ai.h"
 
 #include <QDateTime>
+#include <QHash>
 #include <QObject>
 #include <QPointer>
 #include <QVariantList>
@@ -23,11 +24,13 @@ class VoiceCatalog : public QObject {
     Q_PROPERTY(int count READ count NOTIFY changed)
     Q_PROPERTY(QString previewing READ previewing NOTIFY previewChanged)
     Q_PROPERTY(bool previewBuffering READ previewBuffering NOTIFY previewChanged)
-    // "" (not begun), "thinking", "proposed", "designing", "designed", or "failed".
+    // "" (not begun), "thinking", "proposed", "designing", "previewing", "saving", "designed", or "failed".
     Q_PROPERTY(QString casting READ casting NOTIFY castingChanged)
     Q_PROPERTY(QVariantMap proposal READ proposal NOTIFY castingChanged)
     Q_PROPERTY(QVariantMap designed READ designed NOTIFY castingChanged)
     Q_PROPERTY(QString castingProblem READ castingProblem NOTIFY castingChanged)
+    Q_PROPERTY(QVariantList designPreviews READ designPreviews NOTIFY castingChanged)
+    Q_PROPERTY(int selectedDesignPreview READ selectedDesignPreview NOTIFY castingChanged)
     // The voices of the Studio model server on this computer, as maps.
     Q_PROPERTY(QVariantList studioVoices READ studioVoices NOTIFY studioChanged)
 
@@ -38,25 +41,29 @@ public:
 
     bool loading() const { return m_loading; }
     QString problem() const { return m_problem; }
-    int count() const { return int(m_voices.size()); }
+    int count() const { return int(activeVoices().size()); }
     QString previewing() const { return m_previewing; }
     bool previewBuffering() const { return m_previewBuffering; }
     QString casting() const { return m_casting; }
     QVariantMap proposal() const { return m_proposal; }
     QVariantMap designed() const { return m_designed; }
     QString castingProblem() const { return m_castingProblem; }
+    QVariantList designPreviews() const;
+    int selectedDesignPreview() const { return m_selectedDesignPreview; }
 
-    // Fetches the provider's voices when the kept list is a day old, or
-    // always when forced.
-    Q_INVOKABLE void refresh(bool force = false);
+    // Fetches the active (or specified) cloud voice provider's voices when the
+    // kept list is a day old, or always when forced.
+    Q_INVOKABLE void refresh(bool force = false, const QString &providerId = {});
     // Voices to offer for a book in `language` ("en", "en-GB"): narrators
     // who speak it, the best suited first, then the classic voices, which
     // speak every language.
     Q_INVOKABLE QVariantList suggestions(const QString &language) const;
-    // The voices the reader has designed, newest first.
+    // The voices the reader has designed for the active cloud voice provider, newest first.
     Q_INVOKABLE QVariantList designedVoices() const;
-    // Gemini's prebuilt voices, which speak every language: for casting.
+    // Prebuilt/classic voices of the active cloud voice provider.
     QVariantList classicVoices() const;
+    // Non-designed cast pool voices for a specific cloud provider ("gemini", "openai", "elevenlabs").
+    QVariantList castPoolForProvider(const QString &providerId) const;
     // Every voice matching all the words of `text`; narrators first. With a
     // language, only voices that speak it.
     Q_INVOKABLE QVariantList search(const QString &text, const QString &language, int limit = 80) const;
@@ -71,17 +78,22 @@ public:
     // Designs the proposed (or edited) narrator; it takes about half a
     // minute, and the new voice's sample plays when it's ready.
     Q_INVOKABLE void design(const QVariantMap &proposal);
+    // For multi-preview providers (ElevenLabs): audition candidate preview `index`
+    // without consuming a voice slot, then save only the chosen preview.
+    Q_INVOKABLE void previewDesignOption(int index);
+    Q_INVOKABLE void acceptDesignPreview(int index);
     Q_INVOKABLE void playSample();
     // Back to the proposal, to change the description and design again.
     Q_INVOKABLE void revise();
     Q_INVOKABLE void resetCasting();
-    // Deletes a designed voice from the provider, for good.
+    // Deletes a designed voice from its provider, for good.
     Q_INVOKABLE void forget(const QString &voiceId);
     QVariantList studioVoices() const;
     // Asks the Studio server which voices it has.
     Q_INVOKABLE void loadStudioVoices();
 
     void setVoices(const QList<Ai::Voice> &voices);
+    void setVoicesForProvider(const QString &providerId, const QList<Ai::Voice> &voices);
     static QVariantMap toMap(const Ai::Voice &voice);
     static QString castingPrompt();
 
@@ -93,6 +105,11 @@ signals:
 
 private:
     friend class ClothboundTests;
+    QString activeProviderId() const;
+    const QList<Ai::Voice> &activeVoices() const;
+    void syncDefaultProviderVoice(const QString &providerId) const;
+    void migrateSchema();
+    void hydrateDesignedVoices();
     void load();
     void save() const;
     void remember(const Ai::Voice &voice, const Ai::VoiceDesign &design);
@@ -106,9 +123,11 @@ private:
     Reader *m_reader;
     QString m_connection;
     QString m_cacheFile;
-    QList<Ai::Voice> m_voices;
+    QHash<QString, QList<Ai::Voice>> m_providerVoices;
+    QHash<QString, QDateTime> m_providerFetched;
+    QString m_lastActiveProvider;
+    QString m_loadingProvider;
     QList<Ai::Voice> m_studioVoices;
-    QDateTime m_fetched;
     bool m_loading = false;
     QString m_problem;
 
@@ -125,6 +144,11 @@ private:
     QVariantMap m_designed;
     QString m_castingProblem;
     QStringList m_proposed;  // descriptions already offered, so another differs
+    QString m_castSampleText;
+    QList<Ai::VoicePreview> m_designPreviews;
+    int m_selectedDesignPreview = -1;
+    Ai::VoiceDesign m_pendingDesign;
+    QString m_pendingDesignProvider;
     QByteArray m_sample;
     int m_sampleRate = 24000;
     QPointer<Ai::Reply> m_castingReply;

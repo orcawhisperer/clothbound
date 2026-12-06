@@ -645,6 +645,7 @@ Ai::Voice GeminiProvider::parseVoice(const QJsonObject &json) {
     voice.gender = json.value("gender").toString();
     voice.pitch = json.value("pitch").toString();
     voice.persona = json.value("persona").toString();
+    voice.provider = QStringLiteral("gemini");
     voice.designed = json.value("type").toString() == "prompted" || json.value("type").toString() == "replicated";
     voice.prompt = json.value("prompted").toObject().value("input").toString();
     voice.expires = QDateTime::fromString(json.value("expire_time").toString(), Qt::ISODateWithMs);

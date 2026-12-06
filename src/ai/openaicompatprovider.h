@@ -2,6 +2,7 @@
 
 #include "ai/ai.h"
 
+#include <QHash>
 #include <QNetworkAccessManager>
 #include <QString>
 #include <QUrl>
@@ -17,7 +18,8 @@ class QNetworkReply;
 class OpenAiCompatProvider : public Ai::Provider,
                              public Ai::TextModel,
                              public Ai::Embedder,
-                             public Ai::SpeechSynthesizer {
+                             public Ai::SpeechSynthesizer,
+                             public Ai::VoiceDesigner {
     Q_OBJECT
 
 public:
@@ -58,6 +60,9 @@ public:
     Ai::TextModel *text() override { return this; }
     Ai::Embedder *embedder() override { return m_embeddingModel.isEmpty() ? nullptr : this; }
     Ai::SpeechSynthesizer *speech() override { return m_speechModel.isEmpty() ? nullptr : this; }
+    Ai::VoiceDesigner *voiceDesigner() override {
+        return (m_preset == Preset::OpenAi && !m_speechModel.isEmpty()) ? this : nullptr;
+    }
 
     Ai::Reply *generate(const Ai::TextRequest &request) override;
     QString textModelName(bool fast) const override;
@@ -71,10 +76,26 @@ public:
     Ai::Reply *listVoices(const QString &language) override;
     QString speechModelName(bool economy) const override;
     bool supportsStyle() const override;
-    bool supportsStreaming() const override { return false; }
+    bool supportsStreaming() const override { return m_preset == Preset::OpenAi && !m_speechModel.isEmpty(); }
+
+    // Local instructions-backed Voice Designer (persisted in SQLite designed_voices
+    // by VoiceCatalog and hydrated via registerDesignedPersona on startup).
+    struct DesignedPersona {
+        QString baseVoice;
+        QString instructions;
+    };
+    void registerDesignedPersona(const QString &voiceId, const QString &baseVoice, const QString &instructions);
+    void unregisterDesignedPersona(const QString &voiceId);
+    void clearDesignedPersonas();
+
+    Ai::Reply *design(const Ai::VoiceDesign &voice) override;
+    Ai::Reply *forget(const QString &voiceId) override;
 
     static QJsonObject chatBody(const Ai::TextRequest &request, const QString &model, Preset preset = Preset::OpenAi);
     static QList<Ai::Voice> builtinOpenAiVoices();
+    static bool isBuiltinOpenAiVoiceName(const QString &voice);
+    static QString pickBaseVoice(const Ai::VoiceDesign &voice);
+    static QString buildPersonaInstructions(const Ai::VoiceDesign &voice);
 
 private:
     QNetworkReply *send(const QByteArray &method, const QString &path, const QJsonObject &body = {},
@@ -90,4 +111,5 @@ private:
     QString m_embeddingModel;
     QString m_speechModel;
     qsizetype m_maxBodyBytes;
+    QHash<QString, DesignedPersona> m_designedPersonas;
 };

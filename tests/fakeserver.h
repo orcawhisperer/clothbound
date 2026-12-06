@@ -18,6 +18,7 @@ public:
         int status = 200;
         QByteArray contentType = "application/json";
         QByteArray body;
+        QMap<QByteArray, QByteArray> headers = {};
     };
     struct Request {
         QByteArray method;
@@ -61,6 +62,8 @@ public:
                         response = responses.takeFirst();
                     QByteArray reply = "HTTP/1.1 " + QByteArray::number(response.status) + " Status\r\n";
                     reply += "Content-Type: " + response.contentType + "\r\n";
+                    for (auto it = response.headers.cbegin(); it != response.headers.cend(); ++it)
+                        reply += it.key() + ": " + it.value() + "\r\n";
                     reply += "Content-Length: " + QByteArray::number(response.body.size()) + "\r\n";
                     reply += "Connection: close\r\n\r\n";
                     reply += response.body;

@@ -37,6 +37,13 @@ struct Error {
     explicit operator bool() const { return kind != None; }
 };
 
+struct VoicePreview {
+    QString generatedVoiceId;
+    QByteArray pcm;
+    int sampleRate = 24000;
+    double durationSecs = 0.0;
+};
+
 struct Voice {
     QString id;
     QString name;
@@ -46,6 +53,11 @@ struct Voice {
     QString gender;
     QString pitch;
     QString persona;
+    // Provider ID ("gemini", "openai", "elevenlabs", "studio").
+    QString provider;
+    // Local persona metadata (OpenAI instructions-backed Voice Designer).
+    QString baseVoice;
+    QString instructions;
     // A designed voice: the description it was made from, and when the
     // provider will let it go unless it's used.
     bool designed = false;
@@ -87,6 +99,10 @@ struct SpeechRequest {
     // The text's sentences, for a synthesizer that can say where each one
     // ends in the audio (see Reply::boundaries). Others read `text`.
     QStringList sentences;
+    // Optional cross-clip prosody continuity context from adjacent text clips
+    // in the same chapter (used by providers such as ElevenLabs).
+    QString previousText;
+    QString nextText;
 };
 
 struct VoiceDesign {
@@ -94,6 +110,8 @@ struct VoiceDesign {
     QString description;
     QString gender;
     QString language;
+    QString sampleText;
+    QString baseVoice;
 };
 
 // One request in flight. Text and audio arrive as signals while it runs;
@@ -109,6 +127,7 @@ public:
     int sampleRate() const { return m_sampleRate; }
     QJsonObject result() const { return m_result; }
     QList<Voice> voices() const { return m_voices; }
+    QList<VoicePreview> previews() const { return m_previews; }
     Usage usage() const { return m_usage; }
     Error error() const { return m_error; }
     QString model() const { return m_model; }
@@ -152,6 +171,7 @@ protected:
     int m_sampleRate = 24000;
     QJsonObject m_result;
     QList<Voice> m_voices;
+    QList<VoicePreview> m_previews;
     Usage m_usage;
     Error m_error;
     QString m_model;
@@ -228,6 +248,14 @@ public:
     virtual ~VoiceDesigner() = default;
     // Creates a voice from a description; result() holds it, audio() a sample.
     virtual Reply *design(const VoiceDesign &voice) = 0;
+    // True when design() returns candidate previews (Reply::previews()) without
+    // consuming a saved voice slot until savePreview() is called.
+    virtual bool supportsPreviewSelection() const { return false; }
+    virtual Reply *savePreview(const VoiceDesign &voice, const QString &generatedVoiceId) {
+        Q_UNUSED(voice);
+        Q_UNUSED(generatedVoiceId);
+        return nullptr;
+    }
     virtual Reply *forget(const QString &voiceId) = 0;
 };
 

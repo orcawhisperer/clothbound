@@ -487,7 +487,7 @@ void Narration::start(int chapter, qint64 offset) {
             emit voiceMissing();
             return;
         } else {
-            setProblem(m_ai->describe(int(Ai::Error::NoKey)));
+            setProblem(m_ai->describeFor(m_ai->providerFor(m_voice), int(Ai::Error::NoKey)));
             emit needsKey();
             return;
         }
@@ -796,12 +796,14 @@ void Narration::stallIfFailed() {
 void Narration::handleFetchError(int index, const Ai::Error &err) {
     Clip &clip = m_clips[index];
     trace(QStringLiteral("failed #%1: %2").arg(index).arg(err.message));
-    const bool isCloud = !AiServices::isOnThisComputer(voiceOf(clip));
+    const QString clipVoice = voiceOf(clip);
+    const bool isCloud = !AiServices::isOnThisComputer(clipVoice);
+    Ai::Provider *voiceProvider = m_ai->providerFor(clipVoice);
     if ((err.kind == Ai::Error::Limited || err.kind == Ai::Error::Server) && !clip.queued && clip.tries < 3 && m_wanted) {
         ++clip.tries;
         clip.state = Clip::Waiting;
         clip.pcm = QByteArray();
-        setProblem(m_ai->describe(int(err.kind), err.message));
+        setProblem(m_ai->describeFor(voiceProvider, int(err.kind), err.message));
         if (isCloud && err.kind == Ai::Error::Limited)
             updateFallbackOffer();
         const int delayMs = err.retryAfterSeconds > 0 ? qBound(1000, err.retryAfterSeconds * 1000, 60000)
@@ -812,8 +814,11 @@ void Narration::handleFetchError(int index, const Ai::Error &err) {
     }
     if (isCloud && !clip.queued &&
         (err.kind == Ai::Error::Offline || err.kind == Ai::Error::Limited || err.kind == Ai::Error::Budget)) {
+        const QString providerLabel = voiceProvider
+                                          ? AiServices::displayNameForProvider(voiceProvider->id(), voiceProvider)
+                                          : m_ai->providerName();
         const QString reason = err.kind == Ai::Error::Offline ? tr("offline")
-                             : err.kind == Ai::Error::Limited ? tr("Gemini limit reached")
+                             : err.kind == Ai::Error::Limited ? tr("%1 limit reached").arg(providerLabel)
                                                               : tr("budget reached");
         clip.state = Clip::Waiting;
         clip.pcm = QByteArray();
@@ -823,7 +828,7 @@ void Narration::handleFetchError(int index, const Ai::Error &err) {
     clip.state = Clip::Failed;
     clip.pcm = QByteArray();
     if (err.kind != Ai::Error::Cancelled) {
-        setProblem(m_ai->describe(int(err.kind), err.message));
+        setProblem(m_ai->describeFor(voiceProvider, int(err.kind), err.message));
         if (isCloud && (err.kind == Ai::Error::Offline || err.kind == Ai::Error::Limited || err.kind == Ai::Error::Budget ||
                         err.kind == Ai::Error::NoKey || err.kind == Ai::Error::BadKey))
             updateFallbackOffer();
@@ -847,6 +852,19 @@ void Narration::fetch(int index) {
     request.stream = true;
     for (const SpeechSentence &sentence : std::as_const(clip.sentences))
         request.sentences.append(Speech::speakable(sentence.text));
+    // Cross-clip prosody continuity from adjacent text clips in the same chapter.
+    for (int p = index - 1; p >= 0 && m_clips[p].chapter == clip.chapter; --p) {
+        if (m_clips[p].pauseMs == 0 && !m_clips[p].text.isEmpty()) {
+            request.previousText = Speech::speakable(m_clips[p].text).right(250);
+            break;
+        }
+    }
+    for (int n = index + 1; n < m_clips.size() && m_clips[n].chapter == clip.chapter; ++n) {
+        if (m_clips[n].pauseMs == 0 && !m_clips[n].text.isEmpty()) {
+            request.nextText = Speech::speakable(m_clips[n].text).left(250);
+            break;
+        }
+    }
 
     Ai::SpeechSynthesizer *synth = m_ai->speechFor(request.voice);
     if (!synth && request.voice != m_voice) {
@@ -863,7 +881,8 @@ void Narration::fetch(int index) {
     }
 
     const bool local = AiServices::isOnThisComputer(request.voice);
-    const double cost = local ? 0.0 : m_ai->listeningCost(clip.text.size() / charsPerMinute, m_economy, false);
+    const double cost =
+        local ? 0.0 : m_ai->listeningCostFor(request.voice, clip.text.size() / charsPerMinute, m_economy, false);
     if (!local && !m_ai->fitsBudget(cost)) {
         if (fallbackToLocalMidSession(index, tr("monthly budget reached")))
             return;

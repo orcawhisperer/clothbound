@@ -3,6 +3,7 @@
 
 #include "ai/aiservices.h"
 #include "ai/anthropicprovider.h"
+#include "ai/elevenlabsprovider.h"
 #include "ai/gemini.h"
 #include "ai/keystore.h"
 #include "ai/localmodels.h"
@@ -559,7 +560,8 @@ int voices(const QStringList &arguments) {
 int ai(const QStringList &arguments) {
     Command command("ai", "Intelligence for Clothbound: status, key, forget, or local.");
     command.parser.addPositionalArgument("action", "status (default), key (read from standard input), forget, or local (find model servers on this computer)", "[action]");
-    command.parser.addOption({"provider", "Cloud AI provider (gemini, openai, anthropic, or openrouter)", "provider"});
+    command.parser.addOption(
+        {"provider", "Cloud AI provider (gemini, openai, anthropic, openrouter, or elevenlabs)", "provider"});
     command.json();
     if (const auto rc = command.parse(arguments))
         return *rc;
@@ -569,8 +571,9 @@ int ai(const QStringList &arguments) {
     if (command.parser.isSet(QStringLiteral("provider"))) {
         const QString normalized = command.parser.value(QStringLiteral("provider")).trimmed().toLower();
         if (normalized != QLatin1String("gemini") && normalized != QLatin1String("openai") &&
-            normalized != QLatin1String("anthropic") && normalized != QLatin1String("openrouter"))
-            return fail("Unknown --provider. Choose gemini, openai, anthropic, or openrouter.");
+            normalized != QLatin1String("anthropic") && normalized != QLatin1String("openrouter") &&
+            normalized != QLatin1String("elevenlabs"))
+            return fail("Unknown --provider. Choose gemini, openai, anthropic, openrouter, or elevenlabs.");
         providerArg = normalized;
     }
 
@@ -625,36 +628,28 @@ int ai(const QStringList &arguments) {
     OpenAiCompatProvider openai(OpenAiCompatProvider::Preset::OpenAi);
     OpenAiCompatProvider openrouter(OpenAiCompatProvider::Preset::OpenRouter);
     AnthropicProvider anthropic;
+    ElevenLabsProvider elevenlabs;
     LocalModels local;
     SecretKeyStore keys;
     AiServices services(&gemini, &keys, library.database().connectionName());
     services.registerCloudProvider(QStringLiteral("openai"), &openai);
     services.registerCloudProvider(QStringLiteral("anthropic"), &anthropic);
     services.registerCloudProvider(QStringLiteral("openrouter"), &openrouter);
+    services.registerCloudProvider(QStringLiteral("elevenlabs"), &elevenlabs);
     services.setLocalModels(&local);
-
-    auto envVarForProvider = [](const QString &id) -> const char * {
-        if (id == QLatin1String("openai"))
-            return "OPENAI_API_KEY";
-        if (id == QLatin1String("anthropic"))
-            return "ANTHROPIC_API_KEY";
-        if (id == QLatin1String("openrouter"))
-            return "OPENROUTER_API_KEY";
-        return "GEMINI_API_KEY";
-    };
 
     if (action == "forget") {
         const QString targetProvider = providerArg.isEmpty() ? services.cloudProvider() : providerArg;
         services.forgetKeyFor(targetProvider);
-        const char *envName = envVarForProvider(targetProvider);
-        const bool fromEnv = !qgetenv(envName).trimmed().isEmpty();
+        const QString envName = AiServices::envVarForProvider(targetProvider);
+        const bool fromEnv = !envName.isEmpty() && !qgetenv(envName.toLatin1().constData()).trimmed().isEmpty();
         if (command.asJson()) {
             print(QJsonObject{{"provider", targetProvider}, {"removed", true}, {"environmentKeySet", fromEnv}});
             return 0;
         }
         print(stdout, fromEnv
                           ? QStringLiteral("The %1 key is gone from your keyring (%2 is still set in your environment).")
-                                .arg(targetProvider, QLatin1String(envName))
+                                .arg(targetProvider, envName)
                           : QStringLiteral("The %1 key is gone from your keyring.").arg(targetProvider));
         return 0;
     }
@@ -678,8 +673,12 @@ int ai(const QStringList &arguments) {
         services.setKeyFor(targetProvider, key);
         if (!done)
             loop.exec();
-        if (ok && !providerArg.isEmpty() && services.cloudProvider() != targetProvider)
-            services.setCloudProvider(targetProvider);
+        if (ok && !providerArg.isEmpty()) {
+            if (targetProvider == QLatin1String("elevenlabs"))
+                services.setCloudVoiceProvider(targetProvider);
+            else if (services.cloudProvider() != targetProvider)
+                services.setCloudProvider(targetProvider);
+        }
         if (command.asJson()) {
             print(QJsonObject{{"ok", ok}, {"provider", targetProvider}, {"message", message}});
             return ok ? 0 : 1;
@@ -701,9 +700,28 @@ int ai(const QStringList &arguments) {
     QJsonArray usage;
     for (const QVariant &row : services.usageThisMonth())
         usage.append(QJsonObject::fromVariantMap(row.toMap()));
+    QJsonArray voiceProviders;
+    QStringList voiceSummary;
+    for (const QVariant &row : services.cloudVoiceProviders()) {
+        const QVariantMap m = row.toMap();
+        voiceProviders.append(QJsonObject{
+            {QStringLiteral("id"), m.value(QStringLiteral("id")).toString()},
+            {QStringLiteral("name"), m.value(QStringLiteral("name")).toString()},
+            {QStringLiteral("hasKey"), m.value(QStringLiteral("hasKey")).toBool()},
+            {QStringLiteral("maskedKey"), m.value(QStringLiteral("maskedKey")).toString()},
+            {QStringLiteral("speechModel"), m.value(QStringLiteral("speechModel")).toString()},
+            {QStringLiteral("status"), m.value(QStringLiteral("status")).toString()},
+        });
+        if (m.value(QStringLiteral("hasKey")).toBool())
+            voiceSummary.append(QStringLiteral("%1 (%2)").arg(m.value(QStringLiteral("name")).toString(),
+                                                              m.value(QStringLiteral("speechModel")).toString()));
+    }
     const QString activeCloudId = services.cloudProvider();
     const QJsonObject status{{"provider", services.providerName()},
                              {"cloudProvider", activeCloudId},
+                             {"cloudVoiceProvider", services.cloudVoiceProvider()},
+                             {"elevenLabsModel", services.elevenLabsModel()},
+                             {"cloudVoiceProviders", voiceProviders},
                              {"maskedKey", services.maskedKeyFor(activeCloudId)},
                              {"key", services.hasKey()},
                              {"keyLocation", services.keyLocation()},
@@ -728,6 +746,10 @@ int ai(const QStringList &arguments) {
                                        : services.textModel() + QStringLiteral(", ") + services.speechModel();
             print(stdout, QStringLiteral("Key in %1; models %2").arg(services.keyLocation(), models));
         }
+        print(stdout, QStringLiteral("Cloud voices: active %1%2")
+                          .arg(AiServices::displayNameForProvider(services.cloudVoiceProvider()),
+                               voiceSummary.isEmpty() ? QStringLiteral(" (no cloud voice keys configured)")
+                                                      : QStringLiteral("; configured: ") + voiceSummary.join(QStringLiteral(", "))));
         print(stdout, QString("This month: about $%1 of a $%2 budget").arg(services.spentThisMonth(), 0, 'f', 2)
                           .arg(services.budget(), 0, 'f', 2));
         if (services.hasLocal())

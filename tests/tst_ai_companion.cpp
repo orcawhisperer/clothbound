@@ -7,6 +7,7 @@
 #include "ai/booksearch.h"
 #include "ai/companion.h"
 #include "ai/companionstore.h"
+#include "ai/elevenlabsprovider.h"
 #include "ai/gemini.h"
 #include "ai/illustrator.h"
 #include "ai/keystore.h"
@@ -55,12 +56,14 @@
 #include <QQuickItem>
 #include <QRegularExpression>
 #include <QSet>
+#include <QSettings>
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QThread>
+#include <QTimer>
 #include <QtConcurrent>
 #include <QtTest>
 #include <cmath>
@@ -3837,5 +3840,758 @@ void ClothboundTests::w5AiMcpDagCompanionExtraction() {
         QSettings(QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) + "/settings.ini",
                   QSettings::IniFormat)
             .remove("ai");
+    }
+}
+
+void ClothboundTests::elevenLabsKeyCheckAndScopedFallback() {
+    // 1. Default metadata, capabilities, and strict HTTPS/loopback endpoint handling.
+    {
+        ElevenLabsProvider defEl;
+        QCOMPARE(defEl.id(), QStringLiteral("elevenlabs"));
+        QCOMPARE(defEl.name(), QStringLiteral("ElevenLabs"));
+        QCOMPARE(defEl.baseUrl(), QUrl(QStringLiteral("https://api.elevenlabs.io/v1")));
+        QVERIFY(defEl.text() == nullptr);
+        QVERIFY(defEl.embedder() == nullptr);
+        QVERIFY(defEl.images() == nullptr);
+        QVERIFY(defEl.speech() != nullptr);
+        QVERIFY(defEl.voiceDesigner() != nullptr);
+        QVERIFY(defEl.supportsStreaming());
+        QVERIFY(defEl.supportsStyle());
+        QVERIFY(defEl.supportsPreviewSelection());
+        QCOMPARE(defEl.speechModelName(false), QStringLiteral("eleven_multilingual_v2"));
+        QCOMPARE(defEl.speechModelName(true), QStringLiteral("eleven_flash_v2_5"));
+        defEl.setStandardModel(QStringLiteral("eleven_v3"));
+        QCOMPARE(defEl.speechModelName(false), QStringLiteral("eleven_v3"));
+        defEl.setStandardModel(QStringLiteral("unknown_model"));
+        QCOMPARE(defEl.speechModelName(false), QStringLiteral("eleven_multilingual_v2"));
+    }
+
+    FakeServer elSrv;
+    ElevenLabsProvider el(nullptr, QUrl(elSrv.origin() + QStringLiteral("/v1")));
+
+    // 2. checkKey() sends xi-api-key header on GET /v1/user/subscription without mutating m_key.
+    elSrv.responses.append({200, "application/json", R"({"tier":"creator","character_count":1200,"character_limit":100000})"});
+    {
+        std::unique_ptr<Ai::Reply> chk(el.checkKey(QStringLiteral("el-stage-key-123")));
+        QTRY_VERIFY_WITH_TIMEOUT(chk->isFinished(), 5000);
+        QVERIFY2(!chk->error(), qPrintable(chk->error().message));
+        QVERIFY(!el.hasKey());
+        QCOMPARE(elSrv.requests.last().method, QByteArray("GET"));
+        QCOMPARE(elSrv.requests.last().path, QByteArray("/v1/user/subscription"));
+        QCOMPARE(elSrv.requests.last().headers.value("xi-api-key"), QByteArray("el-stage-key-123"));
+        QVERIFY(!elSrv.requests.last().path.contains("el-stage-key-123"));
+    }
+
+    // 3. Scoped TTS-only key: /v1/user/subscription returns 401 missing_permissions ->
+    //    transparently retries GET /v2/voices?page_size=1 and succeeds!
+    elSrv.responses.append(
+        {401, "application/json",
+         R"({"detail":{"status":"missing_permissions","message":"This request requires user_read permission."}})"});
+    elSrv.responses.append(
+        {200, "application/json", R"({"voices":[{"voice_id":"21m00Tcm4TlvDq8ikWAM","name":"Rachel"}]})"});
+    {
+        const int beforeReqs = int(elSrv.requests.size());
+        std::unique_ptr<Ai::Reply> scopedChk(el.checkKey(QStringLiteral("el-scoped-tts-key")));
+        QTRY_VERIFY_WITH_TIMEOUT(scopedChk->isFinished(), 5000);
+        QVERIFY2(!scopedChk->error(), qPrintable(scopedChk->error().message));
+        QCOMPARE(int(elSrv.requests.size()) - beforeReqs, 2);
+        QCOMPARE(elSrv.requests[beforeReqs].path, QByteArray("/v1/user/subscription"));
+        QCOMPARE(elSrv.requests[beforeReqs + 1].path, QByteArray("/v2/voices?page_size=1"));
+        QCOMPARE(elSrv.requests[beforeReqs + 1].headers.value("xi-api-key"), QByteArray("el-scoped-tts-key"));
+    }
+
+    // 4. Bad key rejection & 429 Retry-After mapping.
+    elSrv.responses.append(
+        {401, "application/json", R"({"detail":{"status":"invalid_api_key","message":"Invalid API key"}})"});
+    {
+        std::unique_ptr<Ai::Reply> badChk(el.checkKey(QStringLiteral("el-bad")));
+        QTRY_VERIFY_WITH_TIMEOUT(badChk->isFinished(), 5000);
+        QCOMPARE(badChk->error().kind, Ai::Error::BadKey);
+    }
+
+    el.setKey(QStringLiteral("el-live-key"));
+    elSrv.responses.append(
+        {429, "application/json", R"({"detail":{"status":"too_many_requests","message":"Slow down"}})",
+         {{"Retry-After", "7"}}});
+    {
+        std::unique_ptr<Ai::Reply> limReply(el.listVoices({}));
+        QTRY_VERIFY_WITH_TIMEOUT(limReply->isFinished(), 5000);
+        QCOMPARE(limReply->error().kind, Ai::Error::Limited);
+        QCOMPARE(limReply->error().retryAfterSeconds, 7);
+    }
+
+    // 5. listVoices() parses /v2/voices?page_size=100 (prefixing elevenlabs:, labels, verified_languages, designed).
+    elSrv.responses.append(
+        {200, "application/json",
+         R"({"voices":[
+              {"voice_id":"21m00Tcm4TlvDq8ikWAM","name":"Rachel","category":"premade",
+               "description":"Calm and steady narrator",
+               "labels":{"accent":"american","gender":"female","age":"young","use_case":"narration"},
+               "verified_languages":[{"language":"en","locale":"en-US"}]},
+              {"voice_id":"genVoice99","name":"Harbour Sage","category":"generated",
+               "description":"Weathered coastal storyteller",
+               "labels":{"accent":"british","gender":"male"}}
+            ]})"});
+    {
+        std::unique_ptr<Ai::Reply> vReply(el.listVoices({}));
+        QTRY_VERIFY_WITH_TIMEOUT(vReply->isFinished(), 5000);
+        QVERIFY2(!vReply->error(), qPrintable(vReply->error().message));
+        QCOMPARE(elSrv.requests.last().path, QByteArray("/v2/voices?page_size=100"));
+        QCOMPARE(vReply->voices().size(), 2);
+        const Ai::Voice &rachel = vReply->voices()[0];
+        QCOMPARE(rachel.id, QStringLiteral("elevenlabs:21m00Tcm4TlvDq8ikWAM"));
+        QCOMPARE(rachel.name, QStringLiteral("Rachel"));
+        QCOMPARE(rachel.provider, QStringLiteral("elevenlabs"));
+        QCOMPARE(rachel.gender, QStringLiteral("female"));
+        QCOMPARE(rachel.accent, QStringLiteral("American"));
+        QCOMPARE(rachel.language, QStringLiteral("en-US"));
+        QCOMPARE(rachel.persona, QStringLiteral("Storyteller"));
+        QVERIFY(!rachel.designed);
+
+        const Ai::Voice &gen = vReply->voices()[1];
+        QCOMPARE(gen.id, QStringLiteral("elevenlabs:genVoice99"));
+        QCOMPARE(gen.language, QStringLiteral("en"));
+        QVERIFY(gen.designed);
+    }
+
+    // 6. listVoices() transparently falls back from /v2/voices (404) to /v1/voices.
+    elSrv.responses.append({404, "application/json", R"({"detail":"Not Found"})"});
+    elSrv.responses.append(
+        {200, "application/json",
+         R"({"voices":[{"voice_id":"legacyId1","name":"George","category":"premade","labels":{"gender":"male","accent":"british"}}]})"});
+    {
+        const int beforeReqs = int(elSrv.requests.size());
+        std::unique_ptr<Ai::Reply> v1Reply(el.listVoices({}));
+        QTRY_VERIFY_WITH_TIMEOUT(v1Reply->isFinished(), 5000);
+        QVERIFY2(!v1Reply->error(), qPrintable(v1Reply->error().message));
+        QCOMPARE(int(elSrv.requests.size()) - beforeReqs, 2);
+        QCOMPARE(elSrv.requests[beforeReqs].path, QByteArray("/v2/voices?page_size=100"));
+        QCOMPARE(elSrv.requests[beforeReqs + 1].path, QByteArray("/v1/voices"));
+        QCOMPARE(v1Reply->voices().size(), 1);
+        QCOMPARE(v1Reply->voices()[0].id, QStringLiteral("elevenlabs:legacyId1"));
+    }
+
+    // 7. ManualRedirectPolicy: 302 redirect MUST be rejected without hitting target server.
+    QTcpServer targetSrv;
+    QVERIFY(targetSrv.listen(QHostAddress::LocalHost));
+    int targetHits = 0;
+    connect(&targetSrv, &QTcpServer::newConnection, &targetSrv, [&] {
+        while (QTcpSocket *s = targetSrv.nextPendingConnection()) {
+            ++targetHits;
+            s->close();
+            s->deleteLater();
+        }
+    });
+    QTcpServer redirSrv;
+    QVERIFY(redirSrv.listen(QHostAddress::LocalHost));
+    connect(&redirSrv, &QTcpServer::newConnection, &redirSrv, [&] {
+        while (QTcpSocket *s = redirSrv.nextPendingConnection()) {
+            auto replied = std::make_shared<bool>(false);
+            connect(s, &QTcpSocket::readyRead, s, [s, replied, port = targetSrv.serverPort()] {
+                s->readAll();
+                if (*replied)
+                    return;
+                *replied = true;
+                s->write("HTTP/1.1 302 Found\r\n"
+                         "Location: http://127.0.0.1:" + QByteArray::number(port) + "/steal\r\n"
+                         "Content-Length: 0\r\n"
+                         "Connection: close\r\n\r\n");
+                s->disconnectFromHost();
+            });
+            connect(s, &QTcpSocket::disconnected, s, &QTcpSocket::deleteLater);
+        }
+    });
+    ElevenLabsProvider redirEl(nullptr, QUrl(QStringLiteral("http://127.0.0.1:%1/v1").arg(redirSrv.serverPort())));
+    redirEl.setKey(QStringLiteral("el-secret"));
+    std::unique_ptr<Ai::Reply> redirReply(redirEl.listVoices({}));
+    QTRY_VERIFY_WITH_TIMEOUT(redirReply->isFinished(), 5000);
+    QCOMPARE(redirReply->error().kind, Ai::Error::Refused);
+    QVERIFY(redirReply->error().message.contains(QStringLiteral("redirect"), Qt::CaseInsensitive));
+    QTest::qWait(50);
+    QCOMPARE(targetHits, 0);
+}
+
+void ClothboundTests::elevenLabsStreamingPcmAlignmentAndContinuity() {
+    // 1. Direct unit test of AudioPcm::PcmStreamAligner on arbitrary odd-byte fragments.
+    {
+        AudioPcm::PcmStreamAligner aligner;
+        const QByteArray expected("\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a", 10);
+        QByteArray rebuilt;
+        const QList<QByteArray> slices = {
+            expected.mid(0, 1),  // 1 byte -> 0 emitted, 1 carried
+            expected.mid(1, 3),  // 1+3=4 -> 4 emitted
+            expected.mid(4, 3),  // 3 -> 2 emitted, 1 carried
+            expected.mid(7, 2),  // 1+2=3 -> 2 emitted, 1 carried
+            expected.mid(9, 1),  // 1+1=2 -> 2 emitted
+        };
+        for (const QByteArray &slice : slices) {
+            const QByteArray out = aligner.feed(slice);
+            QCOMPARE(out.size() & 1, 0);
+            rebuilt.append(out);
+        }
+        QCOMPARE(rebuilt, expected);
+        aligner.feed(QByteArray(1, '\x7f'));
+        aligner.reset();
+        QCOMPARE(aligner.feed(QByteArray("\x11\x22", 2)), QByteArray("\x11\x22", 2));
+    }
+
+    // 2. Live HTTP/1.1 chunked PCM stream split across odd-byte TCP packets + x-character-count + continuity.
+    QByteArray expectedPcm(16, '\0');
+    for (int i = 0; i < 16; ++i)
+        expectedPcm[i] = char(i + 1);
+
+    QTcpServer chunkSrv;
+    QVERIFY(chunkSrv.listen(QHostAddress::LocalHost));
+    QByteArray capturedPath;
+    QByteArray capturedApiKey;
+    QByteArray capturedBody;
+    connect(&chunkSrv, &QTcpServer::newConnection, &chunkSrv, [&] {
+        while (QTcpSocket *s = chunkSrv.nextPendingConnection()) {
+            auto buf = std::make_shared<QByteArray>();
+            auto sent = std::make_shared<bool>(false);
+            connect(s, &QTcpSocket::readyRead, s, [&, s, buf, sent] {
+                if (*sent)
+                    return;
+                *buf += s->readAll();
+                const qsizetype hdrEnd = buf->indexOf("\r\n\r\n");
+                if (hdrEnd < 0)
+                    return;
+                const QList<QByteArray> lines = buf->left(hdrEnd).split('\n');
+                const QList<QByteArray> reqLine = lines.value(0).trimmed().split(' ');
+                int contentLen = 0;
+                QByteArray keyHdr;
+                for (const QByteArray &line : lines.mid(1)) {
+                    const qsizetype c = line.indexOf(':');
+                    if (c <= 0)
+                        continue;
+                    const QByteArray k = line.left(c).trimmed().toLower();
+                    const QByteArray v = line.mid(c + 1).trimmed();
+                    if (k == "content-length")
+                        contentLen = v.toInt();
+                    else if (k == "xi-api-key")
+                        keyHdr = v;
+                }
+                if (buf->size() < hdrEnd + 4 + contentLen)
+                    return;
+                *sent = true;
+                capturedPath = reqLine.value(1);
+                capturedApiKey = keyHdr;
+                capturedBody = buf->mid(hdrEnd + 4, contentLen);
+
+                auto writeChunk = [](QTcpSocket *sock, const QByteArray &data) {
+                    sock->write(QByteArray::number(data.size(), 16) + "\r\n" + data + "\r\n");
+                    sock->flush();
+                };
+                s->write("HTTP/1.1 200 OK\r\n"
+                         "Content-Type: application/octet-stream\r\n"
+                         "Transfer-Encoding: chunked\r\n"
+                         "x-character-count: 42\r\n"
+                         "Connection: close\r\n\r\n");
+                writeChunk(s, expectedPcm.mid(0, 3));
+                QPointer<QTcpSocket> sp(s);
+                QTimer::singleShot(15, s, [sp, writeChunk, expectedPcm] {
+                    if (sp)
+                        writeChunk(sp, expectedPcm.mid(3, 5));
+                });
+                QTimer::singleShot(30, s, [sp, writeChunk, expectedPcm] {
+                    if (sp)
+                        writeChunk(sp, expectedPcm.mid(8, 1));
+                });
+                QTimer::singleShot(45, s, [sp, writeChunk, expectedPcm] {
+                    if (sp) {
+                        writeChunk(sp, expectedPcm.mid(9, 7));
+                        sp->write("0\r\n\r\n");
+                        sp->flush();
+                        sp->disconnectFromHost();
+                    }
+                });
+            });
+            connect(s, &QTcpSocket::disconnected, s, &QTcpSocket::deleteLater);
+        }
+    });
+
+    ElevenLabsProvider streamEl(nullptr, QUrl(QStringLiteral("http://127.0.0.1:%1/v1").arg(chunkSrv.serverPort())));
+    streamEl.setKey(QStringLiteral("el-stream-key"));
+
+    Ai::SpeechRequest req;
+    req.voice = QStringLiteral("elevenlabs:21m00Tcm4TlvDq8ikWAM");
+    req.text = QStringLiteral("The harbour lights glimmered in the mist.");
+    req.previousText = QStringLiteral("Earlier that afternoon the fog rolled in.");
+    req.nextText = QStringLiteral("A bell tolled across the dark water.");
+    req.style = QStringLiteral("calm and evocative");
+    req.stream = true;
+
+    {
+        std::unique_ptr<Ai::Reply> streamReply(streamEl.synthesize(req));
+        QList<qsizetype> chunkSizes;
+        QByteArray streamedAudio;
+        connect(streamReply.get(), &Ai::Reply::audioReceived, this, [&](const QByteArray &pcm) {
+            chunkSizes.append(pcm.size());
+            streamedAudio.append(pcm);
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(streamReply->isFinished(), 5000);
+        QVERIFY2(!streamReply->error(), qPrintable(streamReply->error().message));
+        QVERIFY(!chunkSizes.isEmpty());
+        for (qsizetype sz : chunkSizes) {
+            QVERIFY(sz > 0);
+            QCOMPARE(sz & 1, qsizetype(0));
+        }
+        QCOMPARE(streamedAudio, expectedPcm);
+        QCOMPARE(streamReply->audio(), expectedPcm);
+        QCOMPARE(streamReply->sampleRate(), 24000);
+        QCOMPARE(streamReply->usage().inputTokens, qint64(42));
+        QVERIFY(streamReply->usage().audioTokens >= 1);
+    }
+    QCOMPARE(capturedPath, QByteArray("/v1/text-to-speech/21m00Tcm4TlvDq8ikWAM/stream?output_format=pcm_24000"));
+    QCOMPARE(capturedApiKey, QByteArray("el-stream-key"));
+    const QJsonObject sentJson = QJsonDocument::fromJson(capturedBody).object();
+    QCOMPARE(sentJson.value(QStringLiteral("model_id")).toString(), QStringLiteral("eleven_multilingual_v2"));
+    QCOMPARE(sentJson.value(QStringLiteral("previous_text")).toString(), req.previousText);
+    QCOMPARE(sentJson.value(QStringLiteral("next_text")).toString(), req.nextText);
+    chunkSrv.close();
+
+    // 3. Economy Flash v2.5 switch, eleven_v3 selector, 403 pcm_24000 -> pcm_16000 session fallback,
+    //    and path-traversal voice ID rejection.
+    FakeServer elSrv;
+    ElevenLabsProvider el(nullptr, QUrl(elSrv.origin() + QStringLiteral("/v1")));
+    el.setKey(QStringLiteral("el-live"));
+
+    // Economy -> eleven_flash_v2_5
+    elSrv.responses.append({200, "application/octet-stream", QByteArray(64, '\x12'), {{"x-character-count", "11"}}});
+    Ai::SpeechRequest ecoReq;
+    ecoReq.voice = QStringLiteral("elevenlabs:voiceA_1");
+    ecoReq.text = QStringLiteral("Quick clip.");
+    ecoReq.economy = true;
+    {
+        std::unique_ptr<Ai::Reply> ecoReply(el.synthesize(ecoReq));
+        QTRY_VERIFY_WITH_TIMEOUT(ecoReply->isFinished(), 5000);
+        QVERIFY2(!ecoReply->error(), qPrintable(ecoReply->error().message));
+        const QJsonObject body = QJsonDocument::fromJson(elSrv.requests.last().body).object();
+        QCOMPARE(body.value(QStringLiteral("model_id")).toString(), QStringLiteral("eleven_flash_v2_5"));
+        QCOMPARE(ecoReply->usage().inputTokens, qint64(11));
+    }
+
+    // eleven_v3 selector keeps discrete stability 0.50.
+    el.setStandardModel(QStringLiteral("eleven_v3"));
+    elSrv.responses.append({200, "application/octet-stream", QByteArray(64, '\x14')});
+    Ai::SpeechRequest v3Req;
+    v3Req.voice = QStringLiteral("elevenlabs:voiceA_1");
+    v3Req.text = QStringLiteral("Expressive scene.");
+    v3Req.style = QStringLiteral("dramatic and intense");
+    {
+        std::unique_ptr<Ai::Reply> v3Reply(el.synthesize(v3Req));
+        QTRY_VERIFY_WITH_TIMEOUT(v3Reply->isFinished(), 5000);
+        QVERIFY2(!v3Reply->error(), qPrintable(v3Reply->error().message));
+        const QJsonObject body = QJsonDocument::fromJson(elSrv.requests.last().body).object();
+        QCOMPARE(body.value(QStringLiteral("model_id")).toString(), QStringLiteral("eleven_v3"));
+        QCOMPARE(body.value(QStringLiteral("voice_settings")).toObject().value(QStringLiteral("stability")).toDouble(),
+                 0.50);
+    }
+
+    // Free-tier 403 output_format_not_allowed -> transparent retry with pcm_16000 + remembered for session.
+    elSrv.responses.append(
+        {403, "application/json",
+         R"({"detail":{"status":"output_format_not_allowed","message":"pcm_24000 requires Pro tier"}})"});
+    elSrv.responses.append({200, "application/octet-stream", QByteArray(320, '\x21')});
+    elSrv.responses.append({200, "application/octet-stream", QByteArray(160, '\x22')});
+    {
+        const int beforeReqs = int(elSrv.requests.size());
+        std::unique_ptr<Ai::Reply> fbReply(el.synthesize(v3Req));
+        QTRY_VERIFY_WITH_TIMEOUT(fbReply->isFinished(), 5000);
+        QVERIFY2(!fbReply->error(), qPrintable(fbReply->error().message));
+        QCOMPARE(fbReply->sampleRate(), 16000);
+        QCOMPARE(fbReply->audio().size(), qsizetype(320));
+        QVERIFY(el.usePcm16Fallback());
+        QCOMPARE(int(elSrv.requests.size()) - beforeReqs, 2);
+        QVERIFY(elSrv.requests[beforeReqs].path.contains("output_format=pcm_24000"));
+        QVERIFY(elSrv.requests[beforeReqs + 1].path.contains("output_format=pcm_16000"));
+
+        // Subsequent request immediately uses pcm_16000 without wasting a 403 round-trip.
+        std::unique_ptr<Ai::Reply> nextReply(el.synthesize(v3Req));
+        QTRY_VERIFY_WITH_TIMEOUT(nextReply->isFinished(), 5000);
+        QVERIFY2(!nextReply->error(), qPrintable(nextReply->error().message));
+        QCOMPARE(nextReply->sampleRate(), 16000);
+        QVERIFY(elSrv.requests.last().path.contains("output_format=pcm_16000"));
+    }
+
+    // Path traversal & invalid voice IDs rejected locally (zero HTTP requests sent).
+    const int reqsBeforeInvalid = int(elSrv.requests.size());
+    for (const QString &badId : {QStringLiteral("elevenlabs:../admin"), QStringLiteral("elevenlabs:foo/bar"),
+                                 QStringLiteral("elevenlabs:bad?x=1"), QStringLiteral("elevenlabs:")}) {
+        Ai::SpeechRequest badReq;
+        badReq.voice = badId;
+        badReq.text = QStringLiteral("Nope");
+        std::unique_ptr<Ai::Reply> badReply(el.synthesize(badReq));
+        QTRY_VERIFY_WITH_TIMEOUT(badReply->isFinished(), 5000);
+        QCOMPARE(badReply->error().kind, Ai::Error::Invalid);
+    }
+    QCOMPARE(int(elSrv.requests.size()), reqsBeforeInvalid);
+}
+
+void ClothboundTests::elevenLabsVoiceDesignAndForget() {
+    qputenv("CLOTHBOUND_MUTE", "1");
+    FakeServer elSrv;
+    ElevenLabsProvider el(nullptr, QUrl(elSrv.origin() + QStringLiteral("/v1")));
+    el.setKey(QStringLiteral("el-design-key"));
+
+    const QByteArray pcm0(480, '\x11');
+    const QByteArray pcm1(480, '\x22');
+    const QByteArray pcm2(480, '\x33');
+    const QJsonObject designResp{
+        {QStringLiteral("previews"),
+         QJsonArray{
+             QJsonObject{{QStringLiteral("generated_voice_id"), QStringLiteral("gen_prev_0")},
+                         {QStringLiteral("audio_base_64"), QString::fromLatin1(pcm0.toBase64())},
+                         {QStringLiteral("duration_secs"), 1.2}},
+             QJsonObject{{QStringLiteral("generated_voice_id"), QStringLiteral("gen_prev_1")},
+                         {QStringLiteral("audio_base_64"), QString::fromLatin1(pcm1.toBase64())},
+                         {QStringLiteral("duration_secs"), 1.4}},
+             QJsonObject{{QStringLiteral("generated_voice_id"), QStringLiteral("gen_prev_2")},
+                         {QStringLiteral("audio_base_64"), QString::fromLatin1(pcm2.toBase64())},
+                         {QStringLiteral("duration_secs"), 1.5}},
+         }}};
+
+    // 1. Direct provider design() pads short descriptions (<20 chars) & sample texts (<100 chars),
+    //    returns 3 previews without consuming a voice slot, then savePreview() + forget().
+    elSrv.responses.append({200, "application/json", QJsonDocument(designResp).toJson(QJsonDocument::Compact)});
+    Ai::VoiceDesign spec;
+    spec.name = QStringLiteral("Harbour Captain");
+    spec.description = QStringLiteral("Warm voice");  // intentionally < 20 chars
+    spec.gender = QStringLiteral("male");
+    spec.language = QStringLiteral("en-GB");
+    spec.sampleText = QStringLiteral("Short sample.");  // intentionally < 100 chars
+    {
+        std::unique_ptr<Ai::Reply> designReply(el.design(spec));
+        QTRY_VERIFY_WITH_TIMEOUT(designReply->isFinished(), 5000);
+        QVERIFY2(!designReply->error(), qPrintable(designReply->error().message));
+        QCOMPARE(elSrv.requests.last().path, QByteArray("/v1/text-to-voice/design?output_format=pcm_24000"));
+        const QJsonObject sent = QJsonDocument::fromJson(elSrv.requests.last().body).object();
+        QCOMPARE(sent.value(QStringLiteral("model_id")).toString(), QStringLiteral("eleven_multilingual_ttv_v2"));
+        QVERIFY(sent.value(QStringLiteral("voice_description")).toString().size() >= 20);
+        QVERIFY(sent.value(QStringLiteral("text")).toString().size() >= 100);
+        QCOMPARE(designReply->previews().size(), 3);
+        QCOMPARE(designReply->previews()[0].generatedVoiceId, QStringLiteral("gen_prev_0"));
+        QCOMPARE(designReply->previews()[0].pcm, pcm0);
+        QCOMPARE(designReply->previews()[2].generatedVoiceId, QStringLiteral("gen_prev_2"));
+        QCOMPARE(designReply->previews()[2].pcm, pcm2);
+        QCOMPARE(designReply->audio(), pcm0);
+    }
+
+    elSrv.responses.append({200, "application/json", R"({"voice_id":"savedElVoice77","name":"Harbour Captain"})"});
+    {
+        std::unique_ptr<Ai::Reply> saveReply(el.savePreview(spec, QStringLiteral("gen_prev_2")));
+        QTRY_VERIFY_WITH_TIMEOUT(saveReply->isFinished(), 5000);
+        QVERIFY2(!saveReply->error(), qPrintable(saveReply->error().message));
+        QCOMPARE(elSrv.requests.last().path, QByteArray("/v1/text-to-voice"));
+        const QJsonObject sent = QJsonDocument::fromJson(elSrv.requests.last().body).object();
+        QCOMPARE(sent.value(QStringLiteral("generated_voice_id")).toString(), QStringLiteral("gen_prev_2"));
+        QCOMPARE(saveReply->voices().size(), 1);
+        QCOMPARE(saveReply->voices()[0].id, QStringLiteral("elevenlabs:savedElVoice77"));
+        QCOMPARE(saveReply->voices()[0].provider, QStringLiteral("elevenlabs"));
+        QVERIFY(saveReply->voices()[0].designed);
+    }
+
+    // forget() accepts 200 and 404, and rejects path traversal locally.
+    elSrv.responses.append({200, "application/json", R"({"status":"ok"})"});
+    {
+        std::unique_ptr<Ai::Reply> delOk(el.forget(QStringLiteral("elevenlabs:savedElVoice77")));
+        QTRY_VERIFY_WITH_TIMEOUT(delOk->isFinished(), 5000);
+        QVERIFY(!delOk->error());
+        QCOMPARE(elSrv.requests.last().method, QByteArray("DELETE"));
+        QCOMPARE(elSrv.requests.last().path, QByteArray("/v1/voices/savedElVoice77"));
+    }
+    elSrv.responses.append({404, "application/json", R"({"detail":"Not found"})"});
+    {
+        std::unique_ptr<Ai::Reply> del404(el.forget(QStringLiteral("elevenlabs:alreadyGone")));
+        QTRY_VERIFY_WITH_TIMEOUT(del404->isFinished(), 5000);
+        QVERIFY(!del404->error());
+    }
+    {
+        const int before = int(elSrv.requests.size());
+        std::unique_ptr<Ai::Reply> delBad(el.forget(QStringLiteral("elevenlabs:../../etc/passwd")));
+        QTRY_VERIFY_WITH_TIMEOUT(delBad->isFinished(), 5000);
+        QCOMPARE(delBad->error().kind, Ai::Error::Invalid);
+        QCOMPARE(int(elSrv.requests.size()), before);
+    }
+
+    // 2. End-to-end VoiceCatalog preview-before-save flow with ElevenLabs (Option 2(a)).
+    const QByteArray origElEnv = qgetenv("ELEVENLABS_API_KEY");
+    const QByteArray origGemEnv = qgetenv("GEMINI_API_KEY");
+    const QString settingsPath =
+        QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) + QStringLiteral("/settings.ini");
+    auto restoreSettings = qScopeGuard([&] {
+        if (origElEnv.isEmpty())
+            qunsetenv("ELEVENLABS_API_KEY");
+        else
+            qputenv("ELEVENLABS_API_KEY", origElEnv);
+        if (origGemEnv.isEmpty())
+            qunsetenv("GEMINI_API_KEY");
+        else
+            qputenv("GEMINI_API_KEY", origGemEnv);
+        QSettings(settingsPath, QSettings::IniFormat).remove(QStringLiteral("ai"));
+    });
+    qunsetenv("ELEVENLABS_API_KEY");
+    qunsetenv("GEMINI_API_KEY");
+    QSettings(settingsPath, QSettings::IniFormat).remove(QStringLiteral("ai"));
+
+    QTemporaryDir dir;
+    Library library(dir.filePath(QStringLiteral("data")), dir.filePath(QStringLiteral("cache")));
+    QVERIFY(library.open());
+    BookScheme scheme;
+    Reader reader(&library, &scheme);
+    MemoryKeyStore keys;
+    keys.save(QStringLiteral("elevenlabs"), QStringLiteral("el-design-key"));
+    GeminiProvider gemini;
+    AiServices services(&gemini, &keys, library.database().connectionName());
+    services.registerCloudProvider(QStringLiteral("elevenlabs"), &el);
+    services.setCloudVoiceProvider(QStringLiteral("elevenlabs"));
+    AudioCache cache(dir.filePath(QStringLiteral("audio")), library.database().connectionName());
+    VoiceCatalog catalog(&services, &cache, &reader, library.database().connectionName(),
+                         dir.filePath(QStringLiteral("voices.json")));
+    catalog.m_player->setHeadless(true);
+
+    elSrv.responses.append({200, "application/json", QJsonDocument(designResp).toJson(QJsonDocument::Compact)});
+    catalog.design(QVariantMap{{QStringLiteral("name"), QStringLiteral("Coastal Voice")},
+                               {QStringLiteral("description"), QStringLiteral("Calm coastal narrator in his fifties.")},
+                               {QStringLiteral("gender"), QStringLiteral("male")},
+                               {QStringLiteral("language"), QStringLiteral("en-GB")}});
+    QTRY_COMPARE_WITH_TIMEOUT(catalog.casting(), QStringLiteral("previewing"), 5000);
+    QCOMPARE(catalog.designPreviews().size(), 3);
+    QCOMPARE(catalog.selectedDesignPreview(), 0);
+
+    // Audition preview #2 before saving.
+    catalog.previewDesignOption(2);
+    QCOMPARE(catalog.selectedDesignPreview(), 2);
+
+    // Accept preview #2 -> calls POST /v1/text-to-voice and persists into SQLite with provider="elevenlabs".
+    elSrv.responses.append({200, "application/json", R"({"voice_id":"keptEl99","name":"Coastal Voice"})"});
+    catalog.acceptDesignPreview(2);
+    QTRY_COMPARE_WITH_TIMEOUT(catalog.casting(), QStringLiteral("designed"), 5000);
+    QCOMPARE(catalog.designed().value(QStringLiteral("id")).toString(), QStringLiteral("elevenlabs:keptEl99"));
+    QCOMPARE(catalog.designed().value(QStringLiteral("provider")).toString(), QStringLiteral("elevenlabs"));
+    QCOMPARE(catalog.designedVoices().size(), 1);
+    QSqlQuery q(library.database());
+    QVERIFY(q.exec(QStringLiteral("SELECT provider FROM designed_voices WHERE id = 'elevenlabs:keptEl99'")));
+    QVERIFY(q.next());
+    QCOMPARE(q.value(0).toString(), QStringLiteral("elevenlabs"));
+}
+
+void ClothboundTests::openAiAll13VoicesPcmStreamingAndPersonaDesigner() {
+    qputenv("CLOTHBOUND_MUTE", "1");
+
+    // 1. All 13 official OpenAI voices, prefixed "openai:", Marin & Cedar flagship defaults first.
+    const QList<Ai::Voice> voices = OpenAiCompatProvider::builtinOpenAiVoices();
+    QCOMPARE(voices.size(), 13);
+    QCOMPARE(voices[0].id, QStringLiteral("openai:marin"));
+    QCOMPARE(voices[0].gender, QStringLiteral("female"));
+    QCOMPARE(voices[1].id, QStringLiteral("openai:cedar"));
+    QCOMPARE(voices[1].gender, QStringLiteral("male"));
+    QSet<QString> ids;
+    for (const Ai::Voice &v : voices) {
+        QVERIFY(v.id.startsWith(QStringLiteral("openai:")));
+        QCOMPARE(v.provider, QStringLiteral("openai"));
+        QCOMPARE(v.persona, QStringLiteral("Storyteller"));
+        ids.insert(v.id);
+    }
+    for (const char *expected : {"openai:marin", "openai:cedar", "openai:alloy", "openai:ash", "openai:ballad",
+                                 "openai:coral", "openai:echo", "openai:fable", "openai:nova", "openai:onyx",
+                                 "openai:sage", "openai:shimmer", "openai:verse"}) {
+        QVERIFY2(ids.contains(QString::fromLatin1(expected)), expected);
+    }
+
+    OpenAiCompatProvider defOai(OpenAiCompatProvider::Preset::OpenAi);
+    QVERIFY(defOai.supportsStreaming());
+    QVERIFY(defOai.voiceDesigner() != nullptr);
+    OpenAiCompatProvider defOr(OpenAiCompatProvider::Preset::OpenRouter);
+    QVERIFY(!defOr.supportsStreaming());
+    QVERIFY(defOr.voiceDesigner() == nullptr);
+
+    // 2. Real-time chunked 24 kHz PCM streaming split across odd-byte packets.
+    QByteArray expectedPcm(20, '\0');
+    for (int i = 0; i < 20; ++i)
+        expectedPcm[i] = char(0x30 + i);
+    QTcpServer pcmSrv;
+    QVERIFY(pcmSrv.listen(QHostAddress::LocalHost));
+    QByteArray capturedBody;
+    connect(&pcmSrv, &QTcpServer::newConnection, &pcmSrv, [&] {
+        while (QTcpSocket *s = pcmSrv.nextPendingConnection()) {
+            auto buf = std::make_shared<QByteArray>();
+            auto sent = std::make_shared<bool>(false);
+            connect(s, &QTcpSocket::readyRead, s, [&, s, buf, sent] {
+                if (*sent)
+                    return;
+                *buf += s->readAll();
+                const qsizetype hdrEnd = buf->indexOf("\r\n\r\n");
+                if (hdrEnd < 0)
+                    return;
+                const QList<QByteArray> lines = buf->left(hdrEnd).split('\n');
+                int contentLen = 0;
+                for (const QByteArray &line : lines.mid(1)) {
+                    const qsizetype c = line.indexOf(':');
+                    if (c > 0 && line.left(c).trimmed().toLower() == "content-length")
+                        contentLen = line.mid(c + 1).trimmed().toInt();
+                }
+                if (buf->size() < hdrEnd + 4 + contentLen)
+                    return;
+                *sent = true;
+                capturedBody = buf->mid(hdrEnd + 4, contentLen);
+                auto writeChunk = [](QTcpSocket *sock, const QByteArray &data) {
+                    sock->write(QByteArray::number(data.size(), 16) + "\r\n" + data + "\r\n");
+                    sock->flush();
+                };
+                s->write("HTTP/1.1 200 OK\r\n"
+                         "Content-Type: application/octet-stream\r\n"
+                         "Transfer-Encoding: chunked\r\n"
+                         "Connection: close\r\n\r\n");
+                writeChunk(s, expectedPcm.mid(0, 3));
+                QPointer<QTcpSocket> sp(s);
+                QTimer::singleShot(15, s, [sp, writeChunk, expectedPcm] {
+                    if (sp)
+                        writeChunk(sp, expectedPcm.mid(3, 9));
+                });
+                QTimer::singleShot(30, s, [sp, writeChunk, expectedPcm] {
+                    if (sp) {
+                        writeChunk(sp, expectedPcm.mid(12, 8));
+                        sp->write("0\r\n\r\n");
+                        sp->flush();
+                        sp->disconnectFromHost();
+                    }
+                });
+            });
+            connect(s, &QTcpSocket::disconnected, s, &QTcpSocket::deleteLater);
+        }
+    });
+
+    OpenAiCompatProvider streamOai(OpenAiCompatProvider::Preset::OpenAi, nullptr,
+                                   QUrl(QStringLiteral("http://127.0.0.1:%1/v1").arg(pcmSrv.serverPort())));
+    streamOai.setKey(QStringLiteral("sk-oai-stream"));
+    Ai::SpeechRequest streamReq;
+    streamReq.voice = QStringLiteral("openai:marin");
+    streamReq.text = QStringLiteral("Streaming PCM from OpenAI.");
+    streamReq.style = QStringLiteral("warm and steady");
+    streamReq.stream = true;
+    {
+        std::unique_ptr<Ai::Reply> streamReply(streamOai.synthesize(streamReq));
+        QList<qsizetype> seenSizes;
+        connect(streamReply.get(), &Ai::Reply::audioReceived, this,
+                [&](const QByteArray &c) { seenSizes.append(c.size()); });
+        QTRY_VERIFY_WITH_TIMEOUT(streamReply->isFinished(), 5000);
+        QVERIFY2(!streamReply->error(), qPrintable(streamReply->error().message));
+        QVERIFY(!seenSizes.isEmpty());
+        for (qsizetype sz : seenSizes)
+            QCOMPARE(sz & 1, qsizetype(0));
+        QCOMPARE(streamReply->audio(), expectedPcm);
+        QCOMPARE(streamReply->sampleRate(), 24000);
+    }
+    const QJsonObject sentStream = QJsonDocument::fromJson(capturedBody).object();
+    QCOMPARE(sentStream.value(QStringLiteral("voice")).toString(), QStringLiteral("marin"));
+    QCOMPARE(sentStream.value(QStringLiteral("response_format")).toString(), QStringLiteral("pcm"));
+    QCOMPARE(sentStream.value(QStringLiteral("instructions")).toString(), QStringLiteral("warm and steady"));
+    pcmSrv.close();
+
+    // 3. Instructions-backed Voice Designer + merged Director mood + SQLite persistence & restart hydration.
+    const QByteArray origOaiEnv = qgetenv("OPENAI_API_KEY");
+    const QByteArray origGemEnv2 = qgetenv("GEMINI_API_KEY");
+    const QString settingsPath =
+        QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) + QStringLiteral("/settings.ini");
+    auto restoreSettings = qScopeGuard([&] {
+        if (origOaiEnv.isEmpty())
+            qunsetenv("OPENAI_API_KEY");
+        else
+            qputenv("OPENAI_API_KEY", origOaiEnv);
+        if (origGemEnv2.isEmpty())
+            qunsetenv("GEMINI_API_KEY");
+        else
+            qputenv("GEMINI_API_KEY", origGemEnv2);
+        QSettings(settingsPath, QSettings::IniFormat).remove(QStringLiteral("ai"));
+    });
+    qunsetenv("OPENAI_API_KEY");
+    qunsetenv("GEMINI_API_KEY");
+    QSettings(settingsPath, QSettings::IniFormat).remove(QStringLiteral("ai"));
+
+    FakeServer oaiSrv;
+    OpenAiCompatProvider oai(OpenAiCompatProvider::Preset::OpenAi, nullptr,
+                             QUrl(oaiSrv.origin() + QStringLiteral("/v1")));
+    oai.setKey(QStringLiteral("sk-oai-designer"));
+
+    QTemporaryDir dir;
+    Library library(dir.filePath(QStringLiteral("data")), dir.filePath(QStringLiteral("cache")));
+    QVERIFY(library.open());
+    BookScheme scheme;
+    Reader reader(&library, &scheme);
+    MemoryKeyStore keys;
+    keys.save(QStringLiteral("openai"), QStringLiteral("sk-oai-designer"));
+    GeminiProvider gemini;
+    AiServices services(&gemini, &keys, library.database().connectionName());
+    services.registerCloudProvider(QStringLiteral("openai"), &oai);
+    services.setCloudVoiceProvider(QStringLiteral("openai"));
+    AudioCache cache(dir.filePath(QStringLiteral("audio")), library.database().connectionName());
+    VoiceCatalog catalog(&services, &cache, &reader, library.database().connectionName(),
+                         dir.filePath(QStringLiteral("voices.json")));
+    catalog.m_player->setHeadless(true);
+
+    // Design via VoiceCatalog -> 1-step "designed" with live 24 kHz PCM preview.
+    oaiSrv.responses.append({200, "application/octet-stream", QByteArray(480, '\x18')});
+    catalog.design(QVariantMap{
+        {QStringLiteral("name"), QStringLiteral("Inspector Grey")},
+        {QStringLiteral("description"), QStringLiteral("Dry, crisp British baritone with wry understatement.")},
+        {QStringLiteral("gender"), QStringLiteral("male")},
+        {QStringLiteral("language"), QStringLiteral("en-GB")},
+        {QStringLiteral("sampleText"), QStringLiteral("The clue lay hidden beside the fireplace.")},
+    });
+    QTRY_COMPARE_WITH_TIMEOUT(catalog.casting(), QStringLiteral("designed"), 5000);
+    const QString designedId = catalog.designed().value(QStringLiteral("id")).toString();
+    QVERIFY2(designedId.startsWith(QStringLiteral("openai:designed:")), qPrintable(designedId));
+    QCOMPARE(catalog.designed().value(QStringLiteral("provider")).toString(), QStringLiteral("openai"));
+    QVERIFY(!catalog.designed().value(QStringLiteral("baseVoice")).toString().isEmpty());
+    QVERIFY(catalog.designed().value(QStringLiteral("instructions")).toString().contains(QStringLiteral("Dry, crisp")));
+
+    // Synthesize with the designed persona + Director mood -> merges persona instructions & mood!
+    oaiSrv.responses.append({200, "application/octet-stream", QByteArray(320, '\x19')});
+    Ai::SpeechRequest personaReq;
+    personaReq.voice = designedId;
+    personaReq.text = QStringLiteral("Look closer at the latch.");
+    personaReq.style = QStringLiteral("hushed and tense");
+    {
+        std::unique_ptr<Ai::Reply> pReply(oai.synthesize(personaReq));
+        QTRY_VERIFY_WITH_TIMEOUT(pReply->isFinished(), 5000);
+        QVERIFY2(!pReply->error(), qPrintable(pReply->error().message));
+        const QJsonObject sent = QJsonDocument::fromJson(oaiSrv.requests.last().body).object();
+        QCOMPARE(sent.value(QStringLiteral("voice")).toString(), QStringLiteral("cedar"));
+        const QString instr = sent.value(QStringLiteral("instructions")).toString();
+        QVERIFY2(instr.contains(QStringLiteral("Dry, crisp")), qPrintable(instr));
+        QVERIFY2(instr.contains(QStringLiteral("hushed and tense")), qPrintable(instr));
+    }
+
+    // Restart simulation without voices.json: proves pure SQLite designed_voices rehydration!
+    QFile::remove(dir.filePath(QStringLiteral("voices.json")));
+    {
+        OpenAiCompatProvider oaiRestart(OpenAiCompatProvider::Preset::OpenAi, nullptr,
+                                        QUrl(oaiSrv.origin() + QStringLiteral("/v1")));
+        oaiRestart.setKey(QStringLiteral("sk-oai-designer"));
+        GeminiProvider gemRestart;
+        AiServices svcRestart(&gemRestart, &keys, library.database().connectionName());
+        svcRestart.registerCloudProvider(QStringLiteral("openai"), &oaiRestart);
+        svcRestart.setCloudVoiceProvider(QStringLiteral("openai"));
+        VoiceCatalog catRestart(&svcRestart, &cache, &reader, library.database().connectionName(),
+                                dir.filePath(QStringLiteral("voices.json")));
+        QCOMPARE(catRestart.designedVoices().size(), 1);
+        QCOMPARE(catRestart.designedVoices()[0].toMap().value(QStringLiteral("id")).toString(), designedId);
+
+        oaiSrv.responses.append({200, "application/octet-stream", QByteArray(200, '\x1a')});
+        std::unique_ptr<Ai::Reply> rReply(oaiRestart.synthesize(personaReq));
+        QTRY_VERIFY_WITH_TIMEOUT(rReply->isFinished(), 5000);
+        QVERIFY2(!rReply->error(), qPrintable(rReply->error().message));
+        const QJsonObject sent = QJsonDocument::fromJson(oaiSrv.requests.last().body).object();
+        QCOMPARE(sent.value(QStringLiteral("voice")).toString(), QStringLiteral("cedar"));
+        QVERIFY(sent.value(QStringLiteral("instructions")).toString().contains(QStringLiteral("Dry, crisp")));
+
+        // Forget removes from memory, VoiceCatalog, and SQLite.
+        catRestart.forget(designedId);
+        QTRY_VERIFY_WITH_TIMEOUT(catRestart.designedVoices().isEmpty(), 5000);
+        QSqlQuery checkGone(library.database());
+        QVERIFY(checkGone.exec(QStringLiteral("SELECT COUNT(*) FROM designed_voices WHERE id = '%1'").arg(designedId)));
+        QVERIFY(checkGone.next());
+        QCOMPARE(checkGone.value(0).toInt(), 0);
     }
 }

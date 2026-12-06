@@ -135,11 +135,13 @@ QVariantMap Download::estimate(int first, int last) const {
     const QList<int> chapters = chaptersBetween(first, last);
     for (int chapter : chapters)
         minutes += estimatedMinutes(chapter);
-    const bool local = AiServices::isOnThisComputer(m_narration->voice());
+    const QString voice = m_narration->voice();
+    const bool local = AiServices::isOnThisComputer(voice);
+    const bool flex = !local && AiServices::cloudProviderIdForVoice(voice) == QLatin1String("gemini");
     return {{"chapters", chapters.size()},
             {"minutes", minutes},
             {"local", local},
-            {"cost", local ? 0.0 : m_ai->listeningCost(minutes, m_narration->economy(), true)}};
+            {"cost", local ? 0.0 : m_ai->listeningCostFor(voice, minutes, m_narration->economy(), flex)}};
 }
 
 void Download::setProblem(const QString &problem) {
@@ -157,7 +159,7 @@ void Download::start(int first, int last) {
     if (!m_ai->canSpeakWith(voice)) {
         setProblem(AiServices::isBuiltinVoice(voice) ? tr("This built-in voice isn't downloaded yet.")
                    : AiServices::isStudioVoice(voice) ? tr("This Studio voice needs its model server running.")
-                   : m_ai->describe(int(Ai::Error::NoKey)));
+                   : m_ai->describeFor(m_ai->providerFor(voice), int(Ai::Error::NoKey)));
         return;
     }
     m_chapters = chaptersBetween(first, last);
@@ -168,7 +170,7 @@ void Download::start(int first, int last) {
     m_performance = m_narration->performance();
     m_economy = m_narration->economy();
     m_local = AiServices::isOnThisComputer(m_voice);
-    m_flex = !m_local;
+    m_flex = !m_local && AiServices::cloudProviderIdForVoice(m_voice) == QLatin1String("gemini");
     m_active = true;
     m_paused = false;
     m_finished = false;
@@ -320,7 +322,7 @@ void Download::plan(int chapter, const QList<SpeechBlock> &blocks, const QMap<in
             m_replan.prepend(chapter);
         stopWith(AiServices::isBuiltinVoice(m_voice) ? tr("This built-in voice isn't downloaded yet.")
                  : AiServices::isStudioVoice(m_voice) ? tr("This Studio voice needs its model server running.")
-                 : m_ai->describe(int(Ai::Error::NoKey)));
+                 : m_ai->describeFor(m_ai->providerFor(m_voice), int(Ai::Error::NoKey)));
         return;
     }
     const QString model = speaker->speechModelName(m_economy);
@@ -332,6 +334,7 @@ void Download::plan(int chapter, const QList<SpeechBlock> &blocks, const QMap<in
         breaks.unite(m_cast->breaks(chapter, blocks));
     const QMap<int, QString> blockVoices = m_cast ? m_cast->blockVoices(chapter, blocks) : QMap<int, QString>{};
     m_plannedKeys[chapter].clear();
+    QList<Job> chapterJobs;
     for (const SpeechClip &clip : Speech::clips(chapter, blocks, breaks, 1500, 600, blockVoices, m_voice)) {
         if (clip.pauseMs > 0) {
             m_plannedKeys[chapter].append(QStringLiteral("pause:%1").arg(clip.pauseMs));
@@ -359,13 +362,22 @@ void Download::plan(int chapter, const QList<SpeechBlock> &blocks, const QMap<in
         job.minutes = job.text.size() / charsPerMinute;
         m_plannedKeys[chapter].append(job.key);
         planned += job.minutes;
+        chapterJobs.append(std::move(job));
+    }
+    for (qsizetype i = 0; i < chapterJobs.size(); ++i) {
+        if (i > 0)
+            chapterJobs[i].previousText = Speech::speakable(chapterJobs[i - 1].text).right(250);
+        if (i + 1 < chapterJobs.size())
+            chapterJobs[i].nextText = Speech::speakable(chapterJobs[i + 1].text).left(250);
+    }
+    for (Job &job : chapterJobs) {
         if (!m_cache->lookupPath(job.key).isEmpty()) {
             m_minutesReady += job.minutes;  // heard or downloaded before
         } else if (m_cache->isStoring(job.key)) {
             m_storingJobs.insert(job.key, job);
             m_minutesReady += job.minutes;
         } else {
-            m_queue.append(job);
+            m_queue.append(std::move(job));
         }
     }
     // The chapter's length was a guess until now.
@@ -392,7 +404,7 @@ void Download::pump() {
             emit progressChanged();
             continue;
         }
-        const double cost = m_local ? 0.0 : m_ai->listeningCost(job.minutes, m_economy, m_flex);
+        const double cost = m_local ? 0.0 : m_ai->listeningCostFor(job.voice, job.minutes, m_economy, m_flex);
         if (!m_local && !m_ai->fitsBudget(cost)) {
             m_queue.prepend(job);
             stopWith(m_ai->describe(int(Ai::Error::Budget)));
@@ -401,6 +413,8 @@ void Download::pump() {
         Ai::SpeechRequest request;
         request.feature = QStringLiteral("download");
         request.text = Speech::speakable(job.text);
+        request.previousText = job.previousText;
+        request.nextText = job.nextText;
         request.style = job.style;
         request.voice = job.voice;
         request.economy = m_economy;
@@ -411,7 +425,7 @@ void Download::pump() {
         Ai::SpeechSynthesizer *speaker = m_ai->speechFor(job.voice);
         if (!speaker) {
             m_queue.prepend(job);
-            stopWith(m_ai->describe(int(Ai::Error::NoKey)));
+            stopWith(m_ai->describeFor(m_ai->providerFor(job.voice), int(Ai::Error::NoKey)));
             return;
         }
         Ai::Reply *reply = speaker->synthesize(request);
@@ -460,6 +474,9 @@ void Download::failed(Job job, const Ai::Error &error) {
         stopWith(tr("The download was paused."));
         return;
     }
+    Ai::Provider *jobProvider = m_ai->providerFor(job.voice);
+    const QString who =
+        jobProvider ? AiServices::displayNameForProvider(jobProvider->id(), jobProvider) : m_ai->providerName();
     job.tries += 1;
     switch (error.kind) {
     case Ai::Error::Limited:
@@ -467,19 +484,20 @@ void Download::failed(Job job, const Ai::Error &error) {
         // Busy or briefly broken: wait a little longer each time, then go on.
         m_queue.prepend(job);
         if (job.tries <= 4) {
-            setProblem(error.kind == Ai::Error::Limited ? tr("Gemini's limit for your key was reached; going on in a moment.")
-                                                         : tr("Gemini had a problem; trying again in a moment."));
+            setProblem(error.kind == Ai::Error::Limited
+                           ? tr("%1's limit for your key was reached; going on in a moment.").arg(who)
+                           : tr("%1 had a problem; trying again in a moment.").arg(who));
             const int delayMs = error.retryAfterSeconds > 0 ? qBound(1000, error.retryAfterSeconds * 1000, 120000)
                                                             : 15000 * job.tries;
             m_retry.start(delayMs);
             return;
         }
-        stopWith(m_ai->describe(int(error.kind), error.message));
+        stopWith(m_ai->describeFor(jobProvider, int(error.kind), error.message));
         return;
     default:
         // Never silently switch off Flex (2x cost); keep the job queued and pause with the error.
         m_queue.prepend(job);
-        stopWith(m_ai->describe(int(error.kind), error.message));
+        stopWith(m_ai->describeFor(jobProvider, int(error.kind), error.message));
     }
 }
 

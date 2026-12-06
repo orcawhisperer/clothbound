@@ -80,14 +80,19 @@ QString Cast::family() const {
         return QStringLiteral("kokoro");
     if (m_narrator.isEmpty() || AiServices::isOnThisComputer(m_narrator))
         return {};
-    return QStringLiteral("gemini");
+    return AiServices::cloudProviderIdForVoice(m_narrator);
 }
 
 bool Cast::voiceMatchesFamily(const QString &voice, const QString &family) {
     if (family == QLatin1String("kokoro"))
         return voice.startsWith(QLatin1String("builtin:kokoro:"));
+    if (family == QLatin1String("openai"))
+        return AiServices::isOpenAiVoice(voice);
+    if (family == QLatin1String("elevenlabs"))
+        return AiServices::isElevenLabsVoice(voice);
     if (family == QLatin1String("gemini"))
-        return !voice.isEmpty() && !AiServices::isOnThisComputer(voice);
+        return !voice.isEmpty() && !AiServices::isOnThisComputer(voice) &&
+               !AiServices::isOpenAiVoice(voice) && !AiServices::isElevenLabsVoice(voice);
     return false;
 }
 
@@ -144,6 +149,10 @@ void Cast::load() {
                 const QString v = it.value().toString();
                 if (v.startsWith(QLatin1String("builtin:kokoro:")))
                     m_familyVoices[QStringLiteral("kokoro")].insert(it.key(), v);
+                else if (AiServices::isOpenAiVoice(v))
+                    m_familyVoices[QStringLiteral("openai")].insert(it.key(), v);
+                else if (AiServices::isElevenLabsVoice(v))
+                    m_familyVoices[QStringLiteral("elevenlabs")].insert(it.key(), v);
                 else if (!v.isEmpty() && !AiServices::isOnThisComputer(v))
                     m_familyVoices[QStringLiteral("gemini")].insert(it.key(), v);
                 if (!v.isEmpty())
@@ -224,11 +233,19 @@ QList<Cast::Choice> Cast::pool() const {
     }
     if (m_narrator.isEmpty() || AiServices::isOnThisComputer(m_narrator) || !m_catalog)
         return out;  // Piper, Pocket, and Studio voices: nothing to cast from.
-    for (const QVariant &value : m_catalog->classicVoices()) {
+    const QString fam = family();
+    if (fam.isEmpty())
+        return out;
+    const QString narratorAccent = m_catalog->voice(m_narrator).value(QStringLiteral("accent")).toString().trimmed();
+    for (const QVariant &value : m_catalog->castPoolForProvider(fam)) {
         const QVariantMap voice = value.toMap();
+        const QString voiceAccent = voice.value(QStringLiteral("accent")).toString().trimmed();
+        const bool home = narratorAccent.isEmpty() || voiceAccent.isEmpty() ||
+                          voiceAccent.compare(narratorAccent, Qt::CaseInsensitive) == 0;
         out.append({voice.value(QStringLiteral("id")).toString(), voice.value(QStringLiteral("name")).toString(),
-                    voice.value(QStringLiteral("gender")).toString().toLower()});
+                    voice.value(QStringLiteral("gender")).toString().toLower(), home});
     }
+    std::stable_sort(out.begin(), out.end(), [](const Choice &a, const Choice &b) { return a.home && !b.home; });
     return out;
 }
 

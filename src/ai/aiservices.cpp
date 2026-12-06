@@ -1,6 +1,7 @@
 #include "ai/aiservices.h"
 
 #include "ai/anthropicprovider.h"
+#include "ai/elevenlabsprovider.h"
 #include "ai/keystore.h"
 #include "ai/localmodels.h"
 #include "ai/openaicompatprovider.h"
@@ -60,6 +61,8 @@ QString AiServices::envVarForProvider(const QString &providerId) {
         return QStringLiteral("ANTHROPIC_API_KEY");
     if (id == QLatin1String("openrouter"))
         return QStringLiteral("OPENROUTER_API_KEY");
+    if (id == QLatin1String("elevenlabs"))
+        return QStringLiteral("ELEVENLABS_API_KEY");
     return {};
 }
 
@@ -73,6 +76,8 @@ QString AiServices::consoleUrlForProvider(const QString &providerId) {
         return QStringLiteral("https://console.anthropic.com/settings/keys");
     if (id == QLatin1String("openrouter"))
         return QStringLiteral("https://openrouter.ai/keys");
+    if (id == QLatin1String("elevenlabs"))
+        return QStringLiteral("https://elevenlabs.io/app/developers/api-keys");
     return {};
 }
 
@@ -86,7 +91,22 @@ QString AiServices::displayNameForProvider(const QString &providerId, const Ai::
         return QStringLiteral("Anthropic");
     if (id == QLatin1String("openrouter"))
         return QStringLiteral("OpenRouter");
+    if (id == QLatin1String("elevenlabs"))
+        return QStringLiteral("ElevenLabs");
     return provider ? provider->name() : providerId;
+}
+
+QString AiServices::cloudProviderIdForVoice(const QString &voice) {
+    const QString trimmed = voice.trimmed();
+    if (trimmed.isEmpty() || isOnThisComputer(trimmed))
+        return {};
+    if (isOpenAiVoice(trimmed))
+        return QStringLiteral("openai");
+    if (isElevenLabsVoice(trimmed))
+        return QStringLiteral("elevenlabs");
+    if (OpenAiCompatProvider::isBuiltinOpenAiVoiceName(trimmed))
+        return QStringLiteral("openai");
+    return QStringLiteral("gemini");
 }
 
 AiServices::AiServices(Ai::Provider *provider, KeyStore *keys, const QString &databaseConnection, QObject *parent)
@@ -101,6 +121,12 @@ AiServices::AiServices(Ai::Provider *provider, KeyStore *keys, const QString &da
     m_localAllowLan = s.value(QStringLiteral("local/allowLan"), false).toBool();
     m_savedCloudProvider = s.value(QStringLiteral("ai/cloudProvider")).toString().trimmed().toLower();
     m_explicitCloudProvider = !m_savedCloudProvider.isEmpty();
+    m_savedCloudVoiceProvider = s.value(QStringLiteral("ai/cloudVoiceProvider")).toString().trimmed().toLower();
+    m_explicitCloudVoiceProvider = !m_savedCloudVoiceProvider.isEmpty();
+    const QString savedElModel = s.value(QStringLiteral("ai/elevenLabsModel")).toString().trimmed();
+    m_elevenLabsModel = (savedElModel == QLatin1String("eleven_v3"))
+                            ? QStringLiteral("eleven_v3")
+                            : QStringLiteral("eleven_multilingual_v2");
     s.beginGroup(QStringLiteral("ai/route"));
     for (const QString &feature : s.childKeys()) {
         const QString route = s.value(feature).toString();
@@ -154,6 +180,66 @@ void AiServices::applyModelOverride(const CloudEntry &entry) {
         oa->setTextModel(entry.modelOverride);
     else if (auto *an = qobject_cast<AnthropicProvider *>(entry.provider))
         an->setTextModel(entry.modelOverride);
+    else if (auto *el = qobject_cast<ElevenLabsProvider *>(entry.provider))
+        el->setStandardModel(m_elevenLabsModel);
+}
+
+void AiServices::syncCloudVoiceProvider() {
+    auto isSpeechProvider = [this](const QString &id) -> bool {
+        const auto it = m_cloudEntries.constFind(id);
+        return it != m_cloudEntries.cend() && it->provider && it->provider->speech() != nullptr;
+    };
+    auto hasSpeechKey = [this](const QString &id) -> bool {
+        const auto it = m_cloudEntries.constFind(id);
+        return it != m_cloudEntries.cend() && it->provider && it->provider->speech() != nullptr &&
+               it->provider->hasKey();
+    };
+
+    if (m_explicitCloudVoiceProvider && isSpeechProvider(m_savedCloudVoiceProvider)) {
+        m_cloudVoiceProviderId = m_savedCloudVoiceProvider;
+        return;
+    }
+    // Keep the currently selected voice provider if it already has a key.
+    if (hasSpeechKey(m_cloudVoiceProviderId))
+        return;
+
+    // Prefer the active Text AI if it supports speech and has a key, then any keyed speech provider.
+    if (hasSpeechKey(m_cloudProviderId)) {
+        m_cloudVoiceProviderId = m_cloudProviderId;
+        return;
+    }
+    for (const QString &cand : {QStringLiteral("elevenlabs"), QStringLiteral("openai"), QStringLiteral("gemini")}) {
+        if (hasSpeechKey(cand)) {
+            m_cloudVoiceProviderId = cand;
+            return;
+        }
+    }
+    for (const QString &cand : std::as_const(m_cloudOrder)) {
+        if (hasSpeechKey(cand)) {
+            m_cloudVoiceProviderId = cand;
+            return;
+        }
+    }
+
+    // No speech provider has a key yet: keep current valid speech provider or pick a sensible default.
+    if (isSpeechProvider(m_cloudVoiceProviderId))
+        return;
+    if (isSpeechProvider(m_cloudProviderId)) {
+        m_cloudVoiceProviderId = m_cloudProviderId;
+        return;
+    }
+    for (const QString &cand : {QStringLiteral("gemini"), QStringLiteral("openai"), QStringLiteral("elevenlabs")}) {
+        if (isSpeechProvider(cand)) {
+            m_cloudVoiceProviderId = cand;
+            return;
+        }
+    }
+    for (const QString &cand : std::as_const(m_cloudOrder)) {
+        if (isSpeechProvider(cand)) {
+            m_cloudVoiceProviderId = cand;
+            return;
+        }
+    }
 }
 
 void AiServices::registerCloudProvider(const QString &id, Ai::Provider *provider) {
@@ -205,19 +291,21 @@ void AiServices::registerCloudProvider(const QString &id, Ai::Provider *provider
         m_provider = provider;
         m_cloudProviderId = normId;
         switched = true;
-    } else if (m_explicitCloudProvider && m_savedCloudProvider == normId && m_cloudProviderId != normId) {
-        // Restore the user's explicitly persisted cloud provider choice.
+    } else if (provider->text() != nullptr && m_explicitCloudProvider && m_savedCloudProvider == normId &&
+               m_cloudProviderId != normId) {
+        // Restore the user's explicitly persisted cloud Text AI provider choice.
         m_provider = provider;
         m_cloudProviderId = normId;
         switched = true;
-    } else if (!m_explicitCloudProvider && !m_provider->hasKey() && entry.fromEnvironment &&
-               m_cloudProviderId != normId) {
+    } else if (provider->text() != nullptr && !m_explicitCloudProvider && !m_provider->hasKey() &&
+               entry.fromEnvironment && m_cloudProviderId != normId) {
         // Auto-surface a detected environment key when no saved provider is configured,
         // without persisting over future explicit user choices.
         m_provider = provider;
         m_cloudProviderId = normId;
         switched = true;
     }
+    syncCloudVoiceProvider();
 
     if (switched)
         emit routingChanged();
@@ -250,12 +338,13 @@ void AiServices::startKeyLookup(CloudEntry &entry) {
         target.provider->setKey(target.savedKey);
         target.status = target.provider->hasKey() ? tr("Ready") : tr("No key yet");
         bool switched = false;
-        if (!m_explicitCloudProvider && (!m_provider || !m_provider->hasKey()) && target.provider->hasKey() &&
-            m_cloudProviderId != id) {
+        if (target.provider->text() != nullptr && !m_explicitCloudProvider &&
+            (!m_provider || !m_provider->hasKey()) && target.provider->hasKey() && m_cloudProviderId != id) {
             m_provider = target.provider;
             m_cloudProviderId = id;
             switched = true;
         }
+        syncCloudVoiceProvider();
         if (switched)
             emit routingChanged();
         emit changed();
@@ -280,7 +369,7 @@ void AiServices::setCloudProvider(const QString &id) {
     Q_ASSERT(QThread::currentThread() == thread());
     const QString target = id.trimmed().toLower();
     auto it = m_cloudEntries.find(target);
-    if (it == m_cloudEntries.end() || !it->provider)
+    if (it == m_cloudEntries.end() || !it->provider || !it->provider->text())
         return;
     if (target == m_cloudProviderId && m_explicitCloudProvider)
         return;
@@ -289,6 +378,7 @@ void AiServices::setCloudProvider(const QString &id) {
     m_savedCloudProvider = target;
     m_explicitCloudProvider = true;
     settings().setValue(QStringLiteral("ai/cloudProvider"), target);
+    syncCloudVoiceProvider();
     emit routingChanged();
     emit changed();
 }
@@ -298,7 +388,7 @@ QVariantList AiServices::cloudProviders() const {
     list.reserve(m_cloudOrder.size());
     for (const QString &id : std::as_const(m_cloudOrder)) {
         const auto it = m_cloudEntries.constFind(id);
-        if (it == m_cloudEntries.cend() || !it->provider)
+        if (it == m_cloudEntries.cend() || !it->provider || !it->provider->text())
             continue;
         const CloudEntry &entry = it.value();
         const bool keyPresent = entry.provider->hasKey();
@@ -322,6 +412,95 @@ QVariantList AiServices::cloudProviders() const {
         });
     }
     return list;
+}
+
+void AiServices::setCloudVoiceProvider(const QString &id) {
+    Q_ASSERT(QThread::currentThread() == thread());
+    const QString target = id.trimmed().toLower();
+    auto it = m_cloudEntries.find(target);
+    if (it == m_cloudEntries.end() || !it->provider || !it->provider->speech())
+        return;
+    if (target == m_cloudVoiceProviderId && m_explicitCloudVoiceProvider)
+        return;
+    m_cloudVoiceProviderId = target;
+    m_savedCloudVoiceProvider = target;
+    m_explicitCloudVoiceProvider = true;
+    settings().setValue(QStringLiteral("ai/cloudVoiceProvider"), target);
+    emit changed();
+}
+
+QVariantList AiServices::cloudVoiceProviders() const {
+    QStringList order = {QStringLiteral("openai"), QStringLiteral("elevenlabs"), QStringLiteral("gemini")};
+    for (const QString &id : std::as_const(m_cloudOrder)) {
+        if (!order.contains(id))
+            order.append(id);
+    }
+    QVariantList list;
+    for (const QString &id : std::as_const(order)) {
+        const auto it = m_cloudEntries.constFind(id);
+        if (it == m_cloudEntries.cend() || !it->provider || !it->provider->speech())
+            continue;
+        const CloudEntry &entry = it.value();
+        Ai::SpeechSynthesizer *synth = entry.provider->speech();
+        const bool keyPresent = entry.provider->hasKey();
+        const bool isConnected = entry.connected || (keyPresent && !entry.checkFailed);
+        const QString stdModel = synth->speechModelName(false);
+        const QString ecoModel = synth->speechModelName(true);
+        const bool supportsEconomy = !ecoModel.isEmpty() && ecoModel != stdModel;
+        QString ecoLabel;
+        QString ecoDesc;
+        if (entry.id == QLatin1String("gemini") && supportsEconomy) {
+            ecoLabel = tr("Flash Lite voice");
+            ecoDesc = tr("About a third cheaper than standard Gemini voices.");
+        } else if (entry.id == QLatin1String("elevenlabs") && supportsEconomy) {
+            ecoLabel = tr("Flash v2.5 voice");
+            ecoDesc = tr("Ultra-low latency (~75 ms) at half the credit cost.");
+        }
+        list.append(QVariantMap{
+            {QStringLiteral("id"), entry.id},
+            {QStringLiteral("name"), displayNameForProvider(entry.id, entry.provider)},
+            {QStringLiteral("hasKey"), keyPresent},
+            {QStringLiteral("checking"), entry.checking},
+            {QStringLiteral("connected"), isConnected},
+            {QStringLiteral("verified"), entry.connected},
+            {QStringLiteral("checkFailed"), entry.checkFailed},
+            {QStringLiteral("status"), entry.status},
+            {QStringLiteral("maskedKey"), maskedKeyFor(entry.id)},
+            {QStringLiteral("fromEnvironment"), entry.fromEnvironment},
+            {QStringLiteral("consoleUrl"), consoleUrlForProvider(entry.id)},
+            {QStringLiteral("envVar"), envVarForProvider(entry.id)},
+            {QStringLiteral("speechModel"), stdModel},
+            {QStringLiteral("supportsDesigner"), entry.provider->voiceDesigner() != nullptr},
+            {QStringLiteral("supportsEconomy"), supportsEconomy},
+            {QStringLiteral("economyLabel"), ecoLabel},
+            {QStringLiteral("economyDescription"), ecoDesc},
+            {QStringLiteral("privacyNote"), entry.provider->privacyNote()},
+        });
+    }
+    return list;
+}
+
+bool AiServices::hasAnyCloudSpeechKey() const {
+    for (auto it = m_cloudEntries.cbegin(); it != m_cloudEntries.cend(); ++it) {
+        if (it->provider && it->provider->speech() && it->provider->hasKey())
+            return true;
+    }
+    return false;
+}
+
+void AiServices::setElevenLabsModel(const QString &model) {
+    Q_ASSERT(QThread::currentThread() == thread());
+    const QString clean = model.trimmed();
+    const QString next = (clean == QLatin1String("eleven_v3"))
+                             ? QStringLiteral("eleven_v3")
+                             : QStringLiteral("eleven_multilingual_v2");
+    if (next == m_elevenLabsModel)
+        return;
+    m_elevenLabsModel = next;
+    settings().setValue(QStringLiteral("ai/elevenLabsModel"), m_elevenLabsModel);
+    if (auto *el = qobject_cast<ElevenLabsProvider *>(cloudProviderById(QStringLiteral("elevenlabs"))))
+        el->setStandardModel(m_elevenLabsModel);
+    emit changed();
 }
 
 QString AiServices::cloudModel() const {
@@ -478,7 +657,16 @@ bool AiServices::fitsBudget(double cost) const {
 }
 
 double AiServices::listeningCost(double minutes, bool economy, bool flex) const {
-    auto *model = m_provider ? m_provider->speech() : nullptr;
+    Ai::Provider *p = cloudProviderById(cloudVoiceProvider());
+    Ai::SpeechSynthesizer *model = p ? p->speech() : (m_provider ? m_provider->speech() : nullptr);
+    return model ? AiUsageLedger::listeningCost(model->speechModelName(economy), minutes, QDate::currentDate(), flex) : 0;
+}
+
+double AiServices::listeningCostFor(const QString &voice, double minutes, bool economy, bool flex) const {
+    if (isOnThisComputer(voice))
+        return 0.0;
+    Ai::Provider *p = providerFor(voice);
+    Ai::SpeechSynthesizer *model = p ? p->speech() : nullptr;
     return model ? AiUsageLedger::listeningCost(model->speechModelName(economy), minutes, QDate::currentDate(), flex) : 0;
 }
 
@@ -546,6 +734,7 @@ void AiServices::setKeyFor(const QString &providerId, const QString &key) {
             doneEntry.status =
                 saved ? tr("Connected")
                       : tr("Connected for now; the key couldn't be saved in your keyring (%1).").arg(problem);
+            syncCloudVoiceProvider();
             if (id == m_cloudProviderId)
                 emit routingChanged();
             emit changed();
@@ -594,15 +783,22 @@ void AiServices::forgetKeyFor(const QString &providerId) {
     entry.fromEnvironment = false;
     entry.connected = false;
     entry.status = tr("No key yet");
+    syncCloudVoiceProvider();
     if (id == m_cloudProviderId)
         emit routingChanged();
     emit changed();
 }
 
-void AiServices::check() {
+void AiServices::check() { checkFor(m_cloudProviderId); }
+
+void AiServices::checkFor(const QString &providerId) {
     Q_ASSERT(QThread::currentThread() == thread());
-    CloudEntry *entry = activeEntry();
-    if (!entry || !entry->provider || !entry->provider->hasKey() || entry->checking)
+    const QString normId = providerId.trimmed().toLower();
+    auto entryIt = m_cloudEntries.find(normId);
+    if (entryIt == m_cloudEntries.end())
+        return;
+    CloudEntry *entry = &entryIt.value();
+    if (!entry->provider || !entry->provider->hasKey() || entry->checking)
         return;
     const QString id = entry->id;
     const int generation = ++entry->keyGeneration;
@@ -640,7 +836,9 @@ void AiServices::track(Ai::Reply *reply, bool flex, double estimatedCost) {
     if (!reply)
         return;
     // A reply belongs to the provider that made it (a local one costs nothing).
-    const auto *maker = qobject_cast<Ai::Provider *>(reply->parent());
+    Ai::Provider *maker = nullptr;
+    for (QObject *p = reply->parent(); p && !maker; p = p->parent())
+        maker = qobject_cast<Ai::Provider *>(p);
     const QString providerId = maker ? maker->id() : (m_provider ? m_provider->id() : QString());
     const bool isCloud = (providerId != QLatin1String("local") && providerId != QLatin1String("builtin"));
 
@@ -650,7 +848,9 @@ void AiServices::track(Ai::Reply *reply, bool flex, double estimatedCost) {
         if (reserve < 0.0) {
             const QString feat = reply->feature();
             if (feat == QLatin1String("illustrate"))
-                reserve = m_provider && m_provider->images() ? m_provider->images()->imageCost() : 0.035;
+                reserve = (maker && maker->images())
+                              ? maker->images()->imageCost()
+                              : (m_provider && m_provider->images() ? m_provider->images()->imageCost() : 0.035);
             else if (feat == QLatin1String("listen") || feat == QLatin1String("voice design"))
                 reserve = 0.01;
             else if (feat == QLatin1String("embed"))
@@ -705,6 +905,13 @@ void AiServices::track(Ai::Reply *reply, bool flex, double estimatedCost) {
 }
 
 QString AiServices::describe(int errorKind, const QString &detail) const {
+    return describeFor(m_provider, errorKind, detail);
+}
+
+QString AiServices::describeForProvider(const QString &providerId, int errorKind, const QString &detail) const {
+    const Ai::Provider *p = cloudProviderById(providerId);
+    if (p)
+        return describeFor(p, errorKind, detail);
     return describeFor(m_provider, errorKind, detail);
 }
 
@@ -1209,6 +1416,17 @@ Ai::Provider *AiServices::providerFor(const QString &voice) const {
         return m_local;
     if (isStudioVoice(voice) && m_localModels)
         return m_localModels;
+    const QString trimmed = voice.trimmed();
+    if (isOpenAiVoice(trimmed))
+        return cloudProviderById(QStringLiteral("openai"));
+    if (isElevenLabsVoice(trimmed))
+        return cloudProviderById(QStringLiteral("elevenlabs"));
+    if (OpenAiCompatProvider::isBuiltinOpenAiVoiceName(trimmed)) {
+        if (Ai::Provider *oai = cloudProviderById(QStringLiteral("openai")))
+            return oai;
+    }
+    if (Ai::Provider *gem = cloudProviderById(QStringLiteral("gemini")))
+        return gem;
     return m_provider;
 }
 
@@ -1222,5 +1440,47 @@ Ai::SpeechSynthesizer *AiServices::speechFor(const QString &voice) const {
             return nullptr;
         return m_localModels->speech();
     }
-    return speech();
+    Ai::Provider *p = providerFor(voice);
+    return (p && p->hasKey()) ? p->speech() : nullptr;
+}
+
+Ai::SpeechSynthesizer *AiServices::speechForProvider(const QString &providerId) const {
+    Ai::Provider *p = cloudProviderById(providerId);
+    return (p && p->hasKey()) ? p->speech() : nullptr;
+}
+
+Ai::VoiceDesigner *AiServices::voiceDesignerFor(const QString &providerId) const {
+    Ai::Provider *p = cloudProviderById(providerId);
+    return (p && p->hasKey()) ? p->voiceDesigner() : nullptr;
+}
+
+bool AiServices::canSpeakWithProvider(const QString &providerId) const {
+    return speechForProvider(providerId) != nullptr;
+}
+
+bool AiServices::canDesignVoicesFor(const QString &providerId) const {
+    return voiceDesignerFor(providerId) != nullptr;
+}
+
+void AiServices::setDefaultVoiceForProvider(const QString &providerId, const QString &voiceId) {
+    const QString normId = providerId.trimmed().toLower();
+    if (normId.isEmpty())
+        return;
+    if (voiceId.trimmed().isEmpty())
+        m_defaultProviderVoices.remove(normId);
+    else
+        m_defaultProviderVoices.insert(normId, voiceId.trimmed());
+}
+
+QString AiServices::defaultVoiceForProvider(const QString &providerId) const {
+    const QString normId = providerId.trimmed().toLower();
+    if (const QString cached = m_defaultProviderVoices.value(normId); !cached.isEmpty())
+        return cached;
+    if (normId == QLatin1String("openai"))
+        return QStringLiteral("openai:marin");
+    if (normId == QLatin1String("elevenlabs"))
+        return QStringLiteral("elevenlabs:21m00Tcm4TlvDq8ikWAM");
+    if (normId == QLatin1String("gemini"))
+        return QStringLiteral("sulafat");
+    return {};
 }

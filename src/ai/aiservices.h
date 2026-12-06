@@ -33,6 +33,10 @@ class AiServices : public QObject {
     Q_PROPERTY(QString providerName READ providerName NOTIFY changed)
     Q_PROPERTY(QString privacyNote READ privacyNote NOTIFY changed)
     Q_PROPERTY(QVariantList cloudProviders READ cloudProviders NOTIFY changed)
+    Q_PROPERTY(QString cloudVoiceProvider READ cloudVoiceProvider WRITE setCloudVoiceProvider NOTIFY changed)
+    Q_PROPERTY(QVariantList cloudVoiceProviders READ cloudVoiceProviders NOTIFY changed)
+    Q_PROPERTY(bool hasAnyCloudSpeechKey READ hasAnyCloudSpeechKey NOTIFY changed)
+    Q_PROPERTY(QString elevenLabsModel READ elevenLabsModel WRITE setElevenLabsModel NOTIFY changed)
     Q_PROPERTY(QString cloudModel READ cloudModel WRITE setCloudModel NOTIFY changed)
     Q_PROPERTY(QString keyLocation READ keyLocation NOTIFY changed)
     Q_PROPERTY(bool keyFromEnvironment READ keyFromEnvironment NOTIFY changed)
@@ -87,19 +91,29 @@ public:
     static bool isBuiltinVoice(const QString &voice) { return voice.startsWith(QStringLiteral("builtin:")); }
     // A Studio voice: made by the model server on this computer.
     static bool isStudioVoice(const QString &voice) { return voice.startsWith(QStringLiteral("studio:")); }
+    static bool isOpenAiVoice(const QString &voice) { return voice.startsWith(QStringLiteral("openai:")); }
+    static bool isElevenLabsVoice(const QString &voice) { return voice.startsWith(QStringLiteral("elevenlabs:")); }
     // Made here (free, one at a time): built-in and Studio voices.
     static bool isOnThisComputer(const QString &voice) { return isBuiltinVoice(voice) || isStudioVoice(voice); }
+    static QString cloudProviderIdForVoice(const QString &voice);
     // Who speaks in a voice: the built-in voices for theirs, the local
-    // server for Studio ones, the cloud for the rest.
+    // server for Studio ones, or the matching cloud voice provider regardless
+    // of the active Text AI provider.
     Ai::Provider *providerFor(const QString &voice) const;
     Ai::SpeechSynthesizer *speechFor(const QString &voice) const;
+    Ai::SpeechSynthesizer *speechForProvider(const QString &providerId) const;
+    Ai::VoiceDesigner *voiceDesignerFor(const QString &providerId) const;
     Q_INVOKABLE bool canSpeakWith(const QString &voice) const {
         const Ai::SpeechSynthesizer *speaker = speechFor(voice);
         return speaker && speaker->canSpeak(voice);
     }
+    Q_INVOKABLE bool canSpeakWithProvider(const QString &providerId) const;
+    Q_INVOKABLE bool canDesignVoicesFor(const QString &providerId) const;
     Ai::VoiceDesigner *voiceDesigner() const {
         return (m_provider && m_provider->hasKey()) ? m_provider->voiceDesigner() : nullptr;
     }
+    void setDefaultVoiceForProvider(const QString &providerId, const QString &voiceId);
+    QString defaultVoiceForProvider(const QString &providerId) const;
     // Pictures: Gemini's (making them on a computer needs a large graphics
     // card, and nothing local is wired up for it).
     Ai::ImageGenerator *images() const {
@@ -158,6 +172,12 @@ public:
     QString cloudProvider() const { return m_cloudProviderId; }
     void setCloudProvider(const QString &id);
     QVariantList cloudProviders() const;
+    QString cloudVoiceProvider() const { return m_cloudVoiceProviderId; }
+    void setCloudVoiceProvider(const QString &id);
+    QVariantList cloudVoiceProviders() const;
+    bool hasAnyCloudSpeechKey() const;
+    QString elevenLabsModel() const { return m_elevenLabsModel; }
+    void setElevenLabsModel(const QString &model);
     QString cloudModel() const;
     void setCloudModel(const QString &model);
 
@@ -190,6 +210,7 @@ public:
     Q_INVOKABLE void forgetKeyFor(const QString &providerId);
     Q_INVOKABLE QString maskedKeyFor(const QString &providerId) const;
     Q_INVOKABLE void check();
+    Q_INVOKABLE void checkFor(const QString &providerId);
 
     static QString envVarForProvider(const QString &providerId);
     static QString consoleUrlForProvider(const QString &providerId);
@@ -197,8 +218,11 @@ public:
 
     // A sentence for the reader about what went wrong.
     Q_INVOKABLE QString describe(int errorKind, const QString &detail = {}) const;
+    Q_INVOKABLE QString describeForProvider(const QString &providerId, int errorKind, const QString &detail = {}) const;
     QString describeFor(const Ai::Provider *provider, int errorKind, const QString &detail = {}) const;
     Q_INVOKABLE double listeningCost(double minutes, bool economy = false, bool flex = false) const;
+    Q_INVOKABLE double listeningCostFor(const QString &voice, double minutes, bool economy = false,
+                                        bool flex = false) const;
     Q_INVOKABLE bool fitsBudget(double cost) const;
     double reservedBudget() const { return m_reservedUsd; }
 
@@ -239,12 +263,18 @@ private:
     const CloudEntry *activeEntry() const;
     void applyModelOverride(const CloudEntry &entry);
     void startKeyLookup(CloudEntry &entry);
+    void syncCloudVoiceProvider();
     bool localAllowedInStrictLocalMode() const;
 
     Ai::Provider *m_provider = nullptr;
     QString m_cloudProviderId;
     QString m_savedCloudProvider;
     bool m_explicitCloudProvider = false;
+    QString m_cloudVoiceProviderId;
+    QString m_savedCloudVoiceProvider;
+    bool m_explicitCloudVoiceProvider = false;
+    QString m_elevenLabsModel = QStringLiteral("eleven_multilingual_v2");
+    QHash<QString, QString> m_defaultProviderVoices;
     bool m_asyncKeyLookup = false;
     QHash<QString, CloudEntry> m_cloudEntries;
     QStringList m_cloudOrder;

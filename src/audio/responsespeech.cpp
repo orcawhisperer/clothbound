@@ -113,6 +113,8 @@ QString ResponseSpeech::voiceAccent(AiServices *ai, const QString &voice) {
         const QString model = ai ? ai->localSpeechModel() : QString();
         return model.isEmpty() ? tr("Studio") : model;
     }
+    if (AiServices::isOpenAiVoice(voice) || AiServices::isElevenLabsVoice(voice))
+        return {};
     return Speech::classicGeminiTrait(voice);
 }
 
@@ -121,7 +123,7 @@ QString ResponseSpeech::voiceUnavailableMessage(AiServices *ai, const QString &v
         return tr("This built-in voice isn't downloaded yet.");
     if (AiServices::isStudioVoice(voice))
         return tr("This Studio voice needs its model server running.");
-    return ai ? ai->describe(int(Ai::Error::NoKey)) : QString();
+    return ai ? ai->describeFor(ai->providerFor(voice), int(Ai::Error::NoKey)) : QString();
 }
 
 bool ResponseSpeech::economyMode() const { return m_callbacks.economy ? m_callbacks.economy() : false; }
@@ -146,6 +148,24 @@ QString ResponseSpeech::resolveVoice() const {
 
     if (const QString local = tryLocal(); !local.isEmpty())
         return local;
+
+    auto tryCloudProvider = [&](const QString &prov) -> QString {
+        if (prov.isEmpty() || !m_ai->canSpeakWithProvider(prov))
+            return {};
+        const QString def = m_ai->defaultVoiceForProvider(prov);
+        if (!def.isEmpty() && m_ai->canSpeakWith(def))
+            return def;
+        return {};
+    };
+    const QString activeCloud = m_ai->cloudVoiceProvider();
+    if (const QString activeVoice = tryCloudProvider(activeCloud); !activeVoice.isEmpty())
+        return activeVoice;
+    for (const QString &fallbackProv : {QStringLiteral("openai"), QStringLiteral("elevenlabs"), QStringLiteral("gemini")}) {
+        if (fallbackProv == activeCloud)
+            continue;
+        if (const QString fb = tryCloudProvider(fallbackProv); !fb.isEmpty())
+            return fb;
+    }
     if (m_ai->canSpeakWith(QStringLiteral("sulafat")))
         return QStringLiteral("sulafat");
     return {};
@@ -440,7 +460,8 @@ void ResponseSpeech::fetch(int index) {
     }
 
     const bool local = AiServices::isOnThisComputer(request.voice);
-    const double cost = local ? 0.0 : m_ai->listeningCost(qMax(0.05, chunk.text.size() / charsPerMinute), economyMode(), false);
+    const double cost =
+        local ? 0.0 : m_ai->listeningCostFor(request.voice, qMax(0.05, chunk.text.size() / charsPerMinute), economyMode(), false);
     if (!local && !m_ai->fitsBudget(cost)) {
         chunk.state = Chunk::Failed;
         fail(m_ai->describe(int(Ai::Error::Budget)));
@@ -522,7 +543,7 @@ void ResponseSpeech::fetch(int index) {
             c.state = Chunk::Failed;
             if (c.queued)
                 m_player->finishTrack(c.trackId);
-            const QString msg = m_ai->describe(int(err.kind), err.message);
+            const QString msg = m_ai->describeFor(m_ai->providerFor(c.voice), int(err.kind), err.message);
             if (i == 0 || m_headless || m_player->drainedOut()) {
                 fail(msg);
                 return;

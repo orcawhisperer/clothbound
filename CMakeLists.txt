@@ -177,6 +177,8 @@ add_library(clothbound_headless STATIC
     src/ai/aiusage.cpp
     src/ai/anthropicprovider.h
     src/ai/anthropicprovider.cpp
+    src/ai/elevenlabsprovider.h
+    src/ai/elevenlabsprovider.cpp
     src/ai/keystore.h
     src/ai/keystore.cpp
     src/ai/localmodels.h

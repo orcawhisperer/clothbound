@@ -4,6 +4,7 @@
 #include "ai/anthropicprovider.h"
 #include "ai/booksearch.h"
 #include "ai/companion.h"
+#include "ai/elevenlabsprovider.h"
 #include "ai/gemini.h"
 #include "ai/illustrator.h"
 #include "ai/keystore.h"
@@ -354,6 +355,7 @@ bool AppContext::initialize(QGuiApplication &app, const QSettings &appearance,
     m_openai = std::make_unique<OpenAiCompatProvider>(OpenAiCompatProvider::Preset::OpenAi);
     m_openrouter = std::make_unique<OpenAiCompatProvider>(OpenAiCompatProvider::Preset::OpenRouter);
     m_anthropic = std::make_unique<AnthropicProvider>();
+    m_elevenlabs = std::make_unique<ElevenLabsProvider>();
     m_localModels = std::make_unique<LocalModels>();
     m_voicePacks = std::make_unique<VoicePacks>(dataDir + QStringLiteral("/voices"));
     m_localSpeech = std::make_unique<LocalSpeech>(m_voicePacks.get());
@@ -362,6 +364,7 @@ bool AppContext::initialize(QGuiApplication &app, const QSettings &appearance,
     m_ai->registerCloudProvider(QStringLiteral("openai"), m_openai.get());
     m_ai->registerCloudProvider(QStringLiteral("anthropic"), m_anthropic.get());
     m_ai->registerCloudProvider(QStringLiteral("openrouter"), m_openrouter.get());
+    m_ai->registerCloudProvider(QStringLiteral("elevenlabs"), m_elevenlabs.get());
     m_ai->lookUpKeyIn(m_keys.get());
     m_ai->setLocalModels(m_localModels.get());
     m_ai->setLocalSpeech(m_localSpeech.get());

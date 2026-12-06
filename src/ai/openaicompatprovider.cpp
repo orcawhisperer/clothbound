@@ -3,16 +3,19 @@
 #include "ai/openaiwire.h"
 #include "ai/sseparser.h"
 #include "formats/audiopcm.h"
+#include "formats/tsanhandoff.h"
 
 #include <QHostAddress>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QMetaObject>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QPointer>
+#include <QUuid>
 #include <algorithm>
+#include <functional>
 #include <iterator>
+#include <utility>
 
 namespace {
 
@@ -37,17 +40,21 @@ QUrl sanitizeBaseUrl(const QUrl &url) {
     return clean;
 }
 
+QString stripOpenAiPrefix(const QString &voice) {
+    const QString trimmed = voice.trimmed();
+    if (trimmed.startsWith(QLatin1String("openai:")))
+        return trimmed.mid(7);
+    return trimmed;
+}
+
 class ImmediateErrorReply : public Ai::Reply {
 public:
     ImmediateErrorReply(Ai::Error error, QObject *parent) : Ai::Reply(parent) {
         QPointer<ImmediateErrorReply> self(this);
-        QMetaObject::invokeMethod(
-            this,
-            [self, err = std::move(error)]() {
-                if (self)
-                    self->finish(err);
-            },
-            Qt::QueuedConnection);
+        Clothbound::invokeQueued(this, [self, err = std::move(error)]() {
+            if (self)
+                self->finish(err);
+        });
     }
     void abort() override { finish({Ai::Error::Cancelled, QStringLiteral("Cancelled."), 0}); }
 };
@@ -57,13 +64,10 @@ public:
     ReadyVoicesReply(const QList<Ai::Voice> &voices, QObject *parent) : Ai::Reply(parent) {
         m_voices = voices;
         QPointer<ReadyVoicesReply> self(this);
-        QMetaObject::invokeMethod(
-            this,
-            [self] {
-                if (self)
-                    self->finish();
-            },
-            Qt::QueuedConnection);
+        Clothbound::invokeQueued(this, [self] {
+            if (self)
+                self->finish();
+        });
     }
     void abort() override { finish({Ai::Error::Cancelled, QStringLiteral("Cancelled."), 0}); }
 };
@@ -78,16 +82,17 @@ int retryAfterFrom(const QNetworkReply *reply) {
 
 class OpenAiCompatReply : public Ai::Reply {
 public:
-    enum Mode { Chat, Embed, Speech, Check };
+    enum Mode { Chat, Embed, Speech, Design, Check };
 
     OpenAiCompatReply(QNetworkReply *reply, Mode mode, const QString &providerName, const QString &model,
                       const QString &feature, bool json, qsizetype textCap, qint64 estimatedInputTokens,
-                      QObject *parent)
+                      QObject *parent, bool streamingPcm = false)
         : Ai::Reply(parent),
           m_reply(reply),
           m_mode(mode),
           m_providerName(providerName),
           m_json(json),
+          m_streamingPcm(streamingPcm),
           m_textCap(textCap),
           m_estimatedInputTokens(estimatedInputTokens) {
         m_model = model;
@@ -95,6 +100,11 @@ public:
         reply->setParent(this);
         connect(reply, &QNetworkReply::readyRead, this, &OpenAiCompatReply::onReadyRead);
         connect(reply, &QNetworkReply::finished, this, &OpenAiCompatReply::onFinished);
+    }
+
+    void setDesignedVoice(const Ai::Voice &voice, std::function<void(const Ai::Voice &)> onDesigned) {
+        m_designedVoice = voice;
+        m_onDesigned = std::move(onDesigned);
     }
 
     void abort() override {
@@ -121,8 +131,13 @@ private:
                m_reply->header(QNetworkRequest::ContentTypeHeader).toString().contains(QLatin1String("event-stream"),
                                                                                        Qt::CaseInsensitive);
     }
+    bool isWavContentType() const {
+        return m_reply &&
+               m_reply->header(QNetworkRequest::ContentTypeHeader).toString().contains(QLatin1String("wav"),
+                                                                                       Qt::CaseInsensitive);
+    }
     qsizetype bodyCap() const {
-        return m_mode == Speech ? OpenAiWire::kMaxSpeechBodyBytes : m_textCap;
+        return (m_mode == Speech || m_mode == Design) ? OpenAiWire::kMaxSpeechBodyBytes : m_textCap;
     }
 
     void onReadyRead() {
@@ -132,8 +147,8 @@ private:
         if (chunk.isEmpty())
             return;
         const int code = status();
-        const bool isStream = (m_mode == Chat && code >= 200 && code < 300 && streaming());
-        if (isStream) {
+        const bool isSseStream = (m_mode == Chat && code >= 200 && code < 300 && streaming());
+        if (isSseStream) {
             m_streamingSse = true;
             m_streamBytes += chunk.size();
             if (m_streamBytes > m_textCap) {
@@ -149,6 +164,21 @@ private:
                 abortAndFinish({Ai::Error::Server,
                                 QStringLiteral("%1 stream frame exceeded size limit.").arg(m_providerName), 0});
             }
+            return;
+        }
+        const bool isPcmStream = ((m_mode == Speech || m_mode == Design) && m_streamingPcm &&
+                                  code >= 200 && code < 300 && !isWavContentType());
+        if (isPcmStream) {
+            m_emittedPcm = true;
+            if (chunk.size() > OpenAiWire::kMaxSpeechBodyBytes ||
+                m_streamBytes > OpenAiWire::kMaxSpeechBodyBytes - chunk.size()) {
+                abortAndFinish({Ai::Error::Server, QStringLiteral("%1 response exceeded size limit.").arg(m_providerName), 0});
+                return;
+            }
+            m_streamBytes += chunk.size();
+            const QByteArray aligned = m_pcmAligner.feed(chunk);
+            if (!aligned.isEmpty())
+                addAudio(aligned);
             return;
         }
         const qsizetype cap = (code >= 400 || code < 200) ? m_textCap : bodyCap();
@@ -243,6 +273,43 @@ private:
             return;
         }
 
+        const bool isPcmStream = ((m_mode == Speech || m_mode == Design) && m_streamingPcm &&
+                                  isHttpSuccess() && (m_emittedPcm || !isWavContentType()));
+        if (isPcmStream) {
+            if (m_reply->error() != QNetworkReply::NoError) {
+                finish(OpenAiWire::parseHttpError(0, m_body,
+                                                  m_reply->error() == QNetworkReply::OperationCanceledError,
+                                                  m_reply->errorString(), m_providerName));
+                return;
+            }
+            if (tail.size() > OpenAiWire::kMaxSpeechBodyBytes ||
+                m_streamBytes > OpenAiWire::kMaxSpeechBodyBytes - tail.size()) {
+                finish({Ai::Error::Server, QStringLiteral("%1 response exceeded size limit.").arg(m_providerName), 0});
+                return;
+            }
+            m_streamBytes += tail.size();
+            if (!tail.isEmpty()) {
+                const QByteArray aligned = m_pcmAligner.feed(tail);
+                if (!aligned.isEmpty())
+                    addAudio(aligned);
+            }
+            m_sampleRate = 24000;
+            if (m_audio.isEmpty()) {
+                finish({Ai::Error::Invalid, QStringLiteral("No audio came back."), 0});
+                return;
+            }
+            m_usage.inputTokens = m_estimatedInputTokens;
+            const double seconds = double(m_audio.size()) / (2.0 * 24000.0);
+            m_usage.audioTokens = qMax<qint64>(1, qint64(seconds * 25.0));
+            if (m_mode == Design) {
+                m_voices = {m_designedVoice};
+                if (m_onDesigned)
+                    m_onDesigned(m_designedVoice);
+            }
+            finish();
+            return;
+        }
+
         const qsizetype cap = (code >= 400 || code < 200) ? m_textCap : bodyCap();
         if (tail.size() > cap || m_body.size() > cap - tail.size()) {
             m_body.clear();
@@ -294,7 +361,8 @@ private:
                        : Ai::Error{});
             return;
         }
-        case Speech: {
+        case Speech:
+        case Design: {
             int rate = 24000;
             QByteArray pcm = AudioPcm::pcmFromWav(body, &rate, true);
             if (rate != 24000 && rate > 0 && !pcm.isEmpty())
@@ -305,6 +373,11 @@ private:
                 m_usage.inputTokens = m_estimatedInputTokens;
                 const double seconds = double(pcm.size()) / (2.0 * 24000.0);
                 m_usage.audioTokens = qMax<qint64>(1, qint64(seconds * 25.0));
+                if (m_mode == Design) {
+                    m_voices = {m_designedVoice};
+                    if (m_onDesigned)
+                        m_onDesigned(m_designedVoice);
+                }
             }
             finish(pcm.isEmpty() ? Ai::Error{Ai::Error::Invalid, QStringLiteral("No audio came back."), 0}
                                  : Ai::Error{});
@@ -349,6 +422,8 @@ private:
     Mode m_mode;
     QString m_providerName;
     bool m_json = false;
+    bool m_streamingPcm = false;
+    bool m_emittedPcm = false;
     qsizetype m_textCap = OpenAiWire::kMaxTextBodyBytes;
     qint64 m_estimatedInputTokens = 0;
     bool m_aborted = false;
@@ -357,9 +432,12 @@ private:
     qsizetype m_streamBytes = 0;
     QByteArray m_body;
     SseParser m_sse;
+    AudioPcm::PcmStreamAligner m_pcmAligner;
     QString m_raw;
     OpenAiWire::ThinkFilter m_thinkFilter;
     Ai::Error m_streamError;
+    Ai::Voice m_designedVoice;
+    std::function<void(const Ai::Voice &)> m_onDesigned;
 };
 
 }  // namespace
@@ -498,17 +576,19 @@ QList<Ai::Voice> OpenAiCompatProvider::builtinOpenAiVoices() {
         const char *desc;
     };
     static const Entry kVoices[] = {
-        {"alloy", "Alloy", "neutral", "Balanced and clear"},
-        {"ash", "Ash", "male", "Warm and grounded"},
-        {"ballad", "Ballad", "male", "Storytelling and lyrical"},
-        {"coral", "Coral", "female", "Clear and conversational"},
-        {"echo", "Echo", "male", "Calm and resonant"},
-        {"fable", "Fable", "neutral", "Expressive narrator"},
-        {"nova", "Nova", "female", "Bright and natural"},
-        {"onyx", "Onyx", "male", "Deep and steady"},
-        {"sage", "Sage", "female", "Measured and thoughtful"},
-        {"shimmer", "Shimmer", "female", "Soft and gentle"},
-        {"verse", "Verse", "male", "Dynamic and crisp"},
+        {"openai:marin", "Marin", "female", "Warm, expressive flagship narrator"},
+        {"openai:cedar", "Cedar", "male", "Rich, natural flagship narrator"},
+        {"openai:alloy", "Alloy", "neutral", "Balanced and clear"},
+        {"openai:ash", "Ash", "male", "Warm and grounded"},
+        {"openai:ballad", "Ballad", "male", "Storytelling and lyrical"},
+        {"openai:coral", "Coral", "female", "Clear and conversational"},
+        {"openai:echo", "Echo", "male", "Calm and resonant"},
+        {"openai:fable", "Fable", "neutral", "Expressive narrator"},
+        {"openai:nova", "Nova", "female", "Bright and natural"},
+        {"openai:onyx", "Onyx", "male", "Deep and steady"},
+        {"openai:sage", "Sage", "female", "Measured and thoughtful"},
+        {"openai:shimmer", "Shimmer", "female", "Soft and gentle"},
+        {"openai:verse", "Verse", "male", "Dynamic and crisp"},
     };
     QList<Ai::Voice> out;
     out.reserve(int(std::size(kVoices)));
@@ -519,10 +599,84 @@ QList<Ai::Voice> OpenAiCompatProvider::builtinOpenAiVoices() {
         v.gender = QString::fromLatin1(e.gender);
         v.description = QString::fromLatin1(e.desc);
         v.language = QStringLiteral("en-US");
+        v.provider = QStringLiteral("openai");
+        v.persona = QStringLiteral("Storyteller");
         out.append(std::move(v));
     }
     return out;
 }
+
+bool OpenAiCompatProvider::isBuiltinOpenAiVoiceName(const QString &voice) {
+    const QString bare = stripOpenAiPrefix(voice).toLower();
+    if (bare.isEmpty())
+        return false;
+    static const QLatin1String kNames[] = {
+        QLatin1String("marin"), QLatin1String("cedar"),   QLatin1String("alloy"), QLatin1String("ash"),
+        QLatin1String("ballad"), QLatin1String("coral"),  QLatin1String("echo"),  QLatin1String("fable"),
+        QLatin1String("nova"),   QLatin1String("onyx"),   QLatin1String("sage"),  QLatin1String("shimmer"),
+        QLatin1String("verse"),
+    };
+    for (const QLatin1String &name : kNames) {
+        if (bare == name)
+            return true;
+    }
+    return false;
+}
+
+QString OpenAiCompatProvider::pickBaseVoice(const Ai::VoiceDesign &voice) {
+    const QString explicitBase = stripOpenAiPrefix(voice.baseVoice).toLower();
+    if (isBuiltinOpenAiVoiceName(explicitBase))
+        return explicitBase;
+    const QString gender = voice.gender.trimmed().toLower();
+    const QString desc = voice.description.toLower();
+    if (gender == QLatin1String("male")) {
+        if (desc.contains(QLatin1String("deep")) || desc.contains(QLatin1String("low")) ||
+            desc.contains(QLatin1String("bass")) || desc.contains(QLatin1String("gravel")))
+            return QStringLiteral("onyx");
+        if (desc.contains(QLatin1String("lyrical")) || desc.contains(QLatin1String("poet")) ||
+            desc.contains(QLatin1String("gentle")) || desc.contains(QLatin1String("soft")))
+            return QStringLiteral("ballad");
+        return QStringLiteral("cedar");
+    }
+    if (gender == QLatin1String("female")) {
+        if (desc.contains(QLatin1String("measured")) || desc.contains(QLatin1String("thoughtful")) ||
+            desc.contains(QLatin1String("calm")) || desc.contains(QLatin1String("soft")))
+            return QStringLiteral("sage");
+        if (desc.contains(QLatin1String("bright")) || desc.contains(QLatin1String("conversational")) ||
+            desc.contains(QLatin1String("crisp")))
+            return QStringLiteral("coral");
+        return QStringLiteral("marin");
+    }
+    if (desc.contains(QLatin1String("expressive")) || desc.contains(QLatin1String("story")))
+        return QStringLiteral("fable");
+    return QStringLiteral("alloy");
+}
+
+QString OpenAiCompatProvider::buildPersonaInstructions(const Ai::VoiceDesign &voice) {
+    QString desc = voice.description.simplified();
+    if (desc.isEmpty())
+        desc = QStringLiteral("Read as a clear, natural audiobook narrator.");
+    const QString lang = voice.language.trimmed();
+    if (!lang.isEmpty() && !desc.contains(lang, Qt::CaseInsensitive))
+        return QStringLiteral("Speak in %1. %2").arg(lang, desc);
+    return desc;
+}
+
+void OpenAiCompatProvider::registerDesignedPersona(const QString &voiceId, const QString &baseVoice,
+                                                   const QString &instructions) {
+    const QString id = voiceId.trimmed();
+    if (id.isEmpty())
+        return;
+    const QString bareBase = stripOpenAiPrefix(baseVoice);
+    m_designedPersonas.insert(
+        id, DesignedPersona{bareBase.isEmpty() ? QStringLiteral("marin") : bareBase, instructions.trimmed()});
+}
+
+void OpenAiCompatProvider::unregisterDesignedPersona(const QString &voiceId) {
+    m_designedPersonas.remove(voiceId.trimmed());
+}
+
+void OpenAiCompatProvider::clearDesignedPersonas() { m_designedPersonas.clear(); }
 
 QNetworkReply *OpenAiCompatProvider::send(const QByteArray &method, const QString &path, const QJsonObject &body,
                                           const QString &keyOverride) {
@@ -619,12 +773,41 @@ Ai::Reply *OpenAiCompatProvider::synthesize(const Ai::SpeechRequest &request) {
         return new ImmediateErrorReply(
             {Ai::Error::NoKey, QStringLiteral("Add your %1 API key first.").arg(name()), 0}, this);
     }
-    const QString voice = request.voice.trimmed().isEmpty() ? QStringLiteral("alloy") : request.voice.trimmed();
-    const QString instructions = supportsStyle() ? request.style : QString();
-    const QJsonObject body = OpenAiWire::speechBody(m_speechModel, request.text, voice, instructions);
+    const QString requestedVoice = request.voice.trimmed();
+    QString rawVoice;
+    QString personaInstructions;
+    if (requestedVoice.startsWith(QLatin1String("openai:designed:"))) {
+        const auto it = m_designedPersonas.constFind(requestedVoice);
+        if (it != m_designedPersonas.cend()) {
+            rawVoice = stripOpenAiPrefix(it->baseVoice);
+            personaInstructions = it->instructions;
+        }
+        if (rawVoice.isEmpty())
+            rawVoice = QStringLiteral("marin");
+    } else {
+        rawVoice = stripOpenAiPrefix(requestedVoice);
+        if (rawVoice.isEmpty())
+            rawVoice = QStringLiteral("marin");
+    }
+
+    QString instructions;
+    if (supportsStyle()) {
+        const QString sceneMood = request.style.trimmed();
+        if (!personaInstructions.isEmpty() && !sceneMood.isEmpty())
+            instructions = personaInstructions + QStringLiteral(" For this passage: ") + sceneMood;
+        else if (!personaInstructions.isEmpty())
+            instructions = personaInstructions;
+        else
+            instructions = sceneMood;
+    }
+
+    const bool streamPcm = (m_preset == Preset::OpenAi && request.stream);
+    const QString responseFormat = streamPcm ? QStringLiteral("pcm") : QStringLiteral("wav");
+    const QJsonObject body = OpenAiWire::speechBody(m_speechModel, request.text, rawVoice, instructions, responseFormat);
     const qint64 estimatedTokens = request.text.isEmpty() ? 0 : qMax<qint64>(1, request.text.size() / 4);
     return new OpenAiCompatReply(send("POST", QStringLiteral("/audio/speech"), body), OpenAiCompatReply::Speech, name(),
-                                 m_speechModel, request.feature, false, m_maxBodyBytes, estimatedTokens, this);
+                                 m_speechModel, request.feature, false, m_maxBodyBytes, estimatedTokens, this,
+                                 streamPcm);
 }
 
 Ai::Reply *OpenAiCompatProvider::listVoices(const QString &language) {
@@ -633,4 +816,60 @@ Ai::Reply *OpenAiCompatProvider::listVoices(const QString &language) {
         return new ImmediateErrorReply(
             {Ai::Error::Unsupported, QStringLiteral("%1 doesn't provide speech synthesis.").arg(name()), 0}, this);
     return new ReadyVoicesReply(builtinOpenAiVoices(), this);
+}
+
+Ai::Reply *OpenAiCompatProvider::design(const Ai::VoiceDesign &voice) {
+    if (m_preset != Preset::OpenAi || m_speechModel.isEmpty()) {
+        return new ImmediateErrorReply(
+            {Ai::Error::Unsupported, QStringLiteral("%1 doesn't provide voice design.").arg(name()), 0}, this);
+    }
+    if (!m_baseUrl.isValid() || m_baseUrl.host().isEmpty()) {
+        return new ImmediateErrorReply(
+            {Ai::Error::Invalid, QStringLiteral("Configure an HTTPS endpoint URL for %1 first.").arg(name()), 0},
+            this);
+    }
+    if (m_key.isEmpty()) {
+        return new ImmediateErrorReply(
+            {Ai::Error::NoKey, QStringLiteral("Add your %1 API key first.").arg(name()), 0}, this);
+    }
+    const QString baseVoice = pickBaseVoice(voice);
+    const QString instructions = buildPersonaInstructions(voice);
+    const QString shortId = QUuid::createUuid().toString(QUuid::Id128).left(12);
+
+    Ai::Voice designed;
+    designed.id = QStringLiteral("openai:designed:") + shortId;
+    designed.name = voice.name.simplified().isEmpty() ? tr("Narrator") : voice.name.simplified();
+    designed.description = voice.description.simplified();
+    designed.prompt = designed.description;
+    designed.gender = voice.gender.trimmed().toLower();
+    designed.language = voice.language.trimmed().isEmpty() ? QStringLiteral("en-US") : voice.language.trimmed();
+    designed.provider = QStringLiteral("openai");
+    designed.persona = QStringLiteral("Storyteller");
+    designed.baseVoice = QStringLiteral("openai:") + baseVoice;
+    designed.instructions = instructions;
+    designed.designed = true;
+
+    QString sample = voice.sampleText.simplified();
+    if (sample.isEmpty())
+        sample = QStringLiteral("This is how your book will sound when read aloud.");
+    else if (sample.size() > 400)
+        sample = sample.left(400).trimmed();
+
+    const QJsonObject body =
+        OpenAiWire::speechBody(m_speechModel, sample, baseVoice, instructions, QStringLiteral("pcm"));
+    const qint64 estimatedTokens = qMax<qint64>(1, sample.size() / 4);
+    auto *reply = new OpenAiCompatReply(send("POST", QStringLiteral("/audio/speech"), body), OpenAiCompatReply::Design,
+                                        name(), m_speechModel, QStringLiteral("voice design"), false, m_maxBodyBytes,
+                                        estimatedTokens, this, true);
+    QPointer<OpenAiCompatProvider> self(this);
+    reply->setDesignedVoice(designed, [self](const Ai::Voice &created) {
+        if (self)
+            self->registerDesignedPersona(created.id, created.baseVoice, created.instructions);
+    });
+    return reply;
+}
+
+Ai::Reply *OpenAiCompatProvider::forget(const QString &voiceId) {
+    unregisterDesignedPersona(voiceId);
+    return new ReadyVoicesReply({}, this);
 }

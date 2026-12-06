@@ -1,6 +1,7 @@
 #include "audio/voicecatalog.h"
 
 #include "ai/aiservices.h"
+#include "ai/openaicompatprovider.h"
 #include "audio/audiocache.h"
 #include "audio/responsespeech.h"
 #include "reader/reader.h"
@@ -18,6 +19,7 @@
 #include <QMap>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QSet>
 #include <QSqlQuery>
 #include <QThread>
 #include <algorithm>
@@ -35,12 +37,18 @@ QJsonObject toJson(const Ai::Voice &voice) {
                      {"language", voice.language}, {"accent", voice.accent},   {"gender", voice.gender},
                      {"pitch", voice.pitch},     {"persona", voice.persona}, {"designed", voice.designed},
                      {"prompt", voice.prompt}};
+    if (!voice.provider.isEmpty())
+        json.insert(QStringLiteral("provider"), voice.provider);
+    if (!voice.baseVoice.isEmpty())
+        json.insert(QStringLiteral("baseVoice"), voice.baseVoice);
+    if (!voice.instructions.isEmpty())
+        json.insert(QStringLiteral("instructions"), voice.instructions);
     if (voice.expires.isValid())
         json.insert("expires", voice.expires.toString(Qt::ISODate));
     return json;
 }
 
-Ai::Voice fromJson(const QJsonObject &json) {
+Ai::Voice fromJson(const QJsonObject &json, const QString &fallbackProvider = {}) {
     Ai::Voice voice;
     voice.id = json.value("id").toString();
     voice.name = json.value("name").toString();
@@ -50,14 +58,26 @@ Ai::Voice fromJson(const QJsonObject &json) {
     voice.gender = json.value("gender").toString();
     voice.pitch = json.value("pitch").toString();
     voice.persona = json.value("persona").toString();
+    voice.provider = json.value(QStringLiteral("provider")).toString();
+    if (voice.provider.isEmpty())
+        voice.provider = !fallbackProvider.isEmpty() ? fallbackProvider : AiServices::cloudProviderIdForVoice(voice.id);
+    voice.baseVoice = json.value(QStringLiteral("baseVoice")).toString();
+    voice.instructions = json.value(QStringLiteral("instructions")).toString();
     voice.designed = json.value("designed").toBool();
     voice.prompt = json.value("prompt").toString();
     voice.expires = QDateTime::fromString(json.value("expires").toString(), Qt::ISODate);
     return voice;
 }
 
+bool isCloudMultilingualVoice(const Ai::Voice &voice) {
+    return !voice.designed &&
+           (voice.provider == QLatin1String("openai") || voice.provider == QLatin1String("elevenlabs") ||
+            AiServices::isOpenAiVoice(voice.id) || AiServices::isElevenLabsVoice(voice.id));
+}
 bool isNarrator(const Ai::Voice &voice) { return voice.persona.startsWith(QStringLiteral("Storyteller")); }
-bool isClassic(const Ai::Voice &voice) { return !voice.designed && !voice.id.contains('-'); }
+bool isClassic(const Ai::Voice &voice) {
+    return !voice.designed && (isCloudMultilingualVoice(voice) || !voice.id.contains('-'));
+}
 QString baseOf(const QString &language) { return language.section('-', 0, 0).section('_', 0, 0).toLower(); }
 QString regionOf(const QString &language) {
     const QString norm = QString(language).replace('_', '-');
@@ -89,10 +109,27 @@ VoiceCatalog::VoiceCatalog(AiServices *ai, AudioCache *cache, Reader *reader, co
         stopPreview();
         setProblem(message);
     });
-    QSqlQuery(QSqlDatabase::database(m_connection))
-        .exec(QStringLiteral("CREATE TABLE IF NOT EXISTS designed_voices (id TEXT PRIMARY KEY, name TEXT NOT NULL,"
-                             " description TEXT NOT NULL, gender TEXT NOT NULL, language TEXT NOT NULL,"
-                             " book_id INTEGER, made_at INTEGER NOT NULL)"));
+    m_lastActiveProvider = activeProviderId();
+    if (m_ai) {
+        connect(m_ai, &AiServices::changed, this, [this] {
+            const QString nextProv = activeProviderId();
+            if (nextProv == m_lastActiveProvider)
+                return;
+            m_lastActiveProvider = nextProv;
+            if (m_refreshReply && m_loadingProvider != nextProv) {
+                QPointer<Ai::Reply> obsolete = m_refreshReply;
+                m_refreshReply = nullptr;
+                m_loading = false;
+                m_loadingProvider.clear();
+                obsolete->abort();
+            }
+            m_problem.clear();
+            emit changed();
+            if (m_ai->canSpeakWithProvider(nextProv) && !m_providerFetched.value(nextProv).isValid())
+                refresh(false, nextProv);
+        });
+    }
+    migrateSchema();
     load();
 }
 
@@ -117,36 +154,196 @@ QString VoiceCatalog::castingPrompt() {
     return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString();
 }
 
-void VoiceCatalog::load() {
-    QFile file(m_cacheFile);
-    if (!file.open(QIODevice::ReadOnly))
+QString VoiceCatalog::activeProviderId() const {
+    const QString prov = m_ai ? m_ai->cloudVoiceProvider().trimmed().toLower() : QString();
+    return prov.isEmpty() ? QStringLiteral("gemini") : prov;
+}
+
+const QList<Ai::Voice> &VoiceCatalog::activeVoices() const {
+    static const QList<Ai::Voice> kEmpty;
+    const auto it = m_providerVoices.constFind(activeProviderId());
+    return it != m_providerVoices.cend() ? it.value() : kEmpty;
+}
+
+void VoiceCatalog::syncDefaultProviderVoice(const QString &providerId) const {
+    if (!m_ai || providerId != QLatin1String("elevenlabs"))
         return;
-    const QJsonObject json = QJsonDocument::fromJson(file.readAll()).object();
-    QList<Ai::Voice> voices;
-    for (const auto &value : json.value("voices").toArray())
-        voices.append(fromJson(value.toObject()));
-    m_fetched = QDateTime::fromString(json.value("fetched").toString(), Qt::ISODate);
-    setVoices(voices);
+    const auto it = m_providerVoices.constFind(providerId);
+    if (it == m_providerVoices.cend())
+        return;
+    for (const Ai::Voice &v : it.value()) {
+        if (!v.designed && !v.id.isEmpty()) {
+            m_ai->setDefaultVoiceForProvider(providerId, v.id);
+            return;
+        }
+    }
+}
+
+void VoiceCatalog::migrateSchema() {
+    if (m_connection.isEmpty())
+        return;
+    QSqlDatabase db = QSqlDatabase::database(m_connection);
+    if (!db.isOpen())
+        return;
+    QSqlQuery q(db);
+    q.exec(QStringLiteral("CREATE TABLE IF NOT EXISTS designed_voices (id TEXT PRIMARY KEY, name TEXT NOT NULL,"
+                          " description TEXT NOT NULL, gender TEXT NOT NULL, language TEXT NOT NULL,"
+                          " book_id INTEGER, made_at INTEGER NOT NULL)"));
+    QSet<QString> columns;
+    if (q.exec(QStringLiteral("PRAGMA table_info(designed_voices)"))) {
+        while (q.next())
+            columns.insert(q.value(1).toString().toLower());
+    }
+    if (!columns.contains(QStringLiteral("provider")))
+        q.exec(QStringLiteral("ALTER TABLE designed_voices ADD COLUMN provider TEXT NOT NULL DEFAULT 'gemini'"));
+    if (!columns.contains(QStringLiteral("base_voice")))
+        q.exec(QStringLiteral("ALTER TABLE designed_voices ADD COLUMN base_voice TEXT NOT NULL DEFAULT ''"));
+    if (!columns.contains(QStringLiteral("instructions")))
+        q.exec(QStringLiteral("ALTER TABLE designed_voices ADD COLUMN instructions TEXT NOT NULL DEFAULT ''"));
+}
+
+void VoiceCatalog::hydrateDesignedVoices() {
+    if (m_connection.isEmpty())
+        return;
+    QSqlDatabase db = QSqlDatabase::database(m_connection);
+    if (!db.isOpen())
+        return;
+    QSqlQuery q(db);
+    if (!q.exec(QStringLiteral("SELECT id, name, description, gender, language, provider, base_voice, instructions"
+                               " FROM designed_voices ORDER BY made_at DESC"))) {
+        return;
+    }
+    OpenAiCompatProvider *oai =
+        m_ai ? qobject_cast<OpenAiCompatProvider *>(m_ai->cloudProviderById(QStringLiteral("openai"))) : nullptr;
+    while (q.next()) {
+        const QString id = q.value(0).toString().trimmed();
+        if (id.isEmpty())
+            continue;
+        const QString name = q.value(1).toString();
+        const QString desc = q.value(2).toString();
+        const QString gender = q.value(3).toString();
+        const QString language = q.value(4).toString();
+        QString provider = q.value(5).toString().trimmed().toLower();
+        if (provider.isEmpty() || AiServices::isOpenAiVoice(id) || AiServices::isElevenLabsVoice(id))
+            provider = AiServices::cloudProviderIdForVoice(id);
+        const QString baseVoice = q.value(6).toString();
+        const QString instructions = q.value(7).toString();
+
+        if (provider == QLatin1String("openai") && id.startsWith(QLatin1String("openai:designed:"))) {
+            if (oai)
+                oai->registerDesignedPersona(id, baseVoice, instructions);
+            QList<Ai::Voice> &list = m_providerVoices[QStringLiteral("openai")];
+            auto existingIt = std::find_if(list.begin(), list.end(),
+                                           [&id](const Ai::Voice &v) { return v.id == id; });
+            if (existingIt != list.end()) {
+                existingIt->designed = true;
+                existingIt->provider = QStringLiteral("openai");
+                if (!baseVoice.isEmpty())
+                    existingIt->baseVoice = baseVoice;
+                if (!instructions.isEmpty())
+                    existingIt->instructions = instructions;
+            } else {
+                Ai::Voice v;
+                v.id = id;
+                v.name = name.isEmpty() ? id : name;
+                v.description = desc;
+                v.prompt = desc;
+                v.gender = gender;
+                v.language = language.isEmpty() ? QStringLiteral("en-US") : language;
+                v.provider = QStringLiteral("openai");
+                v.persona = QStringLiteral("Storyteller");
+                v.baseVoice = baseVoice;
+                v.instructions = instructions;
+                v.designed = true;
+                list.append(std::move(v));
+            }
+        }
+    }
+}
+
+void VoiceCatalog::load() {
+    m_providerVoices.clear();
+    m_providerFetched.clear();
+    QFile file(m_cacheFile);
+    if (file.open(QIODevice::ReadOnly)) {
+        const QJsonObject json = QJsonDocument::fromJson(file.readAll()).object();
+        if (json.value(QStringLiteral("v")).toInt() == 2 && json.value(QStringLiteral("providers")).isObject()) {
+            const QJsonObject providers = json.value(QStringLiteral("providers")).toObject();
+            for (auto it = providers.constBegin(); it != providers.constEnd(); ++it) {
+                const QString provId = it.key().trimmed().toLower();
+                const QJsonObject entry = it.value().toObject();
+                QList<Ai::Voice> list;
+                for (const auto &value : entry.value(QStringLiteral("voices")).toArray())
+                    list.append(fromJson(value.toObject(), provId));
+                const QDateTime fetched = QDateTime::fromString(entry.value(QStringLiteral("fetched")).toString(),
+                                                                Qt::ISODate);
+                m_providerVoices.insert(provId, std::move(list));
+                if (fetched.isValid())
+                    m_providerFetched.insert(provId, fetched);
+                syncDefaultProviderVoice(provId);
+            }
+        } else {
+            // Transparent v1 -> v2 migration into the "gemini" provider bucket.
+            QList<Ai::Voice> voices;
+            for (const auto &value : json.value("voices").toArray())
+                voices.append(fromJson(value.toObject(), QStringLiteral("gemini")));
+            const QDateTime fetched = QDateTime::fromString(json.value("fetched").toString(), Qt::ISODate);
+            if (!voices.isEmpty() || fetched.isValid()) {
+                m_providerVoices.insert(QStringLiteral("gemini"), std::move(voices));
+                if (fetched.isValid())
+                    m_providerFetched.insert(QStringLiteral("gemini"), fetched);
+            }
+        }
+    }
+    hydrateDesignedVoices();
+    emit changed();
 }
 
 void VoiceCatalog::save() const {
     if (m_cacheFile.isEmpty())
         return;
     QDir().mkpath(QFileInfo(m_cacheFile).absolutePath());
-    QJsonArray voices;
-    for (const Ai::Voice &voice : m_voices)
-        voices.append(toJson(voice));
+    QJsonObject providers;
+    QSet<QString> keys;
+    for (auto it = m_providerVoices.cbegin(); it != m_providerVoices.cend(); ++it)
+        keys.insert(it.key());
+    for (auto it = m_providerFetched.cbegin(); it != m_providerFetched.cend(); ++it)
+        keys.insert(it.key());
+    for (const QString &provId : std::as_const(keys)) {
+        QJsonArray voices;
+        for (const Ai::Voice &voice : m_providerVoices.value(provId))
+            voices.append(toJson(voice));
+        QJsonObject entry{{QStringLiteral("voices"), voices}};
+        const QDateTime fetched = m_providerFetched.value(provId);
+        if (fetched.isValid())
+            entry.insert(QStringLiteral("fetched"), fetched.toString(Qt::ISODate));
+        providers.insert(provId, entry);
+    }
     QSaveFile file(m_cacheFile);
     if (file.open(QIODevice::WriteOnly)) {
-        file.write(QJsonDocument(QJsonObject{{"fetched", m_fetched.toString(Qt::ISODate)}, {"voices", voices}})
+        file.write(QJsonDocument(QJsonObject{{QStringLiteral("v"), 2}, {QStringLiteral("providers"), providers}})
                        .toJson(QJsonDocument::Compact));
         file.commit();
     }
 }
 
 void VoiceCatalog::setVoices(const QList<Ai::Voice> &voices) {
+    setVoicesForProvider(activeProviderId(), voices);
+}
+
+void VoiceCatalog::setVoicesForProvider(const QString &providerId, const QList<Ai::Voice> &voices) {
     Q_ASSERT(QThread::currentThread() == thread());
-    m_voices = voices;
+    const QString normId = providerId.trimmed().toLower().isEmpty() ? activeProviderId()
+                                                                    : providerId.trimmed().toLower();
+    QList<Ai::Voice> tagged = voices;
+    for (Ai::Voice &v : tagged) {
+        if (v.provider.isEmpty())
+            v.provider = normId;
+    }
+    m_providerVoices.insert(normId, std::move(tagged));
+    if (!m_providerFetched.value(normId).isValid() && !voices.isEmpty())
+        m_providerFetched.insert(normId, QDateTime::currentDateTime());
+    syncDefaultProviderVoice(normId);
     emit changed();
 }
 
@@ -157,38 +354,66 @@ void VoiceCatalog::setProblem(const QString &problem) {
     emit changed();
 }
 
-void VoiceCatalog::refresh(bool force) {
+void VoiceCatalog::refresh(bool force, const QString &providerId) {
     Q_ASSERT(QThread::currentThread() == thread());
-    if (m_loading)
+    const QString target = providerId.trimmed().isEmpty() ? activeProviderId() : providerId.trimmed().toLower();
+    if (m_loading && m_loadingProvider == target)
         return;
-    if (!force && !m_voices.isEmpty() && m_fetched.isValid() && m_fetched.secsTo(QDateTime::currentDateTime()) < 24 * 3600)
+    const QList<Ai::Voice> existing = m_providerVoices.value(target);
+    const QDateTime fetched = m_providerFetched.value(target);
+    if (!force && !existing.isEmpty() && fetched.isValid() &&
+        fetched.secsTo(QDateTime::currentDateTime()) < 24 * 3600)
         return;
-    if (!m_ai->speech()) {
-        setProblem(m_ai->describe(int(Ai::Error::NoKey)));
+    Ai::SpeechSynthesizer *synth = m_ai ? m_ai->speechForProvider(target) : nullptr;
+    if (!synth && m_ai && !m_ai->cloudProviderById(target) && target == activeProviderId())
+        synth = m_ai->speech();
+    if (!synth) {
+        setProblem(m_ai ? m_ai->describeForProvider(target, int(Ai::Error::NoKey)) : QString());
         return;
     }
     if (m_refreshReply)
         m_refreshReply->abort();
     m_loading = true;
+    m_loadingProvider = target;
     setProblem({});
     emit changed();
-    Ai::Reply *reply = m_ai->speech()->listVoices({});
+    Ai::Reply *reply = synth->listVoices({});
     connect(reply, &Ai::Reply::finished, reply, &QObject::deleteLater);
     m_refreshReply = reply;
-    connect(reply, &Ai::Reply::finished, this, [this, reply] {
+    connect(reply, &Ai::Reply::finished, this, [this, reply, target] {
         if (reply != m_refreshReply)
             return;
         m_refreshReply = nullptr;
         m_loading = false;
+        m_loadingProvider.clear();
         if (reply->error()) {
             if (reply->error().kind != Ai::Error::Cancelled)
-                setProblem(m_ai->describe(int(reply->error().kind), reply->error().message));
+                setProblem(m_ai ? m_ai->describeForProvider(target, int(reply->error().kind), reply->error().message)
+                                : reply->error().message);
             emit changed();
             return;
         }
-        m_fetched = QDateTime::currentDateTime();
-        setVoices(reply->voices());
+        QList<Ai::Voice> incoming = reply->voices();
+        for (Ai::Voice &v : incoming) {
+            if (v.provider.isEmpty())
+                v.provider = target;
+        }
+        if (target == QLatin1String("openai")) {
+            // Preserve locally persisted OpenAI designed personas across catalog refreshes.
+            for (const Ai::Voice &prev : m_providerVoices.value(target)) {
+                if (prev.designed) {
+                    const bool dup = std::any_of(incoming.cbegin(), incoming.cend(),
+                                                 [&](const Ai::Voice &v) { return v.id == prev.id; });
+                    if (!dup)
+                        incoming.prepend(prev);
+                }
+            }
+        }
+        m_providerFetched.insert(target, QDateTime::currentDateTime());
+        m_providerVoices.insert(target, std::move(incoming));
+        syncDefaultProviderVoice(target);
         save();
+        emit changed();
     });
 }
 
@@ -204,7 +429,16 @@ QVariantMap VoiceCatalog::toMap(const Ai::Voice &voice) {
     map["title"] = !voice.designed && !isClassic(voice) && !voice.accent.isEmpty() ? voice.accent : map["name"];
     map["description"] = voice.description;
     const bool studio = voice.id.startsWith(QLatin1String("studio:"));
-    const QString trait = isClassic(voice) && !studio ? Speech::classicGeminiTrait(voice.id) : QString();
+    const QString provider = !voice.provider.isEmpty()
+                                 ? voice.provider
+                                 : (studio ? QStringLiteral("studio") : AiServices::cloudProviderIdForVoice(voice.id));
+    map[QStringLiteral("provider")] = provider;
+    map[QStringLiteral("providerName")] =
+        studio ? tr("Studio") : AiServices::displayNameForProvider(provider);
+    map[QStringLiteral("baseVoice")] = voice.baseVoice;
+    map[QStringLiteral("instructions")] = voice.instructions;
+    const bool isGeminiClassic = isClassic(voice) && !studio && !isCloudMultilingualVoice(voice);
+    const QString trait = isGeminiClassic ? Speech::classicGeminiTrait(voice.id) : QString();
     QString accent = voice.accent;
     if (accent.isEmpty())
         accent = trait;
@@ -247,17 +481,18 @@ QVariantMap VoiceCatalog::toMap(const Ai::Voice &voice) {
 }
 
 QVariantList VoiceCatalog::suggestions(const QString &language) const {
+    const QList<Ai::Voice> &voices = activeVoices();
     QString base = baseOf(language);
     if (base.isEmpty())
         base = baseOf(QLocale::system().bcp47Name());
     // Narrators who speak the language, by region; within a region, the
     // ones made to tell stories first.
     QMap<QString, QList<const Ai::Voice *>> regions;
-    for (const Ai::Voice &voice : m_voices)
+    for (const Ai::Voice &voice : voices)
         if (!voice.designed && !isClassic(voice) && isNarrator(voice) && !base.isEmpty() && baseOf(voice.language) == base)
             regions[regionOf(voice.language)].append(&voice);
-    for (auto &voices : regions)
-        std::stable_sort(voices.begin(), voices.end(), [](const Ai::Voice *a, const Ai::Voice *b) {
+    for (auto &regionVoices : regions)
+        std::stable_sort(regionVoices.begin(), regionVoices.end(), [](const Ai::Voice *a, const Ai::Voice *b) {
             return a->name.startsWith(QStringLiteral("Storyteller")) && !b->name.startsWith(QStringLiteral("Storyteller"));
         });
     // A sampling of accents: the book's region, then the reader's own, then
@@ -283,7 +518,7 @@ QVariantList VoiceCatalog::suggestions(const QString &language) const {
             break;
     }
     int suggestedCount = int(qMin<qsizetype>(2, result.size()));
-    for (const Ai::Voice &voice : m_voices)
+    for (const Ai::Voice &voice : voices)
         if (isClassic(voice) && isNarrator(voice)) {
             QVariantMap entry = toMap(voice);
             if (suggestedCount < 2) {
@@ -297,15 +532,35 @@ QVariantList VoiceCatalog::suggestions(const QString &language) const {
 
 QVariantList VoiceCatalog::classicVoices() const {
     QVariantList out;
-    for (const Ai::Voice &voice : m_voices)
+    for (const Ai::Voice &voice : activeVoices())
         if (isClassic(voice))
             out.append(toMap(voice));
     return out;
 }
 
+QVariantList VoiceCatalog::castPoolForProvider(const QString &providerId) const {
+    const QString normId = providerId.trimmed().toLower();
+    QList<Ai::Voice> voices = m_providerVoices.value(normId);
+    if (voices.isEmpty() && normId == QLatin1String("openai")) {
+        voices = OpenAiCompatProvider::builtinOpenAiVoices();
+    } else if (voices.isEmpty() && normId == QLatin1String("gemini") && m_ai &&
+               !m_ai->cloudProviderById(QStringLiteral("gemini"))) {
+        voices = activeVoices();
+    }
+    QVariantList out;
+    for (const Ai::Voice &voice : voices) {
+        if (voice.designed)
+            continue;
+        if (normId == QLatin1String("gemini") && !isClassic(voice))
+            continue;
+        out.append(toMap(voice));
+    }
+    return out;
+}
+
 QVariantList VoiceCatalog::designedVoices() const {
     QList<const Ai::Voice *> designed;
-    for (const Ai::Voice &voice : m_voices)
+    for (const Ai::Voice &voice : activeVoices())
         if (voice.designed)
             designed.append(&voice);
     std::stable_sort(designed.begin(), designed.end(),
@@ -320,8 +575,8 @@ QVariantList VoiceCatalog::search(const QString &text, const QString &language, 
     const QStringList words = text.toLower().split(' ', Qt::SkipEmptyParts);
     const QString base = baseOf(language);
     QList<const Ai::Voice *> found;
-    for (const Ai::Voice &voice : m_voices) {
-        // The classic voices speak every language.
+    for (const Ai::Voice &voice : activeVoices()) {
+        // The classic & multilingual voices speak every language.
         if (!base.isEmpty() && !voice.designed && !isClassic(voice) && baseOf(voice.language) != base)
             continue;
         const QString haystack = QStringList{voice.id, voice.name, voice.accent, voice.persona, voice.description,
@@ -340,9 +595,17 @@ QVariantList VoiceCatalog::search(const QString &text, const QString &language, 
 }
 
 QVariantMap VoiceCatalog::voice(const QString &id) const {
-    for (const Ai::Voice &voice : m_voices)
+    for (const Ai::Voice &voice : activeVoices())
         if (voice.id == id)
             return toMap(voice);
+    const QString active = activeProviderId();
+    for (auto it = m_providerVoices.cbegin(); it != m_providerVoices.cend(); ++it) {
+        if (it.key() == active)
+            continue;
+        for (const Ai::Voice &voice : it.value())
+            if (voice.id == id)
+                return toMap(voice);
+    }
     for (const Ai::Voice &voice : m_studioVoices)
         if (voice.id == id)
             return toMap(voice);
@@ -421,11 +684,11 @@ void VoiceCatalog::synthesizePreview(int track, const QString &voiceId, const QS
         stopPreview();
         setProblem(AiServices::isBuiltinVoice(voiceId) ? tr("This built-in voice isn't downloaded yet.")
                    : AiServices::isStudioVoice(voiceId) ? tr("This Studio voice needs its model server running.")
-                   : m_ai->describe(int(Ai::Error::NoKey)));
+                   : m_ai->describeFor(m_ai->providerFor(voiceId), int(Ai::Error::NoKey)));
         return;
     }
     const bool local = AiServices::isOnThisComputer(voiceId);
-    if (!local && !m_ai->fitsBudget(m_ai->listeningCost(qMax(0.1, words.size() / 900.0), false, false))) {
+    if (!local && !m_ai->fitsBudget(m_ai->listeningCostFor(voiceId, qMax(0.1, words.size() / 900.0), false, false))) {
         stopPreview();
         setProblem(m_ai->describe(int(Ai::Error::Budget)));
         return;
@@ -467,7 +730,8 @@ void VoiceCatalog::synthesizePreview(int track, const QString &voiceId, const QS
         m_player->finishTrack(track);
         if (reply->error()) {
             if (reply->error().kind != Ai::Error::Cancelled)
-                setProblem(m_ai->describe(int(reply->error().kind), reply->error().message));
+                setProblem(m_ai->describeFor(m_ai->providerFor(voiceId), int(reply->error().kind),
+                                             reply->error().message));
             return;
         }
         if (!pcm->isEmpty())
@@ -482,7 +746,7 @@ void VoiceCatalog::preview(const QString &voiceId, const QString &text) {
     if (!m_ai->canSpeakWith(voiceId)) {
         setProblem(AiServices::isBuiltinVoice(voiceId) ? tr("This built-in voice isn't downloaded yet.")
                    : AiServices::isStudioVoice(voiceId) ? tr("This Studio voice needs its model server running.")
-                   : m_ai->describe(int(Ai::Error::NoKey)));
+                   : m_ai->describeFor(m_ai->providerFor(voiceId), int(Ai::Error::NoKey)));
         return;
     }
     QString words = Speech::speakable(text).simplified();
@@ -491,7 +755,7 @@ void VoiceCatalog::preview(const QString &voiceId, const QString &text) {
     Ai::SpeechSynthesizer *speaker = m_ai->speechFor(voiceId);
     Ai::Provider *provider = m_ai->providerFor(voiceId);
     if (!speaker || !provider) {
-        setProblem(m_ai->describe(int(Ai::Error::NoKey)));
+        setProblem(m_ai->describeFor(m_ai->providerFor(voiceId), int(Ai::Error::NoKey)));
         return;
     }
     setProblem({});
@@ -531,6 +795,21 @@ void VoiceCatalog::stopPreview() {
     }
 }
 
+QVariantList VoiceCatalog::designPreviews() const {
+    QVariantList out;
+    out.reserve(m_designPreviews.size());
+    for (int i = 0; i < m_designPreviews.size(); ++i) {
+        const Ai::VoicePreview &p = m_designPreviews[i];
+        out.append(QVariantMap{
+            {QStringLiteral("index"), i},
+            {QStringLiteral("generatedVoiceId"), p.generatedVoiceId},
+            {QStringLiteral("durationSecs"), p.durationSecs},
+            {QStringLiteral("label"), tr("Preview %1").arg(i + 1)},
+        });
+    }
+    return out;
+}
+
 void VoiceCatalog::setCasting(const QString &state, const QString &problem) {
     m_casting = state;
     m_castingProblem = problem;
@@ -545,15 +824,28 @@ void VoiceCatalog::resetCasting() {
     m_proposal.clear();
     m_designed.clear();
     m_proposed.clear();
+    m_castSampleText.clear();
+    m_designPreviews.clear();
+    m_selectedDesignPreview = -1;
+    m_pendingDesign = {};
+    m_pendingDesignProvider.clear();
     m_sample.clear();
     setCasting({});
 }
 
 void VoiceCatalog::cast(const QString &passage) {
     Q_ASSERT(QThread::currentThread() == thread());
+    const QString voiceProv = activeProviderId();
     Ai::TextModel *model = m_ai->textFor(QStringLiteral("casting"));
     Ai::Provider *provider = m_ai->textProviderFor(QStringLiteral("casting"));
-    if (!model || !m_ai->voiceDesigner()) {
+    Ai::VoiceDesigner *designer = m_ai->voiceDesignerFor(voiceProv);
+    if (!designer && !m_ai->cloudProviderById(voiceProv))
+        designer = m_ai->voiceDesigner();
+    if (!designer) {
+        setCasting(QStringLiteral("failed"), m_ai->describeForProvider(voiceProv, int(Ai::Error::NoKey)));
+        return;
+    }
+    if (!model) {
         setCasting(QStringLiteral("failed"), m_ai->describe(int(Ai::Error::NoKey)));
         return;
     }
@@ -563,6 +855,7 @@ void VoiceCatalog::cast(const QString &passage) {
     }
     if (m_castingReply)
         m_castingReply->abort();
+    m_castSampleText = Speech::speakable(passage).simplified().left(500);
     Ai::TextRequest request;
     request.feature = QStringLiteral("casting");
     request.effort = QStringLiteral("low");
@@ -613,8 +906,12 @@ void VoiceCatalog::cast(const QString &passage) {
 
 void VoiceCatalog::design(const QVariantMap &proposal) {
     Q_ASSERT(QThread::currentThread() == thread());
-    if (!m_ai->voiceDesigner()) {
-        setCasting(QStringLiteral("failed"), m_ai->describe(int(Ai::Error::NoKey)));
+    const QString voiceProv = activeProviderId();
+    Ai::VoiceDesigner *designer = m_ai->voiceDesignerFor(voiceProv);
+    if (!designer && !m_ai->cloudProviderById(voiceProv))
+        designer = m_ai->voiceDesigner();
+    if (!designer) {
+        setCasting(QStringLiteral("failed"), m_ai->describeForProvider(voiceProv, int(Ai::Error::NoKey)));
         return;
     }
     if (!m_ai->fitsBudget(estimatedDesignCost)) {
@@ -628,6 +925,10 @@ void VoiceCatalog::design(const QVariantMap &proposal) {
     if (design.gender != QLatin1String("male") && design.gender != QLatin1String("female"))
         design.gender.clear();
     design.language = proposal.value("language").toString().trimmed();
+    design.sampleText = proposal.value(QStringLiteral("sampleText")).toString().simplified();
+    if (design.sampleText.isEmpty())
+        design.sampleText = m_castSampleText;
+    design.baseVoice = proposal.value(QStringLiteral("baseVoice")).toString().trimmed();
     if (design.description.isEmpty())
         return;
     if (design.name.isEmpty())
@@ -635,35 +936,54 @@ void VoiceCatalog::design(const QVariantMap &proposal) {
     if (m_castingReply)
         m_castingReply->abort();
     stopPreview();
+    m_designPreviews.clear();
+    m_selectedDesignPreview = -1;
+    m_pendingDesign = design;
+    m_pendingDesignProvider = voiceProv;
     m_proposal = QVariantMap{{"name", design.name},
                              {"description", design.description},
                              {"gender", design.gender},
                              {"language", design.language}};
     setCasting(QStringLiteral("designing"));
-    Ai::Reply *reply = m_ai->voiceDesigner()->design(design);
+    Ai::Reply *reply = designer->design(design);
     connect(reply, &Ai::Reply::finished, reply, &QObject::deleteLater);
     m_ai->track(reply);
     m_castingReply = reply;
-    connect(reply, &Ai::Reply::finished, this, [this, reply, design] {
+    const bool supportsPreview = designer->supportsPreviewSelection();
+    connect(reply, &Ai::Reply::finished, this, [this, reply, design, voiceProv, supportsPreview] {
         if (reply != m_castingReply)
             return;
-        const Ai::Voice voice = reply->voices().value(0);
-        if (reply->error() || voice.id.isEmpty()) {
+        if (reply->error()) {
             if (reply->error().kind != Ai::Error::Cancelled) {
-                const QString message = reply->error()
-                                            ? m_ai->describe(int(reply->error().kind), reply->error().message)
-                                            : tr("No voice came back from the server. Try again.");
-                setCasting(QStringLiteral("failed"), message);
+                setCasting(QStringLiteral("failed"),
+                           m_ai->describeForProvider(voiceProv, int(reply->error().kind), reply->error().message));
             }
+            return;
+        }
+        const QList<Ai::VoicePreview> previews = reply->previews();
+        if (supportsPreview && !previews.isEmpty()) {
+            m_designPreviews = previews;
+            m_selectedDesignPreview = 0;
+            m_sample = previews.first().pcm;
+            m_sampleRate = previews.first().sampleRate;
+            setCasting(QStringLiteral("previewing"));
+            previewDesignOption(0);
+            return;
+        }
+        const Ai::Voice voice = reply->voices().value(0);
+        if (voice.id.isEmpty()) {
+            setCasting(QStringLiteral("failed"), tr("No voice came back from the server. Try again."));
             return;
         }
         Ai::Voice kept = voice;
         kept.designed = true;
+        if (kept.provider.isEmpty())
+            kept.provider = voiceProv;
         if (kept.prompt.isEmpty())
             kept.prompt = design.description;
         if (kept.name.isEmpty())
             kept.name = design.name;
-        m_voices.prepend(kept);
+        m_providerVoices[kept.provider].prepend(kept);
         save();
         emit changed();
         remember(kept, design);
@@ -675,26 +995,114 @@ void VoiceCatalog::design(const QVariantMap &proposal) {
     });
 }
 
+void VoiceCatalog::previewDesignOption(int index) {
+    Q_ASSERT(QThread::currentThread() == thread());
+    if (index < 0 || index >= m_designPreviews.size())
+        return;
+    m_selectedDesignPreview = index;
+    const Ai::VoicePreview &opt = m_designPreviews[index];
+    m_sample = opt.pcm;
+    m_sampleRate = opt.sampleRate;
+    emit castingChanged();
+    if (m_sample.isEmpty())
+        return;
+    const int track = startPreview(QStringLiteral("design-preview:%1").arg(index));
+    QByteArray pcm = m_sample;
+    if (m_sampleRate > 0 && m_sampleRate != sampleRate)
+        pcm = AudioPcm::resamplePcm16(m_sample, m_sampleRate, sampleRate);
+    m_player->appendAudio(track, pcm);
+    m_player->finishTrack(track);
+}
+
+void VoiceCatalog::acceptDesignPreview(int index) {
+    Q_ASSERT(QThread::currentThread() == thread());
+    const int chosenIdx = (index < 0) ? (m_selectedDesignPreview >= 0 ? m_selectedDesignPreview : 0) : index;
+    if (chosenIdx < 0 || chosenIdx >= m_designPreviews.size())
+        return;
+    const QString targetProv = m_pendingDesignProvider.isEmpty() ? activeProviderId() : m_pendingDesignProvider;
+    Ai::VoiceDesigner *designer = m_ai ? m_ai->voiceDesignerFor(targetProv) : nullptr;
+    if (!designer) {
+        setCasting(QStringLiteral("failed"), m_ai ? m_ai->describeForProvider(targetProv, int(Ai::Error::NoKey))
+                                                  : QString());
+        return;
+    }
+    m_selectedDesignPreview = chosenIdx;
+    const Ai::VoicePreview chosen = m_designPreviews[chosenIdx];
+    const Ai::VoiceDesign design = m_pendingDesign;
+    if (m_castingReply)
+        m_castingReply->abort();
+    stopPreview();
+    setCasting(QStringLiteral("saving"));
+    Ai::Reply *reply = designer->savePreview(design, chosen.generatedVoiceId);
+    if (!reply) {
+        setCasting(QStringLiteral("failed"), tr("This provider doesn't support saving voice previews."));
+        return;
+    }
+    connect(reply, &Ai::Reply::finished, reply, &QObject::deleteLater);
+    m_ai->track(reply);
+    m_castingReply = reply;
+    connect(reply, &Ai::Reply::finished, this, [this, reply, design, chosen, targetProv] {
+        if (reply != m_castingReply)
+            return;
+        const Ai::Voice voice = reply->voices().value(0);
+        if (reply->error() || voice.id.isEmpty()) {
+            if (reply->error().kind != Ai::Error::Cancelled) {
+                const QString message =
+                    reply->error()
+                        ? m_ai->describeForProvider(targetProv, int(reply->error().kind), reply->error().message)
+                        : tr("No voice came back from the server. Try again.");
+                setCasting(QStringLiteral("failed"), message);
+            }
+            return;
+        }
+        Ai::Voice kept = voice;
+        kept.designed = true;
+        if (kept.provider.isEmpty())
+            kept.provider = targetProv;
+        if (kept.prompt.isEmpty())
+            kept.prompt = design.description;
+        if (kept.name.isEmpty())
+            kept.name = design.name;
+        m_providerVoices[kept.provider].prepend(kept);
+        save();
+        emit changed();
+        remember(kept, design);
+        m_sample = chosen.pcm;
+        m_sampleRate = chosen.sampleRate;
+        m_designPreviews.clear();
+        m_selectedDesignPreview = -1;
+        m_designed = toMap(kept);
+        setCasting(QStringLiteral("designed"));
+    });
+}
+
 void VoiceCatalog::forget(const QString &voiceId) {
     Q_ASSERT(QThread::currentThread() == thread());
-    if (!m_ai->voiceDesigner() || voiceId.isEmpty())
+    if (voiceId.isEmpty())
+        return;
+    const QString voiceProv = AiServices::cloudProviderIdForVoice(voiceId);
+    Ai::VoiceDesigner *designer = m_ai ? m_ai->voiceDesignerFor(voiceProv) : nullptr;
+    if (!designer && m_ai && voiceProv == QLatin1String("gemini") && !m_ai->cloudProviderById(QStringLiteral("gemini")))
+        designer = m_ai->voiceDesigner();
+    if (!designer)
         return;
     if (m_previewing == voiceId)
         stopPreview();
-    Ai::Reply *reply = m_ai->voiceDesigner()->forget(voiceId);
+    Ai::Reply *reply = designer->forget(voiceId);
     connect(reply, &Ai::Reply::finished, reply, &QObject::deleteLater);
     m_forgetReplies.removeAll(nullptr);
     m_forgetReplies.append(reply);
-    connect(reply, &Ai::Reply::finished, this, [this, reply, voiceId] {
+    connect(reply, &Ai::Reply::finished, this, [this, reply, voiceId, voiceProv] {
         m_forgetReplies.removeAll(reply);
         if (reply->error() && reply->error().kind == Ai::Error::Cancelled)
             return;
         // Gone already is as good as deleted.
         if (reply->error() && reply->error().kind != Ai::Error::NotFound) {
-            setProblem(m_ai->describe(int(reply->error().kind), reply->error().message));
+            setProblem(m_ai->describeForProvider(voiceProv, int(reply->error().kind), reply->error().message));
             return;
         }
-        m_voices.removeIf([&voiceId](const Ai::Voice &voice) { return voice.id == voiceId; });
+        for (auto it = m_providerVoices.begin(); it != m_providerVoices.end(); ++it)
+            it->removeIf([&voiceId](const Ai::Voice &voice) { return voice.id == voiceId; });
         save();
         QSqlQuery query(QSqlDatabase::database(m_connection));
         query.prepare(QStringLiteral("DELETE FROM designed_voices WHERE id = ?"));
@@ -707,17 +1115,27 @@ void VoiceCatalog::forget(const QString &voiceId) {
 }
 
 void VoiceCatalog::remember(const Ai::Voice &voice, const Ai::VoiceDesign &design) {
+    const QString provider =
+        !voice.provider.isEmpty() ? voice.provider : AiServices::cloudProviderIdForVoice(voice.id);
     QSqlQuery query(QSqlDatabase::database(m_connection));
-    query.prepare(QStringLiteral("INSERT OR REPLACE INTO designed_voices (id, name, description, gender, language,"
-                                 " book_id, made_at) VALUES (?, ?, ?, ?, ?, ?, ?)"));
+    query.prepare(QStringLiteral(
+        "INSERT OR REPLACE INTO designed_voices (id, name, description, gender, language,"
+        " book_id, made_at, provider, base_voice, instructions) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"));
     query.addBindValue(voice.id);
-    query.addBindValue(design.name);
-    query.addBindValue(design.description);
-    query.addBindValue(design.gender);
-    query.addBindValue(design.language);
-    query.addBindValue(m_reader->bookId());
+    query.addBindValue(voice.name.isEmpty() ? design.name : voice.name);
+    query.addBindValue(voice.prompt.isEmpty() ? design.description : voice.prompt);
+    query.addBindValue(voice.gender.isEmpty() ? design.gender : voice.gender);
+    query.addBindValue(voice.language.isEmpty() ? design.language : voice.language);
+    query.addBindValue(m_reader ? m_reader->bookId() : 0);
     query.addBindValue(QDateTime::currentSecsSinceEpoch());
+    query.addBindValue(provider.isEmpty() ? QStringLiteral("gemini") : provider);
+    query.addBindValue(voice.baseVoice);
+    query.addBindValue(voice.instructions);
     query.exec();
+    if (provider == QLatin1String("openai") && m_ai) {
+        if (auto *oai = qobject_cast<OpenAiCompatProvider *>(m_ai->cloudProviderById(QStringLiteral("openai"))))
+            oai->registerDesignedPersona(voice.id, voice.baseVoice, voice.instructions);
+    }
 }
 
 void VoiceCatalog::revise() {
@@ -725,11 +1143,18 @@ void VoiceCatalog::revise() {
     if (m_proposal.isEmpty())
         return;
     stopPreview();
+    m_designPreviews.clear();
+    m_selectedDesignPreview = -1;
     setCasting(QStringLiteral("proposed"));
 }
 
 void VoiceCatalog::playSample() {
     Q_ASSERT(QThread::currentThread() == thread());
+    if (m_casting == QLatin1String("previewing") && m_selectedDesignPreview >= 0 &&
+        m_selectedDesignPreview < m_designPreviews.size()) {
+        previewDesignOption(m_selectedDesignPreview);
+        return;
+    }
     if (m_sample.isEmpty() || m_designed.isEmpty())
         return;
     const int track = startPreview(m_designed.value("id").toString());
