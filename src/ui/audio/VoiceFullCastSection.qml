@@ -138,12 +138,21 @@ Rectangle {
     component DesignNarratorEntry: Item {
         id: entry
         property bool keyboardHighlighted: false
+        property bool useAfterSave: false
         property string draftName: ""
         property string draftDescription: ""
         property string draftGender: ""
         property string draftLanguage: ""
 
         signal chooseVoiceRequested(string voiceId, string displayName)
+
+        readonly property string providerName: {
+            const list = AppAi.cloudVoiceProviders || []
+            const cur = AppAi.cloudVoiceProvider
+            for (let i = 0; i < list.length; ++i)
+                if (list[i].id === cur) return String(list[i].name || "")
+            return cur === "openai" ? "OpenAI" : cur === "elevenlabs" ? "ElevenLabs" : "Gemini"
+        }
 
         readonly property var accentChoices: [
             { code: "en-US", label: "English (US) · en-US" }, { code: "en-GB", label: "English (UK) · en-GB" },
@@ -171,7 +180,18 @@ Rectangle {
 
         Connections {
             target: AppVoices
-            function onCastingChanged() { entry.syncProposal() }
+            function onCastingChanged() {
+                entry.syncProposal()
+                if (AppVoices.casting === "designed" && entry.useAfterSave) {
+                    entry.useAfterSave = false
+                    const vid = String(AppVoices.designed.id || "")
+                    const vname = String(AppVoices.designed.title || AppVoices.designed.name || "")
+                    if (vid !== "")
+                        entry.chooseVoiceRequested(vid, vname)
+                } else if (AppVoices.casting !== "saving" && AppVoices.casting !== "designed") {
+                    entry.useAfterSave = false
+                }
+            }
         }
 
         implicitHeight: AppVoices.casting === "" ? designRow.implicitHeight : castingCard.implicitHeight + 8
@@ -231,7 +251,11 @@ Rectangle {
                         font.weight: Font.DemiBold
                     }
                     Label {
-                        text: qsTr("Describe a voice for this book · about 3¢")
+                        text: AppAi.cloudVoiceProvider === "elevenlabs"
+                              ? qsTr("Describe a voice and audition 3 previews before saving")
+                              : AppAi.cloudVoiceProvider === "openai"
+                                ? qsTr("Describe a custom voice persona for %1").arg(entry.providerName)
+                                : qsTr("Describe a voice for this book · about 3¢")
                         color: AppTheme.ink4
                         font.pixelSize: 12
                     }
@@ -265,7 +289,10 @@ Rectangle {
                     Glyph { Layout.preferredWidth: 16; Layout.preferredHeight: 16; path: Icons.sparkle; color: AppTheme.accentInk }
                     Label {
                         Layout.fillWidth: true
-                        text: AppVoices.casting === "designed" ? String(AppVoices.designed.name || "") : qsTr("Design a narrator")
+                        text: AppVoices.casting === "designed" ? String(AppVoices.designed.name || "")
+                            : AppVoices.casting === "previewing"
+                              ? (entry.draftName !== "" ? qsTr("Choose a preview · %1").arg(entry.draftName) : qsTr("Choose a voice preview"))
+                            : qsTr("Design a narrator")
                         color: AppTheme.ink1
                         font.pixelSize: 13
                         font.weight: Font.DemiBold
@@ -293,17 +320,18 @@ Rectangle {
                 }
 
                 RowLayout {
-                    visible: AppVoices.casting === "thinking" || AppVoices.casting === "designing"
+                    visible: AppVoices.casting === "thinking" || AppVoices.casting === "designing" || AppVoices.casting === "saving"
                     spacing: 10
                     BusyIndicator {
                         implicitWidth: 22
                         implicitHeight: 22
-                        running: AppVoices.casting === "thinking" || AppVoices.casting === "designing"
+                        running: AppVoices.casting === "thinking" || AppVoices.casting === "designing" || AppVoices.casting === "saving"
                     }
                     Label {
                         Layout.fillWidth: true
                         text: AppVoices.casting === "thinking" ? qsTr("Reading the book…")
-                            : qsTr("Designing “%1”. This takes about half a minute.").arg(entry.draftName)
+                            : AppVoices.casting === "saving" ? qsTr("Saving voice to %1…").arg(entry.providerName)
+                            : qsTr("Designing “%1” with %2…").arg(entry.draftName).arg(entry.providerName)
                         color: AppTheme.ink3
                         font.pixelSize: 12
                         wrapMode: Text.Wrap
@@ -401,6 +429,111 @@ Rectangle {
                     TextButton {
                         text: qsTr("Suggest another")
                         onClicked: AppVoices.cast(AppReader.passageFrom(AppReader.chapter, 4000))
+                    }
+                }
+
+                Label {
+                    Layout.fillWidth: true
+                    visible: AppVoices.casting === "previewing"
+                    text: qsTr("Audition previews without using a voice slot, then save your favorite to %1.").arg(entry.providerName)
+                    color: AppTheme.ink3
+                    font.pixelSize: 12
+                    wrapMode: Text.Wrap
+                }
+
+                Flow {
+                    Layout.fillWidth: true
+                    visible: AppVoices.casting === "previewing"
+                    spacing: 8
+                    Repeater {
+                        model: AppVoices.designPreviews
+                        delegate: AbstractButton {
+                            id: previewOpt
+                            required property var modelData
+                            readonly property int optIndex: Number(previewOpt.modelData.index)
+                            readonly property bool selected: AppVoices.selectedDesignPreview === previewOpt.optIndex
+                            readonly property bool playing: AppVoices.previewing === ("design-preview:" + previewOpt.optIndex)
+                            readonly property string durText: Number(previewOpt.modelData.durationSecs || 0) > 0
+                                ? qsTr("%1s").arg(Number(previewOpt.modelData.durationSecs).toLocaleString(Qt.locale(), 'f', 1)) : ""
+                            hoverEnabled: true; focusPolicy: Qt.TabFocus
+                            implicitHeight: 30; implicitWidth: optRow.implicitWidth + 20
+                            Accessible.role: Accessible.RadioButton
+                            Accessible.checked: previewOpt.selected
+                            Accessible.name: String(previewOpt.modelData.label || qsTr("Preview %1").arg(previewOpt.optIndex + 1))
+                                             + (previewOpt.durText !== "" ? (", " + previewOpt.durText) : "")
+                            HoverHandler { cursorShape: Qt.PointingHandCursor }
+                            onClicked: {
+                                if (previewOpt.selected && previewOpt.playing)
+                                    AppVoices.stopPreview()
+                                else
+                                    AppVoices.previewDesignOption(previewOpt.optIndex)
+                            }
+                            background: Rectangle {
+                                radius: Ui.radius(7, AppTheme.radius)
+                                color: previewOpt.selected ? Ui.tint(AppTheme.accent, 0.16)
+                                     : previewOpt.pressed ? AppTheme.fillPressed
+                                     : previewOpt.hovered ? AppTheme.fillHover : AppTheme.fill
+                                border.width: previewOpt.selected ? 1.5 : 1
+                                border.color: previewOpt.selected ? Ui.tint(AppTheme.accent, 0.72) : AppTheme.hairline
+                                Behavior on color { enabled: !AppTheme.reducedMotion; ColorAnimation { duration: 100 } }
+                                Rectangle {
+                                    anchors.fill: parent; anchors.margins: -2; visible: previewOpt.visualFocus
+                                    radius: Ui.radius(9, AppTheme.radius); color: "transparent"; border.width: 2; border.color: AppTheme.accent
+                                }
+                            }
+                            contentItem: Item {
+                                Row {
+                                    id: optRow; anchors.centerIn: parent; spacing: 6
+                                    Glyph {
+                                        anchors.verticalCenter: parent.verticalCenter; width: 10; height: 10; filled: true
+                                        path: previewOpt.playing ? Icons.pauseSolid : Icons.playSolid
+                                        color: previewOpt.selected ? AppTheme.accentInk : AppTheme.ink2
+                                    }
+                                    Label {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: String(previewOpt.modelData.label || qsTr("Preview %1").arg(previewOpt.optIndex + 1))
+                                        color: previewOpt.selected ? AppTheme.accentInk : AppTheme.ink1
+                                        font.pixelSize: 12; font.weight: previewOpt.selected ? Font.DemiBold : Font.Medium
+                                    }
+                                    Rectangle {
+                                        visible: previewOpt.durText !== ""; anchors.verticalCenter: parent.verticalCenter
+                                        implicitWidth: durLbl.implicitWidth + 10; implicitHeight: 17; radius: 8
+                                        color: previewOpt.selected ? Ui.tint(AppTheme.accent, 0.18) : Ui.tint(AppTheme.ink1, 0.08)
+                                        Label {
+                                            id: durLbl; anchors.centerIn: parent; text: previewOpt.durText
+                                            color: previewOpt.selected ? AppTheme.accentInk : AppTheme.ink3
+                                            font.pixelSize: 10; font.weight: Font.Medium; font.features: ({ "tnum": 1 })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                RowLayout {
+                    visible: AppVoices.casting === "previewing"
+                    spacing: 8
+                    TextButton {
+                        primary: true
+                        text: qsTr("Save & use voice")
+                        enabled: AppVoices.selectedDesignPreview >= 0 && AppVoices.designPreviews.length > 0
+                        Accessible.role: Accessible.Button; Accessible.name: qsTr("Save and use selected voice preview")
+                        onClicked: {
+                            entry.useAfterSave = true
+                            AppVoices.acceptDesignPreview(AppVoices.selectedDesignPreview)
+                        }
+                    }
+                    TextButton {
+                        text: qsTr("Try another")
+                        Accessible.role: Accessible.Button; Accessible.name: qsTr("Try another voice description")
+                        onClicked: AppVoices.revise()
+                    }
+                    TextButton {
+                        ghost: true
+                        text: qsTr("Cancel")
+                        Accessible.role: Accessible.Button; Accessible.name: qsTr("Cancel voice design")
+                        onClicked: AppVoices.resetCasting()
                     }
                 }
 

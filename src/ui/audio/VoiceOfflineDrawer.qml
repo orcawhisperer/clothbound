@@ -37,12 +37,16 @@ Rectangle {
     readonly property bool canDownloadVoice: {
         void(AppVoicePacks.installedVoiceCount)
         void(AppAi.canSpeak)
+        void(AppAi.hasAnyCloudSpeechKey)
+        void(AppAi.cloudVoiceProviders)
         return AppAi.canSpeakWith(AppNarration.voice)
     }
 
     readonly property var estimate: {
         void(AppNarration.voice)
         void(AppNarration.economy)
+        void(AppAi.elevenLabsModel)
+        void(AppAi.cloudVoiceProviders)
         if (!drawer.hasBook || drawer.lastChapter < drawer.firstChapter)
             return ({ chapters: 0, minutes: 0, local: true, cost: 0 })
         return AppDownload.estimate(drawer.firstChapter, drawer.lastChapter)
@@ -161,6 +165,8 @@ Rectangle {
 
     component GeminiKeyCard: Rectangle {
         id: keyCard
+        property string providerId: "gemini"
+        property string providerName: "Gemini"
         signal addKeyRequested()
         signal useOfflineRequested()
         radius: Ui.radius(10, AppTheme.radius)
@@ -173,14 +179,14 @@ Rectangle {
             x: 14; y: 11; width: keyCard.width - 28; spacing: 8
             Label {
                 Layout.fillWidth: true
-                text: qsTr("Gemini's voices need your own API key. It's free to get, and you set the monthly limit.")
+                text: qsTr("%1 voices need your own API key. Kept in your system keyring, with a monthly limit you control.").arg(keyCard.providerName)
                 color: AppTheme.ink1; font.pixelSize: 13; wrapMode: Text.Wrap
             }
             RowLayout {
                 spacing: 8
                 TextButton {
                     primary: true; text: qsTr("Add your key")
-                    Accessible.role: Accessible.Button; Accessible.name: qsTr("Add your API key")
+                    Accessible.role: Accessible.Button; Accessible.name: qsTr("Add your %1 API key").arg(keyCard.providerName)
                     onClicked: keyCard.addKeyRequested()
                 }
                 TextButton {
@@ -194,6 +200,8 @@ Rectangle {
 
     component FlashLiteCard: Rectangle {
         id: flCard
+        property string titleText: qsTr("Lower-cost voice")
+        property string descriptionText: ""
         radius: Ui.radius(10, AppTheme.radius)
         color: Ui.tint(AppTheme.ink1, 0.04)
         border.width: 1
@@ -204,17 +212,17 @@ Rectangle {
             x: 12; y: 8; width: flCard.width - 24; spacing: 12
             ColumnLayout {
                 Layout.fillWidth: true; spacing: 1
-                Label { text: qsTr("Flash Lite voice"); color: AppTheme.ink1; font.pixelSize: 13; font.weight: Font.Medium }
+                Label { text: flCard.titleText; color: AppTheme.ink1; font.pixelSize: 13; font.weight: Font.Medium }
                 Label {
-                    Layout.fillWidth: true
-                    text: qsTr("Faster and about a third cheaper, with slightly simpler delivery.")
+                    Layout.fillWidth: true; visible: flCard.descriptionText !== ""
+                    text: flCard.descriptionText
                     color: AppTheme.ink4; font.pixelSize: 12; wrapMode: Text.Wrap
                 }
             }
             Switch {
                 id: flSwitch
                 checked: AppNarration.economy
-                Accessible.role: Accessible.CheckBox; Accessible.name: qsTr("Flash Lite voice")
+                Accessible.role: Accessible.CheckBox; Accessible.name: flCard.titleText
                 onToggled: AppNarration.economy = flSwitch.checked
             }
         }
@@ -226,6 +234,19 @@ Rectangle {
 
         function avatarColor(name: string): string {
             return helper.avatarPalette[Ui.hash(String(name || "")) % helper.avatarPalette.length]
+        }
+
+        function cloudProviderIdForVoice(voiceId: string): string {
+            const id = String(voiceId || "").trim()
+            if (id === "" || id.startsWith("builtin:") || id.startsWith("studio:"))
+                return ""
+            if (id.startsWith("openai:"))
+                return "openai"
+            if (id.startsWith("elevenlabs:"))
+                return "elevenlabs"
+            const bare = id.toLowerCase()
+            const oai = ["marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer", "verse"]
+            return oai.indexOf(bare) >= 0 ? "openai" : "gemini"
         }
 
         function makeVoiceRow(v: var, section: string, badgeSuggested: bool): var {
@@ -241,6 +262,7 @@ Rectangle {
                 language: String((v && v.language) || ""), gender: String((v && v.gender) || ""),
                 note: String((v && v.note) || ""), summary: String((v && v.summary) || ""),
                 engine: String((v && v.engine) || ""), packId: String((v && v.pack) || ""),
+                provider: String((v && v.provider) || ""), providerName: String((v && v.providerName) || ""),
                 packBytes: Number((v && v.bytes) || 0), installed: !!(v && v.installed),
                 recommended: !!(v && v.recommended), badgeSuggested: !!badgeSuggested,
                 grade: String((v && v.grade) || ""), quality: String((v && v.quality) || ""), expiresMs: expMs
@@ -254,7 +276,7 @@ Rectangle {
         }
 
         function voiceSubtitle(kind: string, voiceId: string, engine: string, note: string, summary: string,
-                               installed: bool, packBytes: real, expiresMs: real): string {
+                               installed: bool, packBytes: real, expiresMs: real, providerName: string): string {
             const parts = []
             if (kind === "builtin") {
                 parts.push(engine !== "" ? engine : qsTr("Built-in"))
@@ -270,13 +292,13 @@ Rectangle {
                 return parts.join(" · ")
             }
             if (kind === "designed") {
-                parts.push(qsTr("Designed"))
+                parts.push(providerName !== "" ? qsTr("Designed · %1").arg(providerName) : qsTr("Designed"))
                 if (expiresMs > 0 && AppTranslator.language !== "")
                     parts.push(qsTr("kept until %1").arg(new Date(expiresMs).toLocaleDateString(Qt.locale(), "MMM yyyy")))
                 if (summary !== "") parts.push(summary)
                 return parts.join(" · ")
             }
-            parts.push("Gemini")
+            if (providerName !== "") parts.push(providerName)
             if (note !== "") parts.push(note)
             else if (summary !== "") parts.push(summary)
             return parts.join(" · ")
@@ -306,6 +328,7 @@ Rectangle {
     component PanelHeader: Item {
         id: hdr
         property string source: "builtin"
+        property string cloudSubtitle: qsTr("Needs your key")
         property bool offlineDrawerOpen: false
         signal toggleOfflineDrawer()
         signal closeRequested()
@@ -370,7 +393,7 @@ Rectangle {
                 Layout.fillWidth: true
                 model: [
                     { value: "builtin", label: qsTr("On this computer"), subtitle: AppVoicePacks.supported ? qsTr("Free · offline") : qsTr("Unavailable here"), enabled: AppVoicePacks.supported },
-                    { value: "gemini", label: qsTr("Gemini"), subtitle: AppAi.hasKey ? qsTr("Most natural") : qsTr("Needs your key") }
+                    { value: "cloud", label: qsTr("Cloud voices"), subtitle: hdr.cloudSubtitle }
                 ]
                 current: hdr.source
                 onActivated: (value) => hdr.sourceSelected(String(value))
@@ -384,6 +407,8 @@ Rectangle {
         property string source: "builtin"
         property string query: ""
         property string builtinFilter: "__book__"
+        property string providerName: "Gemini"
+        property bool cloudReady: false
         property var languageOptions: []
         readonly property alias searchField: filterInput
         signal filterSelected(string code)
@@ -395,7 +420,9 @@ Rectangle {
         spacing: 8
         Label {
             Layout.fillWidth: true
-            text: fbar.source === "builtin" ? qsTr("Made on this computer: instant, free, private") : qsTr("Gemini voices, with your key")
+            text: fbar.source === "builtin"
+                ? qsTr("Made on this computer: instant, free, private")
+                : qsTr("%1 voices, with your key").arg(fbar.providerName)
             color: AppTheme.ink4; font.pixelSize: 11; font.weight: Font.DemiBold; font.letterSpacing: 0.2; elide: Text.ElideRight
         }
         ComboBox {
@@ -410,7 +437,7 @@ Rectangle {
             }
         }
         Rectangle {
-            visible: fbar.source === "builtin" || AppAi.hasKey
+            visible: fbar.source === "builtin" || fbar.cloudReady
             Layout.preferredWidth: 164; implicitHeight: 28; radius: Ui.radius(7, AppTheme.radius)
             color: filterInput.activeFocus ? AppTheme.fillHover : AppTheme.fill
             border.width: filterInput.activeFocus ? 1.5 : 0; border.color: AppTheme.accent
@@ -468,75 +495,42 @@ Rectangle {
         }
     }
 
-    radius: Ui.radius(10, AppTheme.radius)
-    color: AppTheme.fill
-    border.width: 1
-    border.color: AppTheme.hairline
+    radius: Ui.radius(10, AppTheme.radius); color: AppTheme.fill; border.width: 1; border.color: AppTheme.hairline
     implicitHeight: drawerCol.implicitHeight + 22
-    Accessible.role: Accessible.Pane
-    Accessible.name: qsTr("Offline download and M4B export")
+    Accessible.role: Accessible.Pane; Accessible.name: qsTr("Offline download and M4B export")
 
     ColumnLayout {
         id: drawerCol
-        x: 14
-        y: 11
-        width: drawer.width - 28
-        spacing: 8
+        x: 14; y: 11; width: drawer.width - 28; spacing: 8
 
         RowLayout {
-            Layout.fillWidth: true
-            spacing: 8
-
-            Glyph {
-                Layout.preferredWidth: 14
-                Layout.preferredHeight: 14
-                path: Icons.download
-                color: AppTheme.accentInk
-            }
-            Label {
-                Layout.fillWidth: true
-                text: qsTr("Offline narration & M4B export")
-                color: AppTheme.ink1
-                font.pixelSize: 13
-                font.weight: Font.DemiBold
-                elide: Text.ElideRight
-            }
+            Layout.fillWidth: true; spacing: 8
+            Glyph { Layout.preferredWidth: 14; Layout.preferredHeight: 14; path: Icons.download; color: AppTheme.accentInk }
+            Label { Layout.fillWidth: true; text: qsTr("Offline narration & M4B export"); color: AppTheme.ink1; font.pixelSize: 13; font.weight: Font.DemiBold; elide: Text.ElideRight }
             Label {
                 visible: drawer.hasBook && Number(drawer.estimate.chapters || 0) > 0
                 text: {
                     const chCount = Number(drawer.estimate.chapters || 0)
                     const mins = Format.duration(Math.max(1, Number(drawer.estimate.minutes || 0)))
                     const cost = drawer.formatCost(drawer.estimate)
-                    return chCount > 1
-                        ? qsTr("%n chapters", "", chCount) + " · " + mins + " · " + cost
-                        : mins + " · " + cost
+                    return chCount > 1 ? qsTr("%n chapters", "", chCount) + " · " + mins + " · " + cost : mins + " · " + cost
                 }
-                color: AppTheme.ink3
-                font.pixelSize: 12
-                font.features: ({ "tnum": 1 })
-                elide: Text.ElideRight
+                color: AppTheme.ink3; font.pixelSize: 12; font.features: ({ "tnum": 1 }); elide: Text.ElideRight
             }
         }
 
         Label {
-            visible: !drawer.hasBook
-            Layout.fillWidth: true
+            visible: !drawer.hasBook; Layout.fillWidth: true
             text: qsTr("Open a book to pre-download narration for offline listening or export an M4B audiobook.")
-            color: AppTheme.ink3
-            font.pixelSize: 12
-            wrapMode: Text.Wrap
+            color: AppTheme.ink3; font.pixelSize: 12; wrapMode: Text.Wrap
         }
 
         RowLayout {
-            visible: drawer.hasBook
-            Layout.fillWidth: true
-            spacing: 8
+            visible: drawer.hasBook; Layout.fillWidth: true; spacing: 8
 
             Segmented {
                 id: scopeSelector
-                compact: true
-                Layout.fillWidth: true
-                Accessible.name: qsTr("Download scope")
+                compact: true; Layout.fillWidth: true; Accessible.name: qsTr("Download scope")
                 model: [
                     { value: "chapter", label: qsTr("This chapter") },
                     { value: "next5", label: qsTr("Next 5") },
@@ -548,57 +542,36 @@ Rectangle {
 
             TextButton {
                 id: downloadBtn
-                size: "compact"
-                primary: true
-                enabled: drawer.hasBook && !drawer.downloadInProgress
-                         && Number(drawer.estimate.chapters || 0) > 0
-                         && drawer.canDownloadVoice
+                size: "compact"; primary: true
+                enabled: drawer.hasBook && !drawer.downloadInProgress && Number(drawer.estimate.chapters || 0) > 0 && drawer.canDownloadVoice
                 text: qsTr("Download for offline")
-                Accessible.role: Accessible.Button
-                Accessible.name: qsTr("Download for offline")
+                Accessible.role: Accessible.Button; Accessible.name: qsTr("Download for offline")
                 ToolTip.visible: downloadBtn.hovered && !downloadBtn.enabled
-                ToolTip.text: drawer.downloadInProgress
-                              ? qsTr("A download is already in progress")
-                              : !drawer.canDownloadVoice
-                                ? qsTr("Choose an installed or available voice first")
-                                : qsTr("No speakable text in this range")
+                ToolTip.text: drawer.downloadInProgress ? qsTr("A download is already in progress")
+                            : !drawer.canDownloadVoice ? qsTr("Choose an installed or available voice first")
+                            : qsTr("No speakable text in this range")
                 ToolTip.delay: 400
                 onClicked: AppDownload.start(drawer.firstChapter, drawer.lastChapter)
             }
 
             TextButton {
                 id: exportM4bBtn
-                size: "compact"
-                glyph: Icons.disc
-                enabled: drawer.downloadReadyForBook && !AppAudiobook.busy
+                size: "compact"; glyph: Icons.disc; enabled: drawer.downloadReadyForBook && !AppAudiobook.busy
                 text: qsTr("Export M4B…")
-                Accessible.role: Accessible.Button
-                Accessible.name: qsTr("Export M4B audiobook")
+                Accessible.role: Accessible.Button; Accessible.name: qsTr("Export M4B audiobook")
                 ToolTip.visible: exportM4bBtn.hovered && !exportM4bBtn.enabled
-                ToolTip.text: AppAudiobook.busy
-                              ? qsTr("Export already in progress")
-                              : qsTr("Download narration for this book first")
+                ToolTip.text: AppAudiobook.busy ? qsTr("Export already in progress") : qsTr("Download narration for this book first")
                 ToolTip.delay: 400
-                onClicked: AppPicker.chooseSaveFile(
-                    qsTr("Export M4B audiobook"),
-                    drawer.suggestedM4bName(),
-                    qsTr("Audiobooks"),
-                    ["*.m4b"],
-                    "export-m4b"
-                )
+                onClicked: AppPicker.chooseSaveFile(qsTr("Export M4B audiobook"), drawer.suggestedM4bName(), qsTr("Audiobooks"), ["*.m4b"], "export-m4b")
             }
         }
 
         // Live download progress & Pause / Resume / Cancel controls.
         ColumnLayout {
-            visible: drawer.downloadInProgress
-            Layout.fillWidth: true
-            spacing: 6
+            visible: drawer.downloadInProgress; Layout.fillWidth: true; spacing: 6
 
             RowLayout {
-                Layout.fillWidth: true
-                spacing: 8
-
+                Layout.fillWidth: true; spacing: 8
                 Label {
                     Layout.fillWidth: true
                     text: {
@@ -606,159 +579,66 @@ Rectangle {
                         const total = drawer.formatMinutes(Math.max(1, AppDownload.minutesTotal))
                         const eta = AppDownload.running ? drawer.formatEta(AppDownload.secondsLeft) : ""
                         const prefix = AppDownload.running ? qsTr("Downloading") : qsTr("Paused")
-                        return eta !== ""
-                            ? qsTr("%1 · %2 / %3 · %4").arg(prefix).arg(ready).arg(total).arg(eta)
-                            : qsTr("%1 · %2 / %3").arg(prefix).arg(ready).arg(total)
+                        return eta !== "" ? qsTr("%1 · %2 / %3 · %4").arg(prefix).arg(ready).arg(total).arg(eta)
+                                          : qsTr("%1 · %2 / %3").arg(prefix).arg(ready).arg(total)
                     }
-                    color: AppTheme.ink2
-                    font.pixelSize: 12
-                    font.features: ({ "tnum": 1 })
-                    elide: Text.ElideRight
+                    color: AppTheme.ink2; font.pixelSize: 12; font.features: ({ "tnum": 1 }); elide: Text.ElideRight
                 }
-                TextButton {
-                    visible: AppDownload.running
-                    size: "compact"
-                    text: qsTr("Pause")
-                    Accessible.role: Accessible.Button
-                    Accessible.name: qsTr("Pause offline download")
-                    onClicked: AppDownload.pause()
-                }
-                TextButton {
-                    visible: !AppDownload.running
-                    size: "compact"
-                    text: qsTr("Resume")
-                    Accessible.role: Accessible.Button
-                    Accessible.name: qsTr("Resume offline download")
-                    onClicked: AppDownload.resume()
-                }
-                TextButton {
-                    size: "compact"
-                    ghost: true
-                    text: qsTr("Cancel")
-                    Accessible.role: Accessible.Button
-                    Accessible.name: qsTr("Cancel offline download")
-                    onClicked: AppDownload.cancel()
-                }
+                TextButton { visible: AppDownload.running; size: "compact"; text: qsTr("Pause"); Accessible.role: Accessible.Button; Accessible.name: qsTr("Pause offline download"); onClicked: AppDownload.pause() }
+                TextButton { visible: !AppDownload.running; size: "compact"; text: qsTr("Resume"); Accessible.role: Accessible.Button; Accessible.name: qsTr("Resume offline download"); onClicked: AppDownload.resume() }
+                TextButton { size: "compact"; ghost: true; text: qsTr("Cancel"); Accessible.role: Accessible.Button; Accessible.name: qsTr("Cancel offline download"); onClicked: AppDownload.cancel() }
             }
 
             ProgressBar {
                 Layout.fillWidth: true
                 value: Math.max(0, Math.min(1, AppDownload.fraction))
                 indeterminate: AppDownload.running && AppDownload.fraction <= 0
-                Accessible.role: Accessible.ProgressBar
-                Accessible.name: qsTr("Offline narration download progress")
+                Accessible.role: Accessible.ProgressBar; Accessible.name: qsTr("Offline narration download progress")
             }
         }
 
         // Completed download confirmation.
         RowLayout {
-            visible: drawer.downloadReadyForBook
-            Layout.fillWidth: true
-            spacing: 6
-
-            Glyph {
-                Layout.preferredWidth: 14
-                Layout.preferredHeight: 14
-                stroke: 2.3
-                path: Icons.check
-                color: AppTheme.positive
-            }
-            Label {
-                Layout.fillWidth: true
-                text: qsTr("Ready offline (%1). You can export an M4B audiobook now.")
-                      .arg(Format.duration(Math.max(1, AppDownload.minutesTotal)))
-                color: AppTheme.positiveInk
-                font.pixelSize: 12
-                elide: Text.ElideRight
-            }
+            visible: drawer.downloadReadyForBook; Layout.fillWidth: true; spacing: 6
+            Glyph { Layout.preferredWidth: 14; Layout.preferredHeight: 14; stroke: 2.3; path: Icons.check; color: AppTheme.positive }
+            Label { Layout.fillWidth: true; text: qsTr("Ready offline (%1). You can export an M4B audiobook now.").arg(Format.duration(Math.max(1, AppDownload.minutesTotal))); color: AppTheme.positiveInk; font.pixelSize: 12; elide: Text.ElideRight }
         }
 
         // Download error notice.
-        Label {
-            visible: AppDownload.problem !== ""
-            Layout.fillWidth: true
-            text: AppDownload.problem
-            color: AppTheme.cloudInk
-            font.pixelSize: 12
-            wrapMode: Text.Wrap
-        }
+        Label { visible: AppDownload.problem !== ""; Layout.fillWidth: true; text: AppDownload.problem; color: AppTheme.cloudInk; font.pixelSize: 12; wrapMode: Text.Wrap }
 
         // Active M4B export progress.
         ColumnLayout {
-            visible: AppAudiobook.busy
-            Layout.fillWidth: true
-            spacing: 6
+            visible: AppAudiobook.busy; Layout.fillWidth: true; spacing: 6
 
             RowLayout {
-                Layout.fillWidth: true
-                spacing: 8
+                Layout.fillWidth: true; spacing: 8
                 Label {
                     Layout.fillWidth: true
                     text: AppAudiobook.progress > 0
-                          ? qsTr("Exporting M4B audiobook… %1%")
-                                .arg(Math.round(Math.max(0, Math.min(1, AppAudiobook.progress)) * 100)
-                                     .toLocaleString(Qt.locale(), 'f', 0))
+                          ? qsTr("Exporting M4B audiobook… %1%").arg(Math.round(Math.max(0, Math.min(1, AppAudiobook.progress)) * 100).toLocaleString(Qt.locale(), 'f', 0))
                           : qsTr("Exporting M4B audiobook…")
-                    color: AppTheme.ink2
-                    font.pixelSize: 12
-                    font.features: ({ "tnum": 1 })
-                    elide: Text.ElideRight
+                    color: AppTheme.ink2; font.pixelSize: 12; font.features: ({ "tnum": 1 }); elide: Text.ElideRight
                 }
-                TextButton {
-                    size: "compact"
-                    ghost: true
-                    text: qsTr("Cancel")
-                    Accessible.role: Accessible.Button
-                    Accessible.name: qsTr("Cancel M4B export")
-                    onClicked: AppAudiobook.cancel()
-                }
+                TextButton { size: "compact"; ghost: true; text: qsTr("Cancel"); Accessible.role: Accessible.Button; Accessible.name: qsTr("Cancel M4B export"); onClicked: AppAudiobook.cancel() }
             }
             ProgressBar {
                 Layout.fillWidth: true
                 value: Math.max(0, Math.min(1, AppAudiobook.progress))
                 indeterminate: AppAudiobook.progress <= 0
-                Accessible.role: Accessible.ProgressBar
-                Accessible.name: qsTr("M4B audiobook export progress")
+                Accessible.role: Accessible.ProgressBar; Accessible.name: qsTr("M4B audiobook export progress")
             }
         }
 
         // M4B export error notice.
-        Label {
-            visible: AppAudiobook.problem !== ""
-            Layout.fillWidth: true
-            text: AppAudiobook.problem
-            color: AppTheme.cloudInk
-            font.pixelSize: 12
-            wrapMode: Text.Wrap
-        }
+        Label { visible: AppAudiobook.problem !== ""; Layout.fillWidth: true; text: AppAudiobook.problem; color: AppTheme.cloudInk; font.pixelSize: 12; wrapMode: Text.Wrap }
 
         // Saved M4B status + Reveal action.
         RowLayout {
-            visible: !AppAudiobook.busy && AppAudiobook.saved !== ""
-            Layout.fillWidth: true
-            spacing: 8
-
-            Glyph {
-                Layout.preferredWidth: 14
-                Layout.preferredHeight: 14
-                stroke: 2.3
-                path: Icons.check
-                color: AppTheme.positive
-            }
-            Label {
-                Layout.fillWidth: true
-                text: qsTr("Saved %1").arg(drawer.savedBasename(AppAudiobook.saved))
-                color: AppTheme.positiveInk
-                font.pixelSize: 12
-                elide: Text.ElideMiddle
-            }
-            TextButton {
-                size: "compact"
-                text: qsTr("Reveal")
-                Accessible.role: Accessible.Button
-                Accessible.name: qsTr("Reveal saved M4B file")
-                onClicked: AppAudiobook.revealSaved()
-            }
+            visible: !AppAudiobook.busy && AppAudiobook.saved !== ""; Layout.fillWidth: true; spacing: 8
+            Glyph { Layout.preferredWidth: 14; Layout.preferredHeight: 14; stroke: 2.3; path: Icons.check; color: AppTheme.positive }
+            Label { Layout.fillWidth: true; text: qsTr("Saved %1").arg(drawer.savedBasename(AppAudiobook.saved)); color: AppTheme.positiveInk; font.pixelSize: 12; elide: Text.ElideMiddle }
+            TextButton { size: "compact"; text: qsTr("Reveal"); Accessible.role: Accessible.Button; Accessible.name: qsTr("Reveal saved M4B file"); onClicked: AppAudiobook.revealSaved() }
         }
     }
 }
