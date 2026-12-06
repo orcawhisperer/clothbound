@@ -15,8 +15,7 @@ optdepends=('ffmpeg: keep listened narration small (Opus), and save downloads as
 makedepends=('cmake' 'ninja')
 options=('!debug' '!lto')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/orcawhisperer/clothbound/archive/refs/tags/v$pkgver.tar.gz")
-# Pin release tarball sha256sum when tagging v0.6.0
-sha256sums=('SKIP')
+sha256sums=('5823b94e731bb5a3249ca71a184a92bd858a46c50ca5478413b5faf88ca0f275')
 
 build() {
   cmake -S "$pkgname-$pkgver" -B build \
