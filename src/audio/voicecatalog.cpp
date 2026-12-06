@@ -719,7 +719,7 @@ void VoiceCatalog::synthesizePreview(int track, const QString &voiceId, const QS
         *pcm += chunk;
         m_player->appendAudio(track, chunk);
     });
-    connect(reply, &Ai::Reply::finished, this, [this, reply, track, pcm, resampler, key] {
+    connect(reply, &Ai::Reply::finished, this, [this, reply, track, pcm, resampler, key, voiceId] {
         if (track != m_previewTrack)
             return;
         const QByteArray tail = resampler->flushPcm16();
@@ -1122,10 +1122,10 @@ void VoiceCatalog::remember(const Ai::Voice &voice, const Ai::VoiceDesign &desig
         "INSERT OR REPLACE INTO designed_voices (id, name, description, gender, language,"
         " book_id, made_at, provider, base_voice, instructions) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"));
     query.addBindValue(voice.id);
-    query.addBindValue(voice.name.isEmpty() ? design.name : voice.name);
-    query.addBindValue(voice.prompt.isEmpty() ? design.description : voice.prompt);
-    query.addBindValue(voice.gender.isEmpty() ? design.gender : voice.gender);
-    query.addBindValue(voice.language.isEmpty() ? design.language : voice.language);
+    query.addBindValue(design.name.isEmpty() ? voice.name : design.name);
+    query.addBindValue(design.description.isEmpty() ? voice.prompt : design.description);
+    query.addBindValue(design.gender.isEmpty() ? voice.gender : design.gender);
+    query.addBindValue(design.language.isEmpty() ? voice.language : design.language);
     query.addBindValue(m_reader ? m_reader->bookId() : 0);
     query.addBindValue(QDateTime::currentSecsSinceEpoch());
     query.addBindValue(provider.isEmpty() ? QStringLiteral("gemini") : provider);

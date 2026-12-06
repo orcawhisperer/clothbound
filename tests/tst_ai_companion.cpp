@@ -425,7 +425,12 @@ void ClothboundTests::geminiBuildsTheDocumentedRequests() {
     QCOMPARE(request["response_format"].toObject()["mime_type"].toString(), QString("application/json"));
     QCOMPARE(request["generation_config"].toObject()["thinking_level"].toString(), QString("low"));
 
-    const QJsonObject design = GeminiProvider::voiceDesignBody({"Narrator", "A calm voice.", "male", "en-GB"}, "gemini-3.8-flash-tts");
+    Ai::VoiceDesign designSpec;
+    designSpec.name = QStringLiteral("Narrator");
+    designSpec.description = QStringLiteral("A calm voice.");
+    designSpec.gender = QStringLiteral("male");
+    designSpec.language = QStringLiteral("en-GB");
+    const QJsonObject design = GeminiProvider::voiceDesignBody(designSpec, "gemini-3.8-flash-tts");
     QCOMPARE(design["store"].toBool(), true);
     QCOMPARE(design["voice"].toObject()["type"].toString(), QString("prompted"));
     QCOMPARE(design["voice"].toObject()["prompted"].toObject()["input"].toString(), QString("A calm voice."));
@@ -3937,8 +3942,9 @@ void ClothboundTests::elevenLabsKeyCheckAndScopedFallback() {
         QTRY_VERIFY_WITH_TIMEOUT(vReply->isFinished(), 5000);
         QVERIFY2(!vReply->error(), qPrintable(vReply->error().message));
         QCOMPARE(elSrv.requests.last().path, QByteArray("/v2/voices?page_size=100"));
-        QCOMPARE(vReply->voices().size(), 2);
-        const Ai::Voice &rachel = vReply->voices()[0];
+        const QList<Ai::Voice> voices = vReply->voices();
+        QCOMPARE(voices.size(), 2);
+        const Ai::Voice &rachel = voices[0];
         QCOMPARE(rachel.id, QStringLiteral("elevenlabs:21m00Tcm4TlvDq8ikWAM"));
         QCOMPARE(rachel.name, QStringLiteral("Rachel"));
         QCOMPARE(rachel.provider, QStringLiteral("elevenlabs"));
@@ -3948,7 +3954,7 @@ void ClothboundTests::elevenLabsKeyCheckAndScopedFallback() {
         QCOMPARE(rachel.persona, QStringLiteral("Storyteller"));
         QVERIFY(!rachel.designed);
 
-        const Ai::Voice &gen = vReply->voices()[1];
+        const Ai::Voice &gen = voices[1];
         QCOMPARE(gen.id, QStringLiteral("elevenlabs:genVoice99"));
         QCOMPARE(gen.language, QStringLiteral("en"));
         QVERIFY(gen.designed);
