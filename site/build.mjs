@@ -23,11 +23,19 @@ fs.rmSync(distDir, { recursive: true, force: true });
 fs.mkdirSync(distDir, { recursive: true });
 
 // 1. Copy and adapt index.html so /prototype resolves cleanly on clothbound.app
+const counters = fs.readFileSync(path.join(siteDir, "src", "counters.js"), "utf8");
+function addCounters(html, page) {
+  if (!html.includes("</body>")) throw new Error(`Cannot insert counters on ${page}`);
+  return html.replace("</body>", () => `<script data-page="${page}">
+${counters}</script>
+</body>`);
+}
+
 const indexSrc = fs.readFileSync(path.join(siteDir, "index.html"), "utf8");
-const indexOut = indexSrc.replaceAll(
+const indexOut = addCounters(indexSrc.replaceAll(
   'href="../docs/clothbound-prototype.html"',
   'href="/prototype"'
-);
+), "/");
 fs.writeFileSync(path.join(distDir, "index.html"), indexOut);
 
 // 2. Copy favicon, apple-touch-icon, social preview card, and interactive prototype
@@ -69,28 +77,8 @@ const protoSeoTags = `<meta name="description" content="Explore Clothbound's int
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
 <title>`;
-const protoVisitBeacon = `<script>
-(function () {
-  "use strict";
-  if (location.protocol !== "https:" && location.protocol !== "http:") return;
-  if (document.visibilityState === "prerender") return;
-  var dayKey = "cb_visited_prototype_" + new Date().toISOString().slice(0, 10);
-  try { if (sessionStorage.getItem(dayKey)) return; } catch (e) {}
-  fetch("/api/visits", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ path: "/prototype" }),
-    keepalive: true
-  }).then(function (r) {
-    if (r.ok) { try { sessionStorage.setItem(dayKey, "1"); } catch (e) {} }
-  }).catch(function () {});
-})();
-</script>
-</body>`;
 const protoSrc = fs.readFileSync(protoPath, "utf8");
-const protoOut = protoSrc
-  .replace("<title>", protoSeoTags)
-  .replace("</body>", protoVisitBeacon);
+const protoOut = addCounters(protoSrc.replace("<title>", protoSeoTags), "/prototype");
 fs.writeFileSync(path.join(distDir, "prototype.html"), protoOut);
 
 // 2a. One-line installer, served at /install and /install.sh

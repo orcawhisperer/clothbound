@@ -2195,7 +2195,7 @@ html[data-theme="dusk"] .arxiv-badge {
 .shortcut-bar {
   padding-top: 22px;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 12px;
@@ -2203,6 +2203,7 @@ html[data-theme="dusk"] .arxiv-badge {
   color: var(--ink-muted);
 }
 .shortcut-list {
+  padding-top: 6px;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -2213,32 +2214,41 @@ html[data-theme="dusk"] .arxiv-badge {
   align-items: center;
   gap: 6px;
 }
-.footer-status {
-  display: inline-flex;
+.footer-stats {
+  min-width: min(37ch, 100%);
+  max-width: 100%;
+  margin-left: auto;
+}
+.footer-stats summary {
+  display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 12px;
+  gap: 6px 12px;
+  width: fit-content;
+  max-width: 100%;
+  margin-left: auto;
+  padding: 7px 11px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--surface-warm);
+  color: var(--ink-soft);
+  font-size: 12px;
+  line-height: 1.4;
+  list-style: none;
+  cursor: pointer;
 }
-.visitor-badge {
+.footer-stats summary::-webkit-details-marker {
+  display: none;
+}
+.footer-stats summary:hover,
+.footer-stats[open] summary {
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+.stat:not([hidden]) {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 3px 10px 3px 8px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--border);
-  background: var(--surface-warm);
-  color: var(--ink-muted);
-  font-size: 12px;
-  line-height: 1.3;
-  white-space: nowrap;
-  opacity: 0;
-  transition: opacity 220ms ease;
-}
-.visitor-badge.is-ready {
-  opacity: 1;
-}
-.visitor-badge[hidden] {
-  display: none;
+  gap: 5px;
 }
 .visitor-dot {
   width: 6px;
@@ -2247,12 +2257,34 @@ html[data-theme="dusk"] .arxiv-badge {
   background: var(--local-dot);
   flex-shrink: 0;
 }
-.visitor-count {
+.stat svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.stat strong {
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--ink);
   font-variant-numeric: tabular-nums;
+}
+#statsExplanation {
+  max-width: 37ch;
+  line-height: 1.55;
+  color: var(--ink-soft);
+}
+#statsExplanation p {
+  margin: 10px 0 0;
+}
+#downloadDate {
+  display: block;
+  margin-top: 6px;
+  color: var(--ink-muted);
+}
+@media (max-width: 960px) {
+  .footer-stats, .footer-stats summary {
+    margin-left: 0;
+  }
 }
 kbd {
   display: inline-flex;
@@ -3318,14 +3350,28 @@ kbd {
         <span class="shortcut-item"><kbd>A</kbd> Appearance</span>
         <span class="shortcut-item"><kbd>?</kbd> All shortcuts</span>
       </div>
-      <div class="footer-status">
-        <span class="visitor-badge" id="visitorBadge" hidden aria-live="polite" title="All-time visitors · counted once per day, cookie-free">
-          <span class="visitor-dot" aria-hidden="true"></span>
-          <span class="visitor-count" id="visitorCount"></span>
-          <span id="visitorLabel">visitors</span>
-        </span>
-        <span>clothbound.app</span>
-      </div>
+      <details class="footer-stats" id="siteStats" hidden>
+        <summary title="How the counts work" aria-describedby="statsExplanation">
+          <span class="stat" id="visitorBadge" aria-live="polite" hidden>
+            <span class="visitor-dot" aria-hidden="true"></span>
+            <strong id="visitorCount"></strong> <span id="visitorLabel">visits</span>
+          </span>
+          <span class="stat" id="downloadBadge" aria-live="polite" hidden>
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M8 2v8m-3-3 3 3 3-3M2.5 10v3.5h11V10"/>
+            </svg>
+            <strong id="downloadCount"></strong> <span id="downloadLabel">GitHub downloads</span>
+            <span id="downloadStale" hidden>(cached)</span>
+          </span>
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" role="img" aria-label="How the counts work">
+            <circle cx="8" cy="8" r="6.5"/><path d="M8 7v4m0-7v1.5"/>
+          </svg>
+        </summary>
+        <div id="statsExplanation">
+          <p id="visitorDetails" hidden><strong>Visits</strong> are an estimate. We count each IP address and browser family once per UTC day across the site and prototype. The counter stores no raw IPs or cookies.</p>
+          <p id="downloadDetails" hidden><strong>GitHub downloads</strong> count installable packages from all stable releases, including repeats. We exclude source archives, checksums and signatures.<span id="downloadDate"></span></p>
+        </div>
+      </details>
     </div>
   </div>
 </footer>
@@ -3960,69 +4006,6 @@ kbd {
   } else {
     for (var k = 0; k < revealEls.length; k++) {
       revealEls[k].classList.add("is-visible");
-    }
-  }
-
-  /* -----------------------------------------------------------------------
-     10. First-Party Cookie-Free Unique Visitor Counter
-     ----------------------------------------------------------------------- */
-  var visitorBadge = document.getElementById("visitorBadge");
-  var visitorCountEl = document.getElementById("visitorCount");
-  var visitorLabelEl = document.getElementById("visitorLabel");
-
-  function renderVisitorCount(count) {
-    if (!visitorBadge || !visitorCountEl || !visitorLabelEl) return;
-    if (typeof count !== "number" || !isFinite(count) || count < 1) return;
-    var formatted = typeof Intl !== "undefined" && Intl.NumberFormat
-      ? new Intl.NumberFormat().format(count)
-      : String(count);
-    visitorCountEl.textContent = formatted;
-    visitorLabelEl.textContent = count === 1 ? "visitor" : "visitors";
-    visitorBadge.hidden = false;
-    window.requestAnimationFrame(function () {
-      visitorBadge.classList.add("is-ready");
-    });
-  }
-
-  function syncVisitorCount() {
-    if (window.location.protocol !== "https:" && window.location.protocol !== "http:") return;
-    var dayKey = "cb_visited_root_" + new Date().toISOString().slice(0, 10);
-    var alreadyRecorded = false;
-    try {
-      alreadyRecorded = window.sessionStorage.getItem(dayKey) === "1";
-    } catch (e) {}
-
-    var req = alreadyRecorded
-      ? fetch("/api/visits", { method: "GET", headers: { Accept: "application/json" } })
-      : fetch("/api/visits", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Accept: "application/json" },
-          body: JSON.stringify({ path: "/" }),
-          keepalive: true
-        });
-
-    req.then(function (res) {
-      if (!res.ok) return null;
-      return res.json();
-    }).then(function (data) {
-      if (!data || typeof data.uniqueVisitors !== "number") return;
-      if (!alreadyRecorded) {
-        try { window.sessionStorage.setItem(dayKey, "1"); } catch (e) {}
-      }
-      renderVisitorCount(data.uniqueVisitors);
-    }).catch(function () {});
-  }
-
-  if (visitorBadge) {
-    if (document.visibilityState === "prerender") {
-      document.addEventListener("visibilitychange", function onVis() {
-        if (document.visibilityState !== "prerender") {
-          document.removeEventListener("visibilitychange", onVis);
-          syncVisitorCount();
-        }
-      });
-    } else {
-      syncVisitorCount();
     }
   }
 })();
