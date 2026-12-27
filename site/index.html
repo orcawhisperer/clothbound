@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="Clothbound is a fast, local-first Qt6 EPUB and PDF reader for Linux &amp; Omarchy with decoupled Cloud &amp; local AI, ElevenLabs &amp; OpenAI streaming TTS, 4-family Full-Cast narration, offline voices &amp; M4B export, Syncthing + KOReader sync, PDF Snip &amp; Peek, and local MCP.">
+<meta name="description" content="Read EPUBs and PDFs on Linux, listen offline, and search across your library. Sync notes between devices and revisit earlier chapters without losing later conversations.">
 <meta name="robots" content="index,follow,max-image-preview:large">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#FAF8F4" media="(prefers-color-scheme: light)">
@@ -12,17 +12,17 @@
 <meta property="og:locale" content="en_US">
 <meta property="og:site_name" content="Clothbound">
 <meta property="og:title" content="Clothbound — Native EPUB &amp; PDF Reader for Linux &amp; Omarchy">
-<meta property="og:description" content="A calm, local-first Qt6 EPUB &amp; PDF reader for Linux, Flatpak, and Omarchy with ElevenLabs &amp; OpenAI streaming PCM voices, decoupled Cloud &amp; local AI, 4-family Full-Cast narration, Syncthing + KOReader sync, PDF Snip &amp; Explain, offline M4B export, and local MCP.">
+<meta property="og:description" content="Read EPUBs and PDFs on Linux, listen offline, and search across your library. Sync notes between devices and revisit earlier chapters without losing later conversations.">
 <meta property="og:url" content="https://clothbound.app/">
 <meta property="og:image" content="https://clothbound.app/og-card.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Clothbound v0.7.0 — Native Qt6 EPUB and PDF reader for Linux and Omarchy">
+<meta property="og:image:alt" content="Clothbound v0.7.1 — Native Qt6 EPUB and PDF reader for Linux and Omarchy">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Clothbound — Native EPUB &amp; PDF Reader for Linux &amp; Omarchy">
-<meta name="twitter:description" content="A calm, local-first Qt6 EPUB &amp; PDF reader for Linux, Flatpak, and Omarchy with ElevenLabs &amp; OpenAI streaming voices, decoupled Cloud &amp; local AI, 4-family Full-Cast narration, Syncthing + KOReader sync, PDF Snip &amp; Explain, and local MCP.">
+<meta name="twitter:description" content="Read EPUBs and PDFs on Linux, listen offline, and search across your library. Sync notes between devices and revisit earlier chapters without losing later conversations.">
 <meta name="twitter:image" content="https://clothbound.app/og-card.png">
-<meta name="twitter:image:alt" content="Clothbound v0.7.0 — Native Qt6 EPUB and PDF reader for Linux and Omarchy">
+<meta name="twitter:image:alt" content="Clothbound v0.7.1 — Native Qt6 EPUB and PDF reader for Linux and Omarchy">
 <link rel="canonical" href="https://clothbound.app/">
 <title>Clothbound — Native EPUB &amp; PDF Reader for Linux &amp; Omarchy</title>
 <link rel="icon" type="image/svg+xml" href="./favicon.svg">
@@ -33,13 +33,13 @@
   "@type": "SoftwareApplication",
   "name": "Clothbound",
   "headline": "Native EPUB & PDF Reader for Linux & Omarchy",
-  "description": "A calm, local-first Qt6 EPUB and PDF reader for Linux, Wayland, Flatpak, and Omarchy with real C++ AOT-compiled QML, decoupled Cloud Text AI (OpenAI, Anthropic, Gemini, OpenRouter, or local Ollama/LM Studio) and Cloud Voice AI (ElevenLabs pcm_24000 streaming + 3-preview Voice Designer, OpenAI gpt-4o-mini-tts 13-voice PCM streaming including Marin & Cedar, Gemini, and offline Kokoro/Pocket/Piper) with 4-family Full-Cast narration, invisible per-book Visual Bible continuity for Illustrations, Syncthing/Nextcloud/Git & KOReader .sdr portable sync, offline M4B audiobook export, PDF Snip & Explain, IVF-Q8 SIMD semantic search, Ed25519-signed releases, and a standalone WebEngine-free local MCP server.",
+  "description": "Read EPUBs and PDFs on Linux, listen offline, and search across your library. Sync notes between devices and revisit earlier chapters without losing later conversations.",
   "url": "https://clothbound.app/",
-  "downloadUrl": "https://github.com/orcawhisperer/clothbound/releases/tag/v0.7.0",
+  "downloadUrl": "https://github.com/orcawhisperer/clothbound/releases/tag/v0.7.1",
   "installUrl": "https://clothbound.app/#install",
   "codeRepository": "https://github.com/orcawhisperer/clothbound",
   "license": "https://www.gnu.org/licenses/gpl-3.0.html",
-  "softwareVersion": "0.7.0",
+  "softwareVersion": "0.7.1",
   "applicationCategory": "UtilitiesApplication",
   "operatingSystem": "Linux, Arch Linux, Omarchy, Flatpak, Wayland",
   "image": "https://clothbound.app/og-card.png",
@@ -50,11 +50,12 @@
     "priceCurrency": "USD"
   },
   "featureList": [
+    "PDF turns retain zoom and pan, new books enter full-text search automatically, and Up to here keeps later chat history out of view",
     "Real C++ AOT-compiled Qt6/QML interface, zero-flash EPUB spreads, dark-styled PDF covers, and theme-recolored academic PDF reading with viewport tiling and cursor-focal zoom",
     "Decoupled Cloud Text AI (OpenAI, Anthropic, Gemini, OpenRouter, or local Ollama/LM Studio/llama.cpp/vLLM) and Cloud Voices — pair Claude or Ollama with ElevenLabs, OpenAI, Gemini, or offline narration",
     "ElevenLabs streaming TTS (pcm_24000 with Free-tier pcm_16000 fallback, Multilingual v2, Eleven v3, Flash v2.5, native 3-preview Voice Designer) and OpenAI TTS (gpt-4o-mini-tts, 13 voices including Marin & Cedar, streaming PCM + Voice Designer)",
     "4-family Full-Cast narration (Kokoro, OpenAI, ElevenLabs, Gemini), offline neural voices (Kokoro, Pocket TTS, Piper), narration pre-download, M4B audiobook export, and continuous Library mini-player",
-    "Invisible per-book Visual Bible & reference image continuity for Story Illustrations, alongside Syncthing/Nextcloud/Git & KOReader .sdr portable sync and non-destructive metadata/cover editing",
+    "OpenAI or Gemini illustrations with per-book visual references, alongside Syncthing/Nextcloud/Git & KOReader .sdr portable sync and non-destructive metadata/cover editing",
     "Flatpak XDG Secret & SaveFile/Folder portals (Obsidian .md, Readwise .csv, .m4b), Ed25519-signed SHA256SUMS releases, WebChannel isolation, and SSRF UrlGuard",
     "int8 IVF-Q8 SIMD semantic search (1.25 ms across 18k passages), standalone WebEngine-free local stdio MCP server (clothbound-mcp), and 50 languages with RTL polish"
   ]
@@ -2406,6 +2407,12 @@ kbd {
     padding: 10px 12px;
   }
 }
+
+@media (max-width: 360px) {
+  .theme-toggle span {
+    display: none;
+  }
+}
 </style>
 <script>
 /* Apply saved or requested theme synchronously before first paint (Paper default) */
@@ -2481,10 +2488,10 @@ kbd {
     <div class="hero-copy">
       <div class="eyebrow">
         <span class="eyebrow-dot" aria-hidden="true"></span>
-        <span>v0.7.0 · Native Qt6 AOT · Linux, Flatpak &amp; Omarchy · Local-First</span>
+        <span><a href="https://github.com/orcawhisperer/clothbound/releases/tag/v0.7.1">What’s new in v0.7.1</a> · Linux &amp; Omarchy</span>
       </div>
       <h1>Read deeply. Think clearly.</h1>
-      <p class="hero-sub">A calm, C++ AOT-compiled EPUB and PDF reader for Linux — zero-flash spreads, decoupled Cloud &amp; local AI, ElevenLabs &amp; OpenAI streaming PCM voices with 4-family Full Cast, Syncthing + KOReader sync, PDF Snip &amp; Explain, and a standalone local MCP server.</p>
+      <p class="hero-sub">A local-first EPUB and PDF reader for Linux. Listen offline, find a passage across your library, or sync notes between devices. Zoom in on a PDF column once and keep it in view as you turn pages.</p>
       <div class="hero-ctas">
         <a class="btn btn-primary" id="heroInstallCta" href="#install">Install for Linux</a>
         <a class="btn btn-secondary" href="../docs/clothbound-prototype.html">Explore Interactive Prototype</a>
@@ -2826,7 +2833,7 @@ kbd {
           </li>
           <li>
             <span class="spec-bullet" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2.5 6.5L5 9l4.5-6"/></svg></span>
-            <span><strong>Portable Sync &amp; KOReader <code class="mono" style="font-size:12.5px">.sdr</code> bridge</strong> — sync progress, highlights, and notes across Linux machines via Syncthing, Nextcloud, or Git with tombstone merges and mirrored Markdown, plus opt-in KOReader sidecar sync.</span>
+            <span><strong>Portable sync &amp; KOReader</strong> — share notes and reading progress via Syncthing, Nextcloud, or Git. If another device replaces a highlight, you can still copy your draft. Damaged backups stay intact for recovery.</span>
           </li>
           <li>
             <span class="spec-bullet" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2.5 6.5L5 9l4.5-6"/></svg></span>
@@ -2920,7 +2927,7 @@ kbd {
       <div class="chapter-copy">
         <div class="chapter-kicker-label"><span>02</span> Adaptive Companion</div>
         <h2>Quiet intelligence that knows what you’re reading.</h2>
-        <p>Open a novel and Clothbound stays strictly spoiler-free — with an invisible per-book Visual Bible keeping Illustrations consistent across chapters. Open a textbook or paper and the same <code class="mono" style="font-size:13px">C</code> drawer shifts into Study mode, decoupling text AI (<strong>Claude, GPT, Gemini, OpenRouter, or local Ollama</strong>) from voice AI (<strong>ElevenLabs, OpenAI, Gemini, or offline Kokoro/Piper/Pocket</strong>).</p>
+        <p>Revisiting an earlier chapter? Choose <strong>Up to here</strong> to keep whole-book chats and later answers out of the conversation. Read on to see those later answers again. For illustrations, choose OpenAI or Gemini independently of your text and voice settings.</p>
         <ul class="spec-list">
           <li>
             <span class="spec-bullet" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2.5 6.5L5 9l4.5-6"/></svg></span>
@@ -2986,7 +2993,7 @@ kbd {
       <div class="chapter-copy">
         <div class="chapter-kicker-label"><span>03</span> Research PDFs</div>
         <h2>Equations, figures, and citations — without losing your place.</h2>
-        <p>Academic PDFs shouldn’t force constant jumping between pages and reference lists. Clothbound pairs visual region snipping with Quick-Look peeks and automatic bibliographic detection, running on OpenAI, Anthropic, Gemini, OpenRouter, or local Ollama vision models.</p>
+        <p>Zoom in on one column, then use Next or Previous to read the same column on the next page. Your view stays put, even across two-page spreads. When you reach the bottom, Page Down starts the next spread at the top.</p>
         <ul class="spec-list">
           <li>
             <span class="spec-bullet" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2.5 6.5L5 9l4.5-6"/></svg></span>
@@ -3154,8 +3161,8 @@ kbd {
         <div class="trust-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
         </div>
-        <h3>Hard Budget Cap &amp; Labs Quarantine</h3>
-        <p>Bring your own API key with upfront cost previews and a hard monthly ceiling down to $0 strict mode, while experimental audio features stay safely quarantined in Settings › Labs.</p>
+        <h3>Monthly spending limits</h3>
+        <p>Set a monthly cloud budget, including $0. Narration reserves the estimated cost of each request while it runs and frees that amount if the request fails or you cancel it.</p>
       </article>
 
       <article class="trust-card">
@@ -3185,12 +3192,12 @@ kbd {
     <div class="section-head reveal">
       <div class="chapter-kicker-label"><span>06</span> Install &amp; Quickstart</div>
       <h2>Up and reading in under a minute.</h2>
-      <p>Native <code class="mono" style="font-size:14px">x86_64</code> and <code class="mono" style="font-size:14px">aarch64</code> packages for Arch / Omarchy and universal Linux Flatpak (Ubuntu, Fedora, Debian, Mint, SteamOS). Every CLI command works headless with <code class="mono" style="font-size:14px">--json</code>.</p>
+      <p>Download a Flatpak or an Arch Linux package for <code>x86_64</code>. On <code>aarch64</code>, build from source or use the quick script on Arch and Omarchy.</p>
     </div>
 
     <div class="install-platform-bar reveal">
       <div class="install-tabs" id="installPlatformTabs" role="tablist" aria-label="Choose your Linux installation method">
-        <button type="button" class="install-tab" role="tab" aria-selected="true" data-platform="flatpak">Flatpak (Any Linux)</button>
+        <button type="button" class="install-tab" role="tab" aria-selected="true" data-platform="flatpak">Flatpak (x86_64)</button>
         <button type="button" class="install-tab" role="tab" aria-selected="false" data-platform="arch">Arch / Omarchy (pacman)</button>
         <button type="button" class="install-tab" role="tab" aria-selected="false" data-platform="script">Quick script</button>
         <button type="button" class="install-tab" role="tab" aria-selected="false" data-platform="source">Source</button>
@@ -3207,12 +3214,12 @@ kbd {
           <div class="install-step">
             <span class="install-step-num" id="installStepLabel">Step 01 · Flatpak Bundle (Ubuntu · Fedora · Debian · Mint · SteamOS)</span>
           </div>
-          <h3 id="installStepTitle">Install v0.7.0 via Flatpak (app.clothbound.Reader)</h3>
-          <p class="install-note" id="installStepNote">Universal sandboxed Linux bundle with Qt 6, WebEngine, PDF, XDG Secret &amp; SaveFile portals, and live desktop light/dark portal support built in (<a href="https://github.com/orcawhisperer/clothbound/tree/master/flatpak" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">Flatpak guide</a> · <a href="https://github.com/orcawhisperer/clothbound/releases/download/v0.7.0/SHA256SUMS" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">SHA256SUMS</a> · Ed25519 signed). Adds Flathub and the Qt 6.10 runtime automatically if needed.</p>
+          <h3 id="installStepTitle">Install v0.7.1 via Flatpak (app.clothbound.Reader)</h3>
+          <p class="install-note" id="installStepNote">Sandboxed Linux bundle for <code>x86_64</code> with Qt 6, WebEngine, PDF support, and desktop portals (<a href="https://github.com/orcawhisperer/clothbound/tree/master/flatpak" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">Flatpak guide</a> · <a href="https://github.com/orcawhisperer/clothbound/releases/download/v0.7.1/SHA256SUMS" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">SHA256SUMS</a> · Ed25519 signed). Adds Flathub and the Qt 6.10 runtime automatically if needed.</p>
         </div>
         <div class="cmd-bar" id="installCmdBar">
-          <code><span class="cmd-prompt">$</span><span id="installCmdCode">flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo &amp;&amp; flatpak install --user -y flathub org.kde.Platform//6.10 &amp;&amp; curl -LO https://github.com/orcawhisperer/clothbound/releases/download/v0.7.0/clothbound-0.7.0-x86_64.flatpak &amp;&amp; flatpak install --user -y ./clothbound-0.7.0-x86_64.flatpak</span></code>
-          <button type="button" class="copy-btn" id="installCopyBtn" data-copy-text="flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo && flatpak install --user -y flathub org.kde.Platform//6.10 && curl -LO https://github.com/orcawhisperer/clothbound/releases/download/v0.7.0/clothbound-0.7.0-x86_64.flatpak && flatpak install --user -y ./clothbound-0.7.0-x86_64.flatpak">Copy</button>
+          <code><span class="cmd-prompt">$</span><span id="installCmdCode">flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo &amp;&amp; flatpak install --user -y flathub org.kde.Platform//6.10 &amp;&amp; curl -fLO https://github.com/orcawhisperer/clothbound/releases/download/v0.7.1/clothbound-0.7.1-x86_64.flatpak &amp;&amp; flatpak install --user -y ./clothbound-0.7.1-x86_64.flatpak</span></code>
+          <button type="button" class="copy-btn" id="installCopyBtn" data-copy-text="flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo && flatpak install --user -y flathub org.kde.Platform//6.10 && curl -fLO https://github.com/orcawhisperer/clothbound/releases/download/v0.7.1/clothbound-0.7.1-x86_64.flatpak && flatpak install --user -y ./clothbound-0.7.1-x86_64.flatpak">Copy</button>
         </div>
       </div>
 
@@ -3222,7 +3229,7 @@ kbd {
             <span class="install-step-num">Step 02 · Add Books &amp; Papers</span>
           </div>
           <h3>Index a folder or arXiv paper</h3>
-          <p class="install-note">Point Clothbound at your EPUB/PDF folders or pull an arXiv paper straight into your offline library — your book files are read in place and never modified. Also works via <code>Ctrl+Shift+U</code> in the app.</p>
+          <p class="install-note">Open an EPUB or PDF and Clothbound indexes it for passage search automatically. Press <code>Ctrl+K</code> to find a line you remember, or <code>Ctrl+Shift+U</code> to add a paper by URL.</p>
         </div>
         <div class="cmd-bar">
           <code><span class="cmd-prompt">$</span>clothbound add ~/Books https://arxiv.org/abs/1706.03762</code>
@@ -3837,15 +3844,15 @@ kbd {
   var installProfiles = {
     flatpak: {
       label: "Step 01 · Flatpak Bundle (Ubuntu · Fedora · Debian · Mint · SteamOS)",
-      title: "Install v0.7.0 via Flatpak (app.clothbound.Reader)",
-      noteHtml: 'Universal sandboxed Linux bundle with Qt 6, WebEngine, PDF, XDG Secret &amp; SaveFile portals, and live desktop light/dark portal support built in (<a href="https://github.com/orcawhisperer/clothbound/tree/master/flatpak" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">Flatpak guide</a> · <a href="https://github.com/orcawhisperer/clothbound/releases/download/v0.7.0/SHA256SUMS" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">SHA256SUMS</a> · Ed25519 signed). Adds Flathub and the Qt 6.10 runtime automatically if needed.',
-      cmd: "flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo && flatpak install --user -y flathub org.kde.Platform//6.10 && curl -LO https://github.com/orcawhisperer/clothbound/releases/download/v0.7.0/clothbound-0.7.0-x86_64.flatpak && flatpak install --user -y ./clothbound-0.7.0-x86_64.flatpak"
+      title: "Install v0.7.1 via Flatpak (app.clothbound.Reader)",
+      noteHtml: 'Sandboxed Linux bundle for <code>x86_64</code> with Qt 6, WebEngine, PDF support, and desktop portals (<a href="https://github.com/orcawhisperer/clothbound/tree/master/flatpak" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">Flatpak guide</a> · <a href="https://github.com/orcawhisperer/clothbound/releases/download/v0.7.1/SHA256SUMS" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">SHA256SUMS</a> · Ed25519 signed). Adds Flathub and the Qt 6.10 runtime automatically if needed.',
+      cmd: "flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo && flatpak install --user -y flathub org.kde.Platform//6.10 && curl -fLO https://github.com/orcawhisperer/clothbound/releases/download/v0.7.1/clothbound-0.7.1-x86_64.flatpak && flatpak install --user -y ./clothbound-0.7.1-x86_64.flatpak"
     },
     arch: {
-      label: "Step 01 · Arch Linux / Omarchy (pacman · x86_64 & aarch64)",
-      title: "Install v0.7.0 via pacman (Ed25519-verified release package)",
-      noteHtml: 'Download the prebuilt <code>x86_64</code> <a href="https://github.com/orcawhisperer/clothbound/releases/tag/v0.7.0" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">release package</a> verified against Ed25519-signed <a href="https://github.com/orcawhisperer/clothbound/releases/download/v0.7.0/SHA256SUMS" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">SHA256SUMS</a>, or use the <a href="/install.sh" style="text-decoration:underline;text-underline-offset:3px">verified installer script</a> (auto-builds via <code>makepkg</code> on <code>aarch64</code>).',
-      cmd: "curl -LO https://github.com/orcawhisperer/clothbound/releases/download/v0.7.0/clothbound-0.7.0-1-x86_64.pkg.tar.zst && sudo pacman -U ./clothbound-0.7.0-1-x86_64.pkg.tar.zst"
+      label: "Step 01 · Arch Linux / Omarchy (pacman · x86_64)",
+      title: "Install v0.7.1 via pacman (x86_64)",
+      noteHtml: 'Check the <a href="https://github.com/orcawhisperer/clothbound/releases/tag/v0.7.1" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">release package</a> against the Ed25519-signed <a href="https://github.com/orcawhisperer/clothbound/releases/download/v0.7.1/SHA256SUMS" rel="noopener noreferrer" style="text-decoration:underline;text-underline-offset:3px">SHA256SUMS</a> before installing, or use the <a href="/install.sh" style="text-decoration:underline;text-underline-offset:3px">installer script</a> to verify the download automatically. On <code>aarch64</code>, the script builds from source with <code>makepkg</code>.',
+      cmd: "curl -fLO https://github.com/orcawhisperer/clothbound/releases/download/v0.7.1/clothbound-0.7.1-1-x86_64.pkg.tar.zst && sudo pacman -U ./clothbound-0.7.1-1-x86_64.pkg.tar.zst"
     },
     script: {
       label: "Step 01 · Quick Linux Script (Auto-detects Arch / Flatpak)",
@@ -3889,7 +3896,13 @@ kbd {
     var plat = ((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "").toLowerCase();
     var detected = "flatpak";
     if (installOsPill) installOsPill.setAttribute("data-state", "ready");
-    if (ua.indexOf("arch") !== -1) {
+    var archLinux = /\b(?:arch(?:\s*linux)?|omarchy)\b/.test(ua);
+    var armLinux = /\b(?:aarch64|arm64)\b/.test(ua + " " + plat) &&
+      (archLinux || (ua + " " + plat).indexOf("linux") !== -1);
+    if (armLinux) {
+      detected = archLinux ? "script" : "source";
+      if (installOsText) installOsText.textContent = "Linux on ARM64 · Build from source";
+    } else if (archLinux) {
       detected = "arch";
       if (installOsText) installOsText.textContent = "Detected Arch Linux · pacman ready";
     } else if (plat.indexOf("linux") !== -1 || ua.indexOf("linux") !== -1) {

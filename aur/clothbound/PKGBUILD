@@ -1,6 +1,6 @@
 # Maintainer: orcawhisperer <orcawhisperer@proton.me>
 pkgname=clothbound
-pkgver=0.7.0
+pkgver=0.7.1
 pkgrel=1
 pkgdesc='A calm, local-first EPUB and PDF reader with read-aloud, Study Companion, PDF Snip & Explain, and local MCP'
 arch=('x86_64' 'aarch64')
@@ -15,7 +15,7 @@ optdepends=('ffmpeg: keep listened narration small (Opus), and save downloads as
 makedepends=('cmake' 'ninja')
 options=('!debug' '!lto')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/orcawhisperer/clothbound/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('8cb77a5f444ee3869582ba5b99fb2a888fbf31c6fe041c09eefd63366799c398')
+sha256sums=('b59c27f2332cc4ca11b8acb764aa3dae7cf311b870f9b00ca9710c0b90d8f009')
 
 build() {
   cmake -S "$pkgname-$pkgver" -B build \

@@ -24,16 +24,18 @@ Clothbound follows your Omarchy theme, language, and window corner rounding (wit
   - Watched folders that keep your files untouched, edition grouping, drag-and-drop collections, cover grid & compact list views, a Continue reading hero card, and reading stats (time read, daily streak, 14-day activity). `Ctrl+B` folds the sidebar.
   - **Add from URL (`Ctrl+Shift+U`)**: paste any web article URL to save a clean, offline EPUB on your **Articles** shelf, or fetch arXiv, alphaXiv, Hugging Face Papers, and direct EPUB/PDF links straight into your library.
   - **OPDS 1.2 & 2.0 Catalogs (`Ctrl+Shift+O`)**: browse Standard Ebooks, Unglue.it, Open Library, and Standard Ebooks (Patron) — or connect your own Calibre-Web, Kavita, or Komga servers (credentials stored in the system keyring, with in-memory feed caching and fast IPv4 failover).
-- **Command Palette (`Ctrl+K`)**: instant off-UI-thread fuzzy search across book titles, **full-text passages inside every book** (local SQLite FTS5), passages close **in meaning** (`int8`-quantized SIMD embeddings), chapters, cross-book highlights & notes, page/percentage jumps, and every action (`Tab` switches between *Everything* and *This book*).
+- **Command Palette (`Ctrl+K`)**: instant off-UI-thread fuzzy search across book titles, **full-text passages** (local SQLite FTS5, with new books indexed automatically), passages close **in meaning** (`int8`-quantized SIMD embeddings), chapters, cross-book highlights & notes, page/percentage jumps, and every action (`Tab` switches between *Everything* and *This book*).
 - **A calm page to read on**:
   - **EPUB**: zero-flash double-buffered spreads or continuous scroll, drop caps, hyphenation, margin notes beside highlights, five reading themes (*Omarchy*, *Paper*, *Sepia*, *Dusk*, *Night*) with automatic dark-theme contrast normalization (including Calibre EPUBs), intentional desktop page turns (keyboard, wheel/swipe, scrubber, or footer `‹`/`›` buttons — never accidental edge clicks), optional hardcover **page-turn sound** (auto-mutes while listening and stays silent at book boundaries), and live typeface preview in Settings.
-  - **Academic PDF craft**: hue-preserving theme-recolored pages with automatic white-margin cropping, tiled viewport rendering & cursor-focal zoom, **preset view modes** (`0` Fit page · `W` Fit width · `1` Actual) with full text selection in every mode (`Middle-drag` or `Alt+drag` to pan), **Visual Snip & Explain (`X`)** (Explain, Copy LaTeX, Extract Table, Ask…), **Zero-Jump Quick-Look Peek Card** for clickable figures & citations, and automatic **arXiv / DOI** detection with one-click **BibTeX / APA** copy.
+  - **Academic PDF craft**: hue-preserving theme-recolored pages with automatic white-margin cropping, tiled viewport rendering & cursor-focal zoom, **preset view modes** (`0` Fit page · `W` Fit width · `1` Actual) with full text selection in every mode (`Middle-drag` or `Alt+drag` to pan), **Next** and **Previous** that keep the same part of a zoomed page in view, **Visual Snip & Explain (`X`)** (Explain, Copy LaTeX, Extract Table, Ask…), **Zero-Jump Quick-Look Peek Card** for clickable figures & citations, and automatic **arXiv / DOI** detection with one-click **BibTeX / APA** copy.
 - **Highlights, notes & bookmarks (`M` / `B`)**: W3C text-quote anchoring, undo/redo, cross-book search, Obsidian/Readwise Markdown export, and `clothbound-mcp notes` / `clothbound notes` on the CLI.
+- **Sync and backup** — Sync notes with Syncthing, Nextcloud, or Git. If a highlight changes on another device, the reader refreshes and lets you copy an unsaved draft. Sync identifies damaged backups and leaves them untouched.
 - **Natural read-aloud (`P`)**:
   - Adaptive **44 px / 86 px floating narration pill** with sentence highlighting, ±15 s skip, speed control, chapter scrubber, sleep timer, media keys (MPRIS), and **continuous background playback while browsing your Library** (with a floating mini-player to jump straight back to the book).
   - **Built-in offline voices** (Kokoro, Pocket TTS, and Piper across 42 languages — free, private, on this computer), **Cloud voices** (**ElevenLabs** 24 kHz PCM streaming + native 3-preview Voice Designer, **OpenAI** 13-voice `gpt-4o-mini-tts` PCM streaming including `marin` & `cedar` + persona Voice Designer, and **Gemini** styles — decoupled from your text AI provider, plus 4-family **Full-Cast narration**), and **Studio voices** (local OpenAI-compatible TTS servers). Export offline narration as chaptered **M4B audiobooks**.
 - **Adaptive Story & Study Companion (`C`)**:
-  - Switch cleanly between **Story mode** (*Ask*, *Previously…*, *Who's who*, *Pictures* with an invisible per-book Visual Bible & reference image continuity — strictly spoiler-free up to your current page) and **Study mode** (*Ask*, *Brief*, *Glossary* with **Smart Scope**: *Up to here* · *Whole book* · *This shelf*).
+  - Switch cleanly between **Story mode** (*Ask*, *Previously…*, *Who's who*, *Pictures* with a per-book Visual Bible and consistent reference images) and **Study mode** (*Ask*, *Brief*, *Glossary* with **Smart Scope**: *Up to here* · *Whole book* · *This shelf*).
+  - **Up to here** keeps whole-book conversations and later answers out of the chat and the messages sent to the model. When you turn back a few pages, those later answers stay saved for when you read on.
   - Smooth GPU-lockstep docking beside both EPUBs and PDFs, **offline LaTeX math** (zero CDN), reply read-aloud, left-edge drag resize (double-click snaps to 384 px), and inline *Define* (offline `sdcv` StarDict or model), *Explain*, and *Translate*.
 - **Standalone Local MCP Server (`clothbound-mcp`)**:
   - WebEngine-free read-only stdio JSON-RPC 2.0 server (~31 ms startup, zero Qt WebEngine/QML/Multimedia linkage; also available via `clothbound mcp`) so your local coding and research agents (Antigravity, Claude Code, Cursor, Codex) can query `list_books`, `search_library`, `search_passages`, `get_book_outline`, `read_passage`, and `list_marks` privately — one-click **Copy MCP config** in **Settings › Intelligence**.
@@ -42,7 +44,7 @@ Clothbound follows your Omarchy theme, language, and window corner rounding (wit
 
 ## Intelligence: where it runs
 
-Everything that uses a model is optional — Clothbound is a complete offline reader without one. Configure text and voice routing independently in **Settings (`Ctrl+,`) › Intelligence** and **Settings › Voices**:
+Everything that uses a model is optional — Clothbound is a complete offline reader without one. Choose your text, illustration, and voice providers independently in **Settings (`Ctrl+,`) › Intelligence** and **Settings › Voices**:
 
 | Feature | Cloud (BYOK) | Hybrid | This computer |
 |---|---|---|---|
@@ -50,9 +52,9 @@ Everything that uses a model is optional — Clothbound is a complete offline re
 | Styles, Define, Translate, Who's who / Glossary | OpenAI, Anthropic, Gemini, or OpenRouter | This computer (Ollama / local server) | This computer |
 | Explain, Previously / Brief, Ask, PDF Snip | OpenAI, Anthropic, Gemini, or OpenRouter | Cloud (OpenAI / Anthropic / Gemini / OpenRouter) | This computer (Ollama text & vision) |
 | Search by meaning | Gemini | This computer | This computer |
-| Illustrate (per-book Visual Bible) | Gemini | Gemini | Off |
+| Illustrate (per-book Visual Bible) | OpenAI or Gemini | OpenAI or Gemini | Off |
 
-Clothbound never bundles a language model or sends book text without consent. Cloud usage displays cost estimates upfront, tracks spend per true provider, and enforces your monthly budget cap (down to `$0` strict mode); local mode guides you through Ollama setup or detects existing `llama-server`, LM Studio, or vLLM endpoints automatically.
+Clothbound never bundles a language model or sends book text without consent. You can preview cloud costs and set a monthly budget as low as `$0`. Cloud narration reserves the estimated cost of each pending request. Failed or cancelled requests release that amount. Local mode guides you through Ollama setup or detects existing `llama-server`, LM Studio, or vLLM endpoints automatically.
 
 ## System requirements
 
@@ -68,23 +70,24 @@ Clothbound never bundles a language model or sends book text without consent. Cl
 
 ### Flatpak / Flathub (`app.clothbound.Reader`)
 
-Universal sandboxed Linux package for Ubuntu, Fedora, Debian, Linux Mint, Pop!_OS, openSUSE, NixOS, and SteamOS (`x86_64` and `aarch64`). See [flatpak/README.md](flatpak/README.md) for installing the `.flatpak` release bundle, building locally with `flatpak-builder`, and running `clothbound-mcp` inside Flatpak:
+The [v0.7.1 release](https://github.com/orcawhisperer/clothbound/releases/tag/v0.7.1) includes a prebuilt `x86_64` Flatpak for Ubuntu, Fedora, Debian, Linux Mint, Pop!_OS, openSUSE, NixOS, and SteamOS. To build on `aarch64`, follow the [Flatpak build instructions](flatpak/README.md).
 
 ```sh
 flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 flatpak install --user -y flathub org.kde.Platform//6.10
-flatpak install --user -y ./clothbound-<version>-x86_64.flatpak
+curl -fLO https://github.com/orcawhisperer/clothbound/releases/download/v0.7.1/clothbound-0.7.1-x86_64.flatpak
+flatpak install --user -y ./clothbound-0.7.1-x86_64.flatpak
 flatpak run app.clothbound.Reader
 flatpak run --command=clothbound-mcp app.clothbound.Reader
 ```
 
 ### Arch Linux & Omarchy (`pacman`)
 
-Download the prebuilt `x86_64` `.pkg.tar.zst` archive from [GitHub Releases](https://github.com/orcawhisperer/clothbound/releases), verify it against Ed25519-signed `SHA256SUMS`, and install with `pacman -U`:
+Download the prebuilt `x86_64` package and check it against the [signed checksums](https://github.com/orcawhisperer/clothbound/releases/download/v0.7.1/SHA256SUMS) before installing. The [quick installer](#quick-installer-script) verifies the download automatically.
 
 ```sh
-curl -LO https://github.com/orcawhisperer/clothbound/releases/download/v0.7.0/clothbound-0.7.0-1-x86_64.pkg.tar.zst
-sudo pacman -U ./clothbound-0.7.0-1-x86_64.pkg.tar.zst
+curl -fLO https://github.com/orcawhisperer/clothbound/releases/download/v0.7.1/clothbound-0.7.1-1-x86_64.pkg.tar.zst
+sudo pacman -U ./clothbound-0.7.1-1-x86_64.pkg.tar.zst
 ```
 
 On `aarch64` (or to build a local Arch package), run `makepkg -si` inside [`pkgbuild/`](pkgbuild/PKGBUILD) — or use the verified installer script below, which handles `pacman` on `x86_64` and `makepkg` on `aarch64` automatically.
