@@ -36,6 +36,7 @@
 #include <QUuid>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <mutex>
 
 namespace {
@@ -126,6 +127,7 @@ Library::Library(const QString &dataDirectory, const QString &cacheDirectory, QO
         if (batch.count > 0)
             flushNotificationsNow();
         emit scanFinished(m_added, m_updated);
+        emit bookFilesChanged();
         if (batch.count > 0)
             emit booksAdded(batch.firstBookId, batch.count, batch.firstTitle, batch.targetCollectionId);
     });
@@ -294,9 +296,34 @@ void Library::adjustHighlightCount(int bookId, int delta) {
         m_highlightCounts.insert(bookId, next);
 }
 
-void Library::refreshHighlightCounts() {
+int Library::allocateAnnotationId(int restoreId) {
+    Q_ASSERT(QThread::currentThread() == thread());
+    QSqlQuery query(database());
+    // Undo may reclaim the original id only when it is still free.
+    if (restoreId > 0) {
+        query.prepare(QStringLiteral("SELECT EXISTS(SELECT 1 FROM annotations WHERE id = ?)"));
+        query.addBindValue(restoreId);
+        if (!query.exec() || !query.next())
+            return 0;
+        if (!query.value(0).toBool()) {
+            observeAnnotationId(restoreId);
+            return restoreId;
+        }
+    }
+    if (!query.exec(QStringLiteral("SELECT COALESCE(MAX(id), 0) FROM annotations")) || !query.next())
+        return 0;
+    const qint64 last = qMax<qint64>(m_lastAnnotationId, query.value(0).toLongLong());
+    if (last >= std::numeric_limits<int>::max())
+        return 0;
+    m_lastAnnotationId = int(last + 1);
+    return m_lastAnnotationId;
+}
+
+void Library::notifyAnnotationsImported(int bookId) {
     Q_ASSERT(QThread::currentThread() == thread());
     LibrarySchema::loadHighlightCounts(database(), m_highlightCounts);
+    invalidatePaletteMarks();
+    emit annotationsImported(bookId);
 }
 
 QList<int> Library::bookIdsForFingerprint(const QString &fingerprint) const {
@@ -527,6 +554,8 @@ void Library::removeFolder(const QString &path) {
     for (const int id : markedMissing)
         m_books[id].missing = true;
     emit foldersChanged();
+    if (!markedMissing.isEmpty())
+        emit bookFilesChanged();
     changed();
     if (m_scanning) {
         cancelScan();
@@ -605,6 +634,7 @@ void Library::cancelScan() {
     m_scanning = false;
     emit scanningChanged();
     emit scanProgressChanged();
+    emit bookFilesChanged(); // flushPending() can commit a partial scan.
 }
 
 void Library::markListed(const QStringList &paths, const QStringList &folders) {
@@ -845,6 +875,7 @@ int Library::addBookFile(const QString &path) {
     const bool isNew = !staged.isEmpty() && !staged.first().updated;
     applyStaged(staged);
     changed();
+    emit bookFilesChanged();
     const int id = idForPath(file);
     if (id > 0 && (isNew || wasHidden)) {
         flushNotificationsNow();
@@ -1255,6 +1286,7 @@ void Library::setHidden(int id, bool hidden) {
         return;
     m_books[id].hidden = hidden;
     changed();
+    emit bookFilesChanged();
 }
 
 void Library::showInFolder(int id) const {
@@ -1759,7 +1791,7 @@ qint64 Library::wantUpdatedAt(int id) const {
 
 bool Library::applySyncedState(int bookId, double progress, const QString &position, qint64 openedAt,
                                qint64 finishedAt, qint64 wantAt, qint64 secondsRead, qint64 posUpdatedAt,
-                               qint64 finUpdatedAt, qint64 wntUpdatedAt) {
+                               qint64 finUpdatedAt, qint64 wntUpdatedAt, const QString &deviceSeconds) {
     Q_ASSERT(QThread::currentThread() == thread());
     if (rejectIfReadOnly() || !m_books.contains(bookId))
         return false;
@@ -1777,6 +1809,9 @@ bool Library::applySyncedState(int bookId, double progress, const QString &posit
         !LibrarySchema::setBookIntColumn(db, bookId, "seconds_read", secondsRead, &m_error)) {
         return false;
     }
+    if (!deviceSeconds.isEmpty() &&
+        !LibrarySchema::writeBookSetting(db, bookId, QStringLiteral("sync_device_seconds"), deviceSeconds, &m_error))
+        return false;
     if (posUpdatedAt > 0 &&
         !LibrarySchema::writeBookSetting(db, bookId, QStringLiteral("sync_position_updated_at"),
                                          QString::number(posUpdatedAt), &m_error)) {

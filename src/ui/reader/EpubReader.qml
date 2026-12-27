@@ -831,15 +831,27 @@ FocusScope {
             }
         }
         function onMarkChosen(id, rect) {
+            const mark = AppMarks.mark(id)
+            if (!mark.id)
+                return
             selectionBar.forMark = true
-            selectionBar.target = AppMarks.mark(id)
+            selectionBar.target = mark
             selectionBar.place(view.mapRect(rect), readingStage)
             selectionBar.visible = true
         }
     }
     Connections {
         target: AppMarks
-        function onChanged() { view.decorate() }
+        function onChanged() {
+            if (selectionBar.visible && selectionBar.forMark) {
+                const mark = AppMarks.mark(selectionBar.target.id)
+                if (!mark.id || mark.uuid !== selectionBar.target.uuid)
+                    selectionBar.visible = false
+                else
+                    selectionBar.target = mark
+            }
+            view.decorate()
+        }
     }
     function mapRect(rect) {
         const src = view.pdf ? view.pdfSurface : view.web

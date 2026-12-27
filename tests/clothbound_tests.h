@@ -60,6 +60,8 @@ private:
 
 private slots:
     void speechFindsSentences();
+    void narrationReservesConcurrentCosts_data();
+    void narrationReservesConcurrentCosts();
     void speechLeavesOutNoteMarkers();
     void speechSaysHeadingsWell();
     void speechMakesClips();
@@ -171,6 +173,9 @@ private slots:
     void pdfBookPageLinksAndSelectWordBounds();
     void readerRtlDirectionJumpBackAndWpmAutomatedExclusion();
     void companionPersistsThreadsWhosWhoCascadesAndGuardsSpoilers();
+    void companionHistoryFollowsScopeAndPosition_data();
+    void companionHistoryFollowsScopeAndPosition();
+    void companionScopeChangeCancelsStreamingAnswer();
     void hybridSearchRrfSentenceSpanAndSpoilerFree();
     void localModelsNormalizesProxyUrlsAndParsesContextWindow();
     void speechHeadingWhitelistAndDialogueSpanSplitting();

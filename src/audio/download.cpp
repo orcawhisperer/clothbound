@@ -170,7 +170,6 @@ void Download::start(int first, int last) {
     m_performance = m_narration->performance();
     m_economy = m_narration->economy();
     m_local = AiServices::isOnThisComputer(m_voice);
-    m_flex = !m_local && AiServices::cloudProviderIdForVoice(m_voice) == QLatin1String("gemini");
     m_active = true;
     m_paused = false;
     m_finished = false;
@@ -404,9 +403,16 @@ void Download::pump() {
             emit progressChanged();
             continue;
         }
-        const double cost = m_local ? 0.0 : m_ai->listeningCostFor(job.voice, job.minutes, m_economy, m_flex);
-        if (!m_local && !m_ai->fitsBudget(cost)) {
+        // A cast member can use a different provider from the narrator.
+        const bool local = AiServices::isOnThisComputer(job.voice);
+        const bool flex = AiServices::cloudProviderIdForVoice(job.voice) == QLatin1String("gemini");
+        const double cost = local ? 0.0 : m_ai->listeningCostFor(job.voice, job.minutes, m_economy, flex);
+        if (!local && !m_ai->fitsBudget(cost)) {
             m_queue.prepend(job);
+            // Keep admitted clips alive. Their completions release the
+            // reservations, record actual usage and pump the queue again.
+            if (!m_replies.isEmpty())
+                return;
             stopWith(m_ai->describe(int(Ai::Error::Budget)));
             return;
         }
@@ -419,7 +425,7 @@ void Download::pump() {
         request.voice = job.voice;
         request.economy = m_economy;
         request.stream = false;
-        request.background = m_flex;
+        request.background = flex;
         for (const QString &sentence : job.sentences)
             request.sentences.append(Speech::speakable(sentence));
         Ai::SpeechSynthesizer *speaker = m_ai->speechFor(job.voice);
@@ -430,7 +436,7 @@ void Download::pump() {
         }
         Ai::Reply *reply = speaker->synthesize(request);
         connect(reply, &Ai::Reply::finished, reply, &QObject::deleteLater);
-        m_ai->track(reply, m_flex);
+        m_ai->track(reply, flex, cost);
         m_replies.append(reply);
         m_inFlight.insert(reply, job);
         const quint64 session = m_session;

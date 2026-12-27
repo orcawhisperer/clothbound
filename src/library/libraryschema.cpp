@@ -1084,20 +1084,23 @@ bool removeAnnotationTombstone(QSqlDatabase &db, const QString &bookFingerprint,
     return execChecked(q, errorOut);
 }
 
-QHash<QString, qint64> loadAnnotationTombstones(const QSqlDatabase &db, const QString &bookFingerprint) {
+QHash<QString, qint64> loadAnnotationTombstones(const QSqlDatabase &db, const QString &bookFingerprint,
+                                                QString *errorOut) {
     QHash<QString, qint64> out;
     if (!db.isOpen() || bookFingerprint.isEmpty())
         return out;
     bool hasTbl = false;
-    if (!hasTable(db, QStringLiteral("annotation_tombstones"), &hasTbl) || !hasTbl)
+    if (!hasTable(db, QStringLiteral("annotation_tombstones"), &hasTbl, errorOut) || !hasTbl)
         return out;
     QSqlQuery q(db);
     q.prepare(QStringLiteral("SELECT uuid, deleted_at FROM annotation_tombstones WHERE book_fingerprint = ?"));
     q.addBindValue(bookFingerprint);
-    if (q.exec()) {
-        while (q.next())
-            out.insert(q.value(0).toString(), q.value(1).toLongLong());
-    }
+    if (!execChecked(q, errorOut))
+        return out;
+    while (q.next())
+        out.insert(q.value(0).toString(), q.value(1).toLongLong());
+    if (q.lastError().isValid() && errorOut)
+        *errorOut = q.lastError().text();
     return out;
 }
 

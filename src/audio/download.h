@@ -121,7 +121,6 @@ private:
     QString m_voice;
     QString m_performance;
     bool m_economy = false;
-    bool m_flex = true;
     // Built-in voices: made on this computer, one at a time, and free.
     bool m_local = false;
     QList<int> m_chapters;

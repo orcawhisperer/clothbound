@@ -105,6 +105,12 @@ Companion::Companion(AiServices *ai, Reader *reader, const QString &databaseConn
                 stop();
             }
         }
+        if (!m_busy && spoilerFilterActive() && m_feature == QLatin1String("ask") &&
+            isAheadOfReader(m_lastAction.chapter, m_lastAction.offset)) {
+            resetAskContext();
+            emit answerChanged();
+            emit changed();
+        }
         for (const Turn &turn : std::as_const(m_conversation)) {
             if (turn.chapter >= 0) {
                 emit conversationChanged();
@@ -246,6 +252,7 @@ void Companion::setReadingMode(const QString &mode) {
     if (m_busy && (m_feature == QLatin1String("recap") || m_feature == QLatin1String("whoswho")))
         stop();
 
+    resetAskContext();
     m_readingMode = normalized;
     const QString targetScope = studyMode() ? QStringLiteral("book") : QStringLiteral("upto");
     const bool scopeDidChange = (m_scope != targetScope);
@@ -272,6 +279,7 @@ void Companion::setReadingMode(const QString &mode) {
     emit readingModeChanged();
     if (scopeDidChange)
         emit scopeChanged();
+    emit conversationChanged();
     emit recapChanged();
     emit answerChanged();
     emit changed();
@@ -286,18 +294,24 @@ void Companion::setScope(const QString &scope) {
     if (normalized == m_scope)
         return;
     const bool wasWholeStudy = wholeBookStudyActive();
+    resetAskContext();
     m_scope = normalized;
     if (m_scope == QLatin1String("shelf"))
         refreshShelfLabel();
     const bool nowWholeStudy = wholeBookStudyActive();
     if (studyMode() && wasWholeStudy != nowWholeStudy && m_reader && m_reader->bookId() > 0) {
+        if (m_busy && (m_feature == QLatin1String("recap") || m_feature == QLatin1String("whoswho")))
+            stop();
         resetPeopleState();
         resetRecapState();
         loadWhosWhoSnapshot(m_reader->bookId(), m_reader->chapter(), m_reader->pageEnd(), m_reader->pageStart(), false);
         loadRecapSnapshot(m_reader->bookId(), m_reader->chapter(), m_reader->pageEnd(), m_reader->pageStart(), false);
+        if (m_feature == QLatin1String("recap"))
+            m_answer = m_recapText;
         emit recapChanged();
-        emit changed();
     }
+    emit answerChanged();
+    emit changed();
     emit scopeChanged();
     emit conversationChanged();
 }
@@ -338,17 +352,24 @@ bool Companion::isTurnVisibleAtCurrentPlace(const Turn &turn) const {
     return CompanionStore::isTurnVisible(turn, true, m_reader->chapter(), m_reader->pageEnd());
 }
 
-void Companion::pruneFutureTurnsIfSpoilerFree() {
-    if (!spoilerFilterActive())
+void Companion::resetAskContext() {
+    if (m_feature != QLatin1String("ask"))
         return;
-    QList<Turn> kept = CompanionStore::filterVisibleTurns(m_conversation, true, m_reader->chapter(), m_reader->pageEnd());
-    if (kept.size() != m_conversation.size())
-        m_conversation = std::move(kept);
+    // Stop under the original scope. Neither a late completion nor Retry may
+    // carry a whole-book question or a partial answer into a narrower scope.
+    if (m_busy)
+        stop();
+    m_subject.clear();
+    m_answer.clear();
+    m_currentSources.clear();
+    m_lastAction = {};
+    m_pendingSetup = {};
+    m_problem.clear();
+    m_problemIsConfig = false;
 }
 
-QList<Ai::Message> Companion::buildHistoryMessages(qint64 budget, bool filterSpoiler) const {
-    const bool filter = filterSpoiler && spoilerFilterActive();
-    return CompanionStore::buildHistoryMessages(m_conversation, budget, filter,
+QList<Ai::Message> Companion::buildHistoryMessages(qint64 budget) const {
+    return CompanionStore::buildHistoryMessages(m_conversation, budget, spoilerFilterActive(),
                                                 m_reader ? m_reader->chapter() : -1,
                                                 m_reader ? m_reader->pageEnd() : -1);
 }
@@ -721,10 +742,11 @@ void Companion::rollbackPendingTurn() {
     if (!m_pendingUserTurn)
         return;
     m_pendingUserTurn = false;
-    if (!m_answer.trimmed().isEmpty()) {
-        const bool stamp = !wholeBookStudyActive() && m_scope == QLatin1String("upto") && m_requestChapter >= 0;
+    if (!m_answer.trimmed().isEmpty() && !m_conversation.isEmpty() && m_conversation.last().fromUser) {
+        // stopInternal() has already reset the live request position.
+        const Turn &question = m_conversation.constLast();
         m_conversation.append({false, m_answer, m_currentSources, m_where, m_whereLocal, {},
-                               stamp ? m_requestChapter : -1, stamp ? m_requestOffset : -1});
+                               question.chapter, question.offset});
         m_answer.clear();
         m_currentSources.clear();
         m_store.saveConversation(m_reader->bookId(), m_conversation);
@@ -1241,14 +1263,13 @@ void Companion::sendSnipRequest(const QByteArray &pngBytes, const QString &actio
     if (cloudFor(m_feature) && !checkBudget(m_feature, 6400 + userPrompt.size(), false, 500))
         return;
 
-    const bool spoilerFree = !wholeBookStudyActive();
+    const bool spoilerFree = spoilerFilterActive();
     const int readerChapter = m_reader ? m_reader->chapter() : -1;
     const qint64 pageEnd = m_reader ? m_reader->pageEnd() : 0;
     const int safePage = (spoilerFree && m_reader && targetPage > readerChapter) ? readerChapter : targetPage;
     const int turnChapter = spoilerFree ? safePage : -1;
     const qint64 turnOffset = (spoilerFree && safePage == readerChapter) ? pageEnd : -1;
 
-    pruneFutureTurnsIfSpoilerFree();
     Turn userTurn;
     userTurn.fromUser = true;
     userTurn.text = userLabel;
@@ -1384,7 +1405,6 @@ void Companion::ask(const QString &question) {
     const qint64 currentPageEnd = m_reader->pageEnd();
     const int turnChapter = spoilerFree ? currentChapter : -1;
     const qint64 turnOffset = spoilerFree ? currentPageEnd : -1;
-    pruneFutureTurnsIfSpoilerFree();
     m_conversation.append({true, asked, {}, {}, false, {}, turnChapter, turnOffset});
     m_pendingUserTurn = true;
     emit conversationChanged();
@@ -1419,7 +1439,7 @@ void Companion::ask(const QString &question) {
             emit answerChanged();
             const qint64 localTotal = isCloud ? cloudLimit : localCharBudget(QStringLiteral("ask"), false, localLimit);
             const qint64 historyBudget = isCloud ? 100000 : qMin<qint64>(8000, qMax<qint64>(1500, localTotal / 3));
-            const QList<Ai::Message> normalized = buildHistoryMessages(historyBudget, true);
+            const QList<Ai::Message> normalized = buildHistoryMessages(historyBudget);
             if (isCloud) {
                 qint64 totalChars = context.size();
                 for (const Ai::Message &msg : normalized)
@@ -1473,7 +1493,7 @@ void Companion::ask(const QString &question) {
             QString fallbackQuery;
             if (m_conversation.size() >= 3) {
                 for (qsizetype i = m_conversation.size() - 2; i >= 0; --i) {
-                    if (m_conversation[i].fromUser) {
+                    if (m_conversation[i].fromUser && isTurnVisibleAtCurrentPlace(m_conversation[i])) {
                         fallbackQuery = m_conversation[i].text + QLatin1Char(' ') + asked;
                         break;
                     }
@@ -1624,7 +1644,7 @@ void Companion::askShelf(const QString &asked) {
                         self->m_currentSources = resolved.citations;
                         emit self->answerChanged();
 
-                        const QList<Ai::Message> turns = self->buildHistoryMessages(isCloud ? 32000 : 4000, false);
+                        const QList<Ai::Message> turns = self->buildHistoryMessages(isCloud ? 32000 : 4000);
 
                         Ai::TextRequest request;
                         request.feature = QStringLiteral("ask");

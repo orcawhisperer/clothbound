@@ -540,9 +540,15 @@ void ClothboundTests::wave2CompanionMigrationWhereLocalSuggestionsAiServicesAndS
         QVERIFY(cols.contains(QStringLiteral("provenance")));
         QVERIFY(cols.contains(QStringLiteral("is_local")));
     }
+    // The pre-position schema cannot establish how far the reader had read.
+    // Keep migrated turns available in Whole book, out of Up to here.
+    QVERIFY(companion.conversation().isEmpty());
+    companion.setScope(QStringLiteral("book"));
     QCOMPARE(companion.conversation().size(), 1);
+    QCOMPARE(companion.conversation().first().toMap().value(QStringLiteral("text")).toString(), QStringLiteral("Earlier question?"));
     QCOMPARE(companion.conversation().first().toMap().value(QStringLiteral("provenance")).toString(), QString());
     QCOMPARE(companion.conversation().first().toMap().value(QStringLiteral("local")).toBool(), false);
+    companion.setScope(QStringLiteral("upto"));
 
     // Configure text-only local model for Ask so Companion uses word search (deterministic 1-request FakeServer).
     local.configure(where, QStringLiteral("qwen3.5:4b"));
@@ -553,12 +559,16 @@ void ClothboundTests::wave2CompanionMigrationWhereLocalSuggestionsAiServicesAndS
     QTRY_VERIFY_WITH_TIMEOUT(!companion.busy(), 5000);
     QVERIFY2(companion.problem().isEmpty(), qPrintable(companion.problem()));
     QCOMPARE(companion.whereLocal(), true);
-    QCOMPARE(companion.conversation().size(), 3);
+    QCOMPARE(companion.conversation().size(), 2);
+    QVERIFY(!localServer.requests.isEmpty());
+    QVERIFY(!localServer.requests.last().body.contains("Earlier question?"));
     const QVariantMap localTurn = companion.conversation().last().toMap();
     QVERIFY(localTurn.value(QStringLiteral("provenance")).toString().contains(QStringLiteral("On this computer")));
     QCOMPARE(localTurn.value(QStringLiteral("local")).toBool(), true);
     {
         Companion reloaded(&services, &reader, library.database().connectionName());
+        QCOMPARE(reloaded.conversation().size(), 2);
+        reloaded.setScope(QStringLiteral("book"));
         QCOMPARE(reloaded.conversation().size(), 3);
         QCOMPARE(reloaded.conversation().last().toMap().value(QStringLiteral("local")).toBool(), true);
         QVERIFY(reloaded.conversation().last().toMap().value(QStringLiteral("provenance")).toString()

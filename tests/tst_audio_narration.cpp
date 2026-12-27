@@ -22,6 +22,7 @@
 #include "audio/speechplayer.h"
 #include "audio/voicecatalog.h"
 #include "audio/voicepacks.h"
+#include "controlledprovider.h"
 #include "fakeserver.h"
 #include "formats/audiopcm.h"
 #include "formats/bookscheme.h"
@@ -144,6 +145,151 @@ struct FixAudioCastProvider : public Ai::Provider, public Ai::TextModel {
 };
 
 }  // namespace
+
+void ClothboundTests::narrationReservesConcurrentCosts_data() {
+    QTest::addColumn<QString>("scenario");
+    for (const char *name : {"complete", "partial-balance", "lower-usage", "cancel", "failure", "parallel",
+                             "zero", "unlimited", "listen", "response", "preview"})
+        QTest::newRow(name) << QString::fromLatin1(name);
+}
+
+void ClothboundTests::narrationReservesConcurrentCosts() {
+    QFETCH(QString, scenario);
+    QTemporaryDir dir;
+    const QString path = dir.filePath("story.epub");
+    QVERIFY(TestBooks::write(path, TestBooks::epub2(png(16, 16))));
+    Library library(dir.filePath("data"), dir.filePath("cache"));
+    QVERIFY(library.open());
+    const int id = library.addBookFile(path);
+    QVERIFY(id > 0);
+    library.setChapterLengths(id, {3000, 10});
+    BookScheme scheme;
+    Reader reader(&library, &scheme);
+    QVERIFY(reader.openBook(id));
+    const QString connection = library.database().connectionName();
+    ControlledProvider provider("elevenlabs");
+    MemoryKeyStore keys;
+    AiServices services(&provider, &keys, connection);
+    AudioCache cache(dir.filePath("audio"), connection);
+    Narration narration(&services, &cache, &reader, &library);
+    narration.m_player->setHeadless(true);
+    const double previousBudget = services.budget();
+    const bool previousUnlimited = services.unlimitedBudget();
+    const QString previousVoice = narration.voice(), previousName = narration.voiceName();
+    const bool previousEconomy = narration.economy();
+    const QString previousPerformance = narration.performance();
+    auto restore = qScopeGuard([&] {
+        narration.stopResponse();
+        narration.stop();
+        narration.setVoice(previousVoice, previousName);
+        narration.setEconomy(previousEconomy);
+        narration.setPerformance(previousPerformance);
+        services.setBudget(previousBudget);
+        services.setUnlimitedBudget(previousUnlimited);
+    });
+    const QString voice = QStringLiteral("elevenlabs:mockvoice");
+    narration.setVoice(voice, "Test voice");
+    narration.setEconomy(false);
+    narration.setPerformance("plain");
+    services.setUnlimitedBudget(scenario == "unlimited");
+    services.setBudget(scenario == "zero" || scenario == "unlimited" ? 0.0 : scenario == "parallel" ? 0.25 : 0.15);
+    double billed = 0.0;
+    if (scenario == "partial-balance") {
+        // Reproduce $0.1501 left on a $5 monthly cap using the real usage ledger.
+        services.setBudget(5.0);
+        ControlledReply prior(&provider, provider.speechModelName(false), "listen");
+        services.track(&prior, false, 4.8499);
+        prior.audioResult(22045);
+        billed = 4.8499;
+        QCOMPARE(services.spentThisMonth(), billed);
+    }
+
+    // Each distinct passage makes one 455-character clip (about $0.10).
+    QJsonArray parts;
+    int pos = 0;
+    for (int i = 0; i < 6; ++i) {
+        const QString line = (QString("At dawn on day %1 ").arg(i) +
+                              QString("we walked to the observatory in the quiet valley ").repeated(10)).left(454) + '.';
+        parts.append(QJsonObject{{"start", pos}, {"end", pos + line.size()}, {"text", line}, {"kind", "text"}});
+        pos += line.size() + 1;
+    }
+    const QString blocks = QString::fromUtf8(QJsonDocument(parts).toJson());
+    const QString passage = parts.first().toObject()["text"].toString();
+    const double cost = services.listeningCostFor(voice, passage.size() / 900.0, false, false);
+    QVERIFY(cost > 0.09 && cost < 0.11);
+    if (scenario == "preview") {
+        VoiceCatalog voices(&services, &cache, &reader, connection, dir.filePath("voices.json"));
+        voices.m_player->setHeadless(true);
+        voices.synthesizePreview(voices.startPreview(voice), voice, passage, "preview-key");
+        QCOMPARE(provider.replies.size(), 1);
+        QCOMPARE(services.reservedBudget(), cost);
+        voices.stopPreview();
+    } else if (scenario == "response") {
+        narration.speakResponse(passage, "answer");
+        QTRY_COMPARE_WITH_TIMEOUT(provider.replies.size(), 1, 3000);
+        // Response speech splits long sentences before dispatch.
+        const auto &request = provider.speechRequests.first();
+        QCOMPARE(services.reservedBudget(),
+                 services.listeningCostFor(voice, request.text.size() / 900.0, request.economy, false));
+        narration.stopResponse();
+    } else if (scenario == "listen") {
+        narration.start(0, 0);
+        narration.addBlocks(0, blocks);
+        QCOMPARE(provider.replies.size(), 1);
+        QCOMPARE(services.reservedBudget(), cost);
+        narration.stop();
+    } else {
+        Download download(&services, &cache, &reader, &narration);
+        download.start(0, 0);
+        download.addBlocks(0, blocks);
+        const int expected = scenario == "zero" ? 0 : scenario == "unlimited" ? 3 : scenario == "parallel" ? 2 : 1;
+        QCOMPARE(provider.replies.size(), expected);
+        QCOMPARE(services.reservedBudget(), expected * cost);
+        QCOMPARE(services.spentThisMonth(), billed);
+        if (scenario == "zero") {
+            QVERIFY(!download.running());
+            QVERIFY(!services.fitsBudget(0.0));
+        } else {
+            QVERIFY(download.running()); // Don't cancel work already admitted under the cap.
+            if (scenario == "complete" || scenario == "partial-balance") {
+                QVERIFY(!services.fitsBudget(cost));
+                provider.replies.first()->audioResult(passage.size());
+                billed += cost;
+                QCOMPARE(services.spentThisMonth(), billed);
+                QCOMPARE(services.reservedBudget(), 0.0);
+                QCOMPARE(provider.replies.size(), 1);
+                QVERIFY(!download.running());
+                QVERIFY(!download.problem().isEmpty());
+            } else if (scenario == "lower-usage") {
+                // The actual bill is smaller, so a second clip can now fit.
+                provider.replies.first()->audioResult(100);
+                billed = 0.022;
+                QCOMPARE(services.spentThisMonth(), billed);
+                QCOMPARE(provider.replies.size(), 2);
+                QCOMPARE(services.reservedBudget(), cost);
+                QVERIFY(download.running());
+            } else if (scenario == "failure") {
+                provider.replies.first()->fail(Ai::Error::Offline);
+                QCOMPARE(services.reservedBudget(), 0.0);
+                QVERIFY(!download.running());
+                download.resume();
+                QCOMPARE(provider.replies.size(), 2);
+                QCOMPARE(services.reservedBudget(), cost);
+            } else if (scenario == "parallel") {
+                provider.replies.first()->audioResult(passage.size());
+                billed += cost;
+                QCOMPARE(services.spentThisMonth(), billed);
+                QCOMPARE(services.reservedBudget(), cost);
+                QCOMPARE(provider.replies.size(), 2);
+                QVERIFY(download.running());
+            }
+        }
+        download.cancel();
+    }
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    QCOMPARE(services.reservedBudget(), 0.0);
+    QCOMPARE(services.spentThisMonth(), billed);
+}
 
 void ClothboundTests::speechFindsSentences() {
     const SpeechBlock b = block(100, "Mr. Hyde met H. G. Wells at noon. “Who are you?” he asked. Nobody knew… "

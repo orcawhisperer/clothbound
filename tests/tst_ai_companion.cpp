@@ -26,6 +26,7 @@
 #include "audio/speechplayer.h"
 #include "audio/voicecatalog.h"
 #include "audio/voicepacks.h"
+#include "controlledprovider.h"
 #include "fakeserver.h"
 #include "formats/audiopcm.h"
 #include "formats/bookscheme.h"
@@ -1158,6 +1159,127 @@ void ClothboundTests::passageIndexSplitsMinifiedSingleLineEpub() {
     }
 }
 
+void ClothboundTests::companionHistoryFollowsScopeAndPosition_data() {
+    QTest::addColumn<QString>("transition");
+    for (const char *name : {"scope", "mode", "chapter", "page"})
+        QTest::newRow(name) << QString::fromLatin1(name);
+}
+
+void ClothboundTests::companionHistoryFollowsScopeAndPosition() {
+    QFETCH(QString, transition);
+    QTemporaryDir dir;
+    const QString path = dir.filePath("story.epub");
+    QVERIFY(TestBooks::write(path, TestBooks::epub2(png(16, 16))));
+    Library library(dir.filePath("data"), dir.filePath("cache"));
+    QVERIFY(library.open());
+    const int id = library.addBookFile(path);
+    const QString connection = library.database().connectionName();
+    BookScheme scheme;
+    Reader reader(&library, &scheme);
+    QVERIFY(reader.openBook(id));
+    auto move = [&](int chapter, int start, int end) {
+        reader.relocated({{"chapter", chapter}, {"offset", start}, {"end", end}, {"page", 0}, {"pages", 2}});
+    };
+    move(0, 0, 45);
+    ControlledProvider provider("gemini");
+    MemoryKeyStore keys;
+    AiServices services(&provider, &keys, connection);
+    const QString previousPreset = services.preset();
+    auto restore = qScopeGuard([&] { services.setPreset(previousPreset); });
+    services.setPreset("cloud");
+    Companion companion(&services, &reader, connection);
+    companion.setReadingMode("fiction");
+    const bool broad = transition == "scope" || transition == "mode";
+    if (broad)
+        companion.setReadingMode("study");
+    else if (transition == "chapter")
+        move(1, 0, 30);
+    else
+        move(0, 45, 85);
+    companion.ask("PRIVATE_QUESTION about the ending");
+    QTRY_COMPARE_WITH_TIMEOUT(provider.questions.size(), 1, 5000);
+    provider.replies.last()->answer("PRIVATE_ANSWER from a later page.");
+    QTRY_VERIFY_WITH_TIMEOUT(!companion.busy(), 5000);
+    QCOMPARE(companion.conversation().size(), 2);
+
+    QSignalSpy changed(&companion, &Companion::conversationChanged);
+    if (transition == "scope")
+        companion.setScope("upto");
+    else if (transition == "mode")
+        companion.setReadingMode("fiction");
+    else
+        move(0, 0, 45);
+    const auto hiddenView = companion.conversation();
+    const int notifications = changed.count();
+    companion.ask("What do I know so far?");
+    QTRY_COMPARE_WITH_TIMEOUT(provider.questions.size(), 2, 5000);
+    const auto request = provider.questions.last();
+    QString prompt = request.system;
+    for (const auto &message : request.messages)
+        prompt += message.text;
+    QVERIFY(prompt.contains("What do I know so far?"));
+    QVERIFY(!prompt.contains("PRIVATE_QUESTION") && !prompt.contains("PRIVATE_ANSWER"));
+    QVERIFY(hiddenView.isEmpty());
+    QVERIFY(notifications > 0);
+    provider.replies.last()->answer("Only the opening is known.");
+    QTRY_VERIFY_WITH_TIMEOUT(!companion.busy(), 5000);
+    QCOMPARE(companion.conversation().size(), 2);
+    const auto saved = CompanionStore(connection).loadConversation(id);
+    QCOMPARE(saved.size(), 4);
+    QCOMPARE(saved.at(1).text, QStringLiteral("PRIVATE_ANSWER from a later page."));
+
+    // A fresh instance reads from disk. Widening the scope or reading forward
+    // must recover the original question, answer and the new earlier exchange.
+    Companion reloaded(&services, &reader, connection);
+    reloaded.setScope("upto");
+    QCOMPARE(reloaded.conversation().size(), 2);
+    if (broad)
+        reloaded.setScope("book");
+    else if (transition == "chapter")
+        move(1, 0, 30);
+    else
+        move(0, 45, 85);
+    QCOMPARE(reloaded.conversation().size(), 4);
+    QCOMPARE(reloaded.conversation().at(1).toMap()["text"].toString(), saved.at(1).text);
+    reloaded.newConversation();
+    QVERIFY(CompanionStore(connection).loadConversation(id).isEmpty());
+}
+
+void ClothboundTests::companionScopeChangeCancelsStreamingAnswer() {
+    QTemporaryDir dir;
+    const QString path = dir.filePath("story.epub");
+    QVERIFY(TestBooks::write(path, TestBooks::epub2(png(16, 16))));
+    Library library(dir.filePath("data"), dir.filePath("cache"));
+    QVERIFY(library.open());
+    const int id = library.addBookFile(path);
+    const QString connection = library.database().connectionName();
+    BookScheme scheme;
+    Reader reader(&library, &scheme);
+    QVERIFY(reader.openBook(id));
+    reader.relocated({{"chapter", 0}, {"offset", 0}, {"end", 45}, {"page", 0}, {"pages", 2}});
+    ControlledProvider provider("gemini");
+    MemoryKeyStore keys;
+    AiServices services(&provider, &keys, connection);
+    const QString previousPreset = services.preset();
+    auto restore = qScopeGuard([&] { services.setPreset(previousPreset); });
+    services.setPreset("cloud");
+    Companion companion(&services, &reader, connection);
+    companion.setReadingMode("study");
+    companion.ask("Reveal the ending");
+    QTRY_COMPARE_WITH_TIMEOUT(provider.questions.size(), 1, 5000);
+    provider.replies.last()->stream("PRIVATE_PARTIAL");
+    QVERIFY(companion.answer().contains("PRIVATE_PARTIAL"));
+    companion.setScope("upto");
+    QVERIFY(!companion.busy());
+    QVERIFY(companion.answer().isEmpty());
+    QVERIFY(companion.subject().isEmpty());
+    QVERIFY(!companion.canRetry());
+    QVERIFY(companion.conversation().isEmpty());
+    QCOMPARE(services.reservedBudget(), 0.0);
+    companion.retry();
+    QVERIFY(!companion.busy());
+}
+
 void ClothboundTests::companionPersistsThreadsWhosWhoCascadesAndGuardsSpoilers() {
     QTemporaryDir dir;
     const QString epubPath = dir.filePath("story.epub");
@@ -1873,6 +1995,11 @@ void ClothboundTests::wave4SmartScopeSpoilerGuardAndShelfCitations() {
             shelfBody = r.body;
     QVERIFY(shelfBody.contains("Variational Bounds"));
     QVERIFY(!shelfBody.contains("SECRET_OUTSIDE_SHELF_TOKEN"));
+    QCOMPARE(companion.conversation().size(), 2);
+    companion.setScope(QStringLiteral("upto"));
+    QVERIFY(companion.conversation().isEmpty());
+    companion.setScope(QStringLiteral("shelf"));
+    QCOMPARE(companion.conversation().size(), 2);
 
     // 5. activateCitation() emits openBookPassage only for cross-book citations.
     QSignalSpy jumpSpy(&companion, &Companion::openBookPassage);

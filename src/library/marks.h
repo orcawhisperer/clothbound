@@ -138,7 +138,6 @@ private:
     Library *m_library;
     QUndoStack *m_undo;
     int m_bookId = 0;
-    int m_minNextId = 1;
     QList<Mark> m_marks;
     QHash<int, std::shared_ptr<int>> m_idTokens;
     mutable QHash<int, LibraryReadStore::NormalizedMarkCacheEntry> m_searchCache;

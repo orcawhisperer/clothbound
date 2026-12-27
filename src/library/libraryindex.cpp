@@ -3,6 +3,7 @@
 #include "formats/epubbook.h"
 #include "formats/pdfbook.h"
 #include "formats/tsanhandoff.h"
+#include "library/library.h"
 #include "library/libraryreadstore.h"
 
 #include <QDir>
@@ -18,6 +19,7 @@
 #include <QSqlQuery>
 #include <QStandardPaths>
 #include <QThread>
+#include <QTimer>
 #include <QUuid>
 #include <functional>
 #include <mutex>
@@ -26,6 +28,13 @@
 #endif
 
 namespace {
+QList<LibraryIndex::Source> sourcesFor(const Library &library) {
+    QList<LibraryIndex::Source> books;
+    for (const BookRecord &book : library.visibleRecords())
+        books.append({book.id, book.path, book.format, book.mtime});
+    return books;
+}
+
 QString defaultPath() {
     return QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + QStringLiteral("/index.sqlite");
 }
@@ -312,6 +321,20 @@ LibraryIndex::LibraryIndex(const QString &path, QObject *parent)
         applyPragmas(db);
         m_available = createSchema(db);
     }
+}
+
+LibraryIndex::LibraryIndex(Library &library, const QString &path, QObject *parent) : LibraryIndex(path, parent) {
+    m_library = &library;
+    // Preserve the gentle startup delay. A batch of direct imports needs just
+    // one snapshot on the next event-loop turn, even before that delay expires.
+    auto *refresh = new QTimer(this);
+    refresh->setSingleShot(true);
+    connect(refresh, &QTimer::timeout, this, [this] {
+        if (m_library)
+            update(sourcesFor(*m_library));
+    });
+    connect(&library, &Library::bookFilesChanged, refresh, [refresh] { refresh->start(0); });
+    refresh->start(8000);
 }
 
 LibraryIndex::~LibraryIndex() {
@@ -615,6 +638,9 @@ void LibraryIndex::rebuild() {
     if (!ensureDatabase())
         return;
     cancel();
+    // Rebuild can be clicked before the first snapshot or a queued refresh.
+    if (m_library)
+        m_last = sourcesFor(*m_library);
     // Run the wipe asynchronously on the dedicated 1-thread pool so it is
     // strictly ordered after any cancelled in-flight worker without ever
     // blocking the GUI thread in waitForDone().

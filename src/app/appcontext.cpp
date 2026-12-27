@@ -399,24 +399,12 @@ bool AppContext::initialize(QGuiApplication &app, const QSettings &appearance,
                      [marks = m_marks.get(), reader = m_reader.get()] { marks->setBook(reader->bookId()); });
 
     m_libraryFinder = std::make_unique<LibraryFinder>();
-    m_libraryIndex = std::make_unique<LibraryIndex>();
+    m_libraryIndex = std::make_unique<LibraryIndex>(*m_library);
     m_notifier = std::make_unique<Notifier>();
     m_trayIcon = std::make_unique<TrayIcon>();
     m_surfaceWatcher = std::make_unique<SurfaceWatcher>();
     QObject::connect(m_translator.get(), &Translator::changed, m_trayIcon.get(), &TrayIcon::retranslate);
     mark("services_reader_online");
-
-    // Every book's words, searchable from the palette, read in gently after
-    // start-up and after each scan.
-    auto indexLibrary = [library = m_library.get(), index = m_libraryIndex.get()] {
-        QList<LibraryIndex::Source> books;
-        for (const BookRecord &r : library->visibleRecords())
-            books.append({r.id, r.path, r.format, r.mtime});
-        index->update(books);
-    };
-    QObject::connect(m_library.get(), &Library::scanFinished, m_libraryIndex.get(),
-                     [indexLibrary] { indexLibrary(); });
-    QTimer::singleShot(8000, m_libraryIndex.get(), indexLibrary);
 
     return true;
 }

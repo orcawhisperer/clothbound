@@ -2,12 +2,15 @@
 
 #include <QList>
 #include <QObject>
+#include <QPointer>
 #include <QSet>
 #include <QString>
 #include <QThreadPool>
 #include <QVariantList>
 #include <atomic>
 #include <memory>
+
+class Library;
 
 // The words of every book, searchable at once: an SQLite FTS5 index of each
 // chapter's text (as the reader sees it, so offsets jump to the right place),
@@ -34,6 +37,8 @@ public:
     };
 
     explicit LibraryIndex(const QString &path = {}, QObject *parent = nullptr);
+    // Follow a live library. Standalone indexes can still use update() directly.
+    explicit LibraryIndex(Library &library, const QString &path = {}, QObject *parent = nullptr);
     ~LibraryIndex() override;
 
     bool available() const { return m_available; }
@@ -73,6 +78,7 @@ private:
     void next();
 
     QString m_path;
+    QPointer<Library> m_library;
     QString m_connection;
     mutable bool m_available = false;
     bool m_indexing = false;

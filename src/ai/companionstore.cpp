@@ -1154,25 +1154,13 @@ int CompanionStore::pruneOrphanPictures(const QString &folder) {
 }
 
 bool CompanionStore::isTurnVisible(const Turn &turn, bool filterSpoiler, int readerChapter, qint64 readerPageEnd) {
-    if (!filterSpoiler || turn.chapter < 0)
-        return true;
-    if (turn.chapter > readerChapter)
-        return false;
-    if (turn.chapter == readerChapter && readerPageEnd > 0 && turn.offset > 0 && turn.offset > readerPageEnd)
-        return false;
-    return true;
-}
-
-QList<CompanionStore::Turn> CompanionStore::filterVisibleTurns(const QList<Turn> &turns, bool filterSpoiler,
-                                                               int readerChapter, qint64 readerPageEnd) {
     if (!filterSpoiler)
-        return turns;
-    QList<Turn> kept;
-    kept.reserve(turns.size());
-    for (const Turn &turn : turns)
-        if (isTurnVisible(turn, true, readerChapter, readerPageEnd))
-            kept.append(turn);
-    return kept;
+        return true;
+    // Whole-book, shelf and legacy turns have no safe reading position. They
+    // remain in the thread, but cannot be shown or sent in "Up to here".
+    if (turn.chapter < 0 || turn.chapter > readerChapter)
+        return false;
+    return turn.chapter < readerChapter || turn.offset <= readerPageEnd;
 }
 
 QVariantList CompanionStore::conversationToVariant(const QList<Turn> &turns, bool filterSpoiler, int readerChapter,

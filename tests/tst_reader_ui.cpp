@@ -1680,22 +1680,42 @@ void ClothboundTests::pdfPresetViewModes() {
         QCOMPARE(surfObj->property("current").toInt(), 0);
         QCOMPARE(surfObj->property("canPanY").toBool(), true);
 
+        // current changes before the standby images are ready. Probe the displayed
+        // page and the document point under a fixed spot on the left sheet.
+        const auto pageAtSpot = [&] {
+            QVariant hit;
+            QMetaObject::invokeMethod(surfObj.get(), "pageAt", Q_RETURN_ARG(QVariant, hit),
+                                      Q_ARG(QVariant, 320.0), Q_ARG(QVariant, 400.0));
+            return hit.toMap();
+        };
+        const auto displayedPage = [&] { return pageAtSpot().value("page", -1).toInt(); };
+        const auto documentPoint = [&] {
+            const QVariantMap hit = pageAtSpot();
+            return QPointF(hit.value("x").toDouble(), hit.value("y").toDouble());
+        };
+
         // Single press of next() turns from cover [0] -> spread [1, 2] -> spread [3, 4].
         QMetaObject::invokeMethod(surfObj.get(), "next");
-        QCoreApplication::processEvents();
         QCOMPARE(surfObj->property("current").toInt(), 1);
+        QTRY_COMPARE(displayedPage(), 1);
         QCOMPARE(surfObj->property("canPanY").toBool(), true);
+        const QPointF top = documentPoint();
+        QVERIFY(QMetaObject::invokeMethod(surfObj.get(), "scrollVertical", Q_ARG(QVariant, 1)));
+        const QPointF framed = documentPoint();
+        QVERIFY(framed.y() > top.y());
         QMetaObject::invokeMethod(surfObj.get(), "next");
-        QCoreApplication::processEvents();
         QCOMPARE(surfObj->property("current").toInt(), 3);
+        QTRY_COMPARE(displayedPage(), 3);
+        QCOMPARE(documentPoint(), framed);
 
         // Single press of prev() turns straight back [3, 4] -> [1, 2] -> [0].
         QMetaObject::invokeMethod(surfObj.get(), "prev");
-        QCoreApplication::processEvents();
         QCOMPARE(surfObj->property("current").toInt(), 1);
+        QTRY_COMPARE(displayedPage(), 1);
+        QCOMPARE(documentPoint(), framed);
         QMetaObject::invokeMethod(surfObj.get(), "prev");
-        QCoreApplication::processEvents();
         QCOMPARE(surfObj->property("current").toInt(), 0);
+        QTRY_COMPARE(displayedPage(), 0);
 
         // scrollVertical(1) scrolls vertically down the tall page without turning pages.
         QVariant scrolled;
@@ -1703,6 +1723,34 @@ void ClothboundTests::pdfPresetViewModes() {
                                   Q_RETURN_ARG(QVariant, scrolled), Q_ARG(QVariant, 1));
         QCOMPARE(scrolled.toBool(), true);
         QCOMPARE(surfObj->property("current").toInt(), 0);
+
+        // The taller cover can scroll farther. Clamp to the new spread's bottom,
+        // then Page Down must start the following spread at the top.
+        QVERIFY(QMetaObject::invokeMethod(surfObj.get(), "next"));
+        QTRY_COMPARE(displayedPage(), 1);
+        QCOMPARE(documentPoint(), framed);
+        QVERIFY(QMetaObject::invokeMethod(surfObj.get(), "pageStep", Q_ARG(QVariant, 1)));
+        QTRY_COMPARE(displayedPage(), 3);
+        QCOMPARE(documentPoint(), top);
+
+        // A cursor-anchored zoom on a single page offsets both axes. A direct
+        // turn keeps them, while an explicit jump still starts at the origin.
+        spreadStyle[QStringLiteral("layout")] = QStringLiteral("single");
+        QVERIFY(QMetaObject::invokeMethod(surfObj.get(), "open", Q_ARG(QVariant, reader.manifest()),
+                                          Q_ARG(QVariant, startPos), Q_ARG(QVariant, spreadStyle)));
+        QCoreApplication::processEvents();
+        QVERIFY(QMetaObject::invokeMethod(surfObj.get(), "zoomByFactorAt", Q_ARG(QVariant, 1.25),
+                                          Q_ARG(QVariant, 520.0), Q_ARG(QVariant, 310.0)));
+        QVERIFY(surfObj->property("canPanX").toBool());
+        const QPointF zoomed = documentPoint();
+        QVERIFY(QMetaObject::invokeMethod(surfObj.get(), "next"));
+        QTRY_COMPARE(displayedPage(), 1);
+        QCOMPARE(documentPoint(), zoomed);
+        const QVariantMap jump{{QStringLiteral("chapter"), 3}, {QStringLiteral("dir"), 1}};
+        QVERIFY(QMetaObject::invokeMethod(surfObj.get(), "goTo", Q_ARG(QVariant, jump)));
+        QTRY_COMPARE(displayedPage(), 3);
+        QVERIFY(documentPoint().x() < zoomed.x());
+        QVERIFY(documentPoint().y() < zoomed.y());
 
         // Switch back to original single-page PDF for remaining per-book checks.
         QVERIFY(reader.openBook(bookId));
@@ -2658,7 +2706,9 @@ Item {
 
     // 5. NoteEditor bounds long notes inside Flickable so buttons stay on-screen.
     {
+        marks.setBook(pdfId);
         const int hlId = marks.addHighlight(0, 0, 12, QStringLiteral("Short quote"), QStringLiteral("yellow"), QStringLiteral("P1"));
+        QVERIFY(hlId > 0);
         QString longNote;
         for (int i = 0; i < 60; ++i)
             longNote += QStringLiteral("Line %1 of a very long margin note that must scroll.\n").arg(i);
@@ -2670,9 +2720,10 @@ import QtQuick
 import "ui/reader"
 Item {
     width: 720; height: 520
-    property alias editor: ed
-    NoteEditor {
-        id: ed
+    property alias editorLoader: panels.noteEditor
+    ReaderPanels {
+        id: panels
+        anchors.fill: parent
         look: ({ dark: false, bg: "#fff", fg: "#111", muted: "#666", popover: "#fff", line: "#ddd", link: "#00f" })
     }
 }
@@ -2681,12 +2732,30 @@ Item {
         QVERIFY2(noteHostComp.status() == QQmlComponent::Ready, qPrintable(noteHostComp.errorString()));
         std::unique_ptr<QObject> hostObj(noteHostComp.create());
         QVERIFY(hostObj != nullptr);
-        QObject *ed = hostObj->property("editor").value<QObject *>();
-        QVERIFY(ed != nullptr);
-        QMetaObject::invokeMethod(ed, "show", Q_ARG(QVariant, hlId));
+        QObject *loader = hostObj->property("editorLoader").value<QObject *>();
+        QVERIFY(loader != nullptr);
+        QVERIFY(QMetaObject::invokeMethod(loader, "show", Q_ARG(QVariant, hlId)));
         QCoreApplication::processEvents();
+        auto *ed = qobject_cast<QQuickItem *>(loader->property("loaded").value<QObject *>());
+        QVERIFY(ed != nullptr);
+        QVERIFY(ed->property("open").toBool());
+        const QPointF center = ed->mapToItem(qobject_cast<QQuickItem *>(hostObj.get()), ed->boundingRect().center());
+        QVERIFY(qAbs(center.x() - 360) < 1 && qAbs(center.y() - 260) < 1);
         QVERIFY2(ed->property("height").toDouble() <= 472.5,
                  qPrintable(QString::number(ed->property("height").toDouble())));
+
+        // An update while the editor is open must preserve both the incoming
+        // note and the draft on screen. The keyboard shortcut also calls save().
+        marks.setNote(hlId, QStringLiteral("edited on another device"));
+        QVERIFY(QMetaObject::invokeMethod(ed, "save"));
+        QCOMPARE(marks.find(hlId).note, QStringLiteral("edited on another device"));
+        QVERIFY(ed->property("open").toBool());
+        QVERIFY(QMetaObject::invokeMethod(ed, "close"));
+        QVERIFY(QMetaObject::invokeMethod(ed, "show", Q_ARG(QVariant, hlId)));
+        marks.remove(hlId);
+        QVERIFY(QMetaObject::invokeMethod(ed, "save"));
+        QVERIFY(ed->property("open").toBool());
+        QVERIFY(ed->property("removed").toBool());
     }
 
     // 6. PdfSurface proportional Ctrl+Wheel zoom & Fit-to-Width canPan.

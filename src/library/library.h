@@ -161,7 +161,11 @@ public:
     QString bookSetting(int id, const QString &key) const;
     void setBookSetting(int id, const QString &key, const QString &value);
     void adjustHighlightCount(int bookId, int delta);
-    void refreshHighlightCounts();
+    // Controls can retain local ids after a deletion. Marks and sync must
+    // share one allocation floor so a delayed action cannot target a new mark.
+    void observeAnnotationId(int id) { m_lastAnnotationId = qMax(m_lastAnnotationId, id); }
+    int allocateAnnotationId(int restoreId = 0);
+    void notifyAnnotationsImported(int bookId);
     void setChapterLengths(int id, const QList<int> &lengths);
 
     // SyncBridge state accessors & atomic multi-field state application.
@@ -170,7 +174,7 @@ public:
     qint64 wantUpdatedAt(int id) const;
     bool applySyncedState(int bookId, double progress, const QString &position, qint64 openedAt, qint64 finishedAt,
                           qint64 wantAt, qint64 secondsRead, qint64 posUpdatedAt = 0, qint64 finUpdatedAt = 0,
-                          qint64 wntUpdatedAt = 0);
+                          qint64 wntUpdatedAt = 0, const QString &deviceSeconds = {});
 
     QSqlDatabase database() const { return QSqlDatabase::database(m_connection); }
 
@@ -181,8 +185,12 @@ public:
 
 signals:
     void booksChanged();
+    // Visible source files changed (imports, scans or hiding), independently
+    // of updates to reading state and metadata.
+    void bookFilesChanged();
     void bookChanged(int id);
     void bookUpdated(int id);
+    void annotationsImported(int bookId);
     void continueReadingChanged();
     void foldersChanged();
     void collectionsChanged();
@@ -265,6 +273,7 @@ private:
     QString m_connection;
     QString m_error;
     bool m_readOnly = false;
+    int m_lastAnnotationId = 0;
     QHash<int, BookRecord> m_books;
     QHash<QString, int> m_pathToId;
     QHash<int, QString> m_fingerprints;

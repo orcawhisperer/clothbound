@@ -76,23 +76,77 @@ bool atomicWriteBytes(const QString &targetPath, const QByteArray &payload, QStr
             *errorOut = QStringLiteral("Couldn't create directory %1.").arg(fi.absolutePath());
         return false;
     }
-    const QString absPath = fi.absoluteFilePath();
-    QSaveFile saveFile(absPath);
-    if (saveFile.open(QIODevice::WriteOnly)) {
-        if (saveFile.write(payload) == payload.size() && saveFile.commit())
-            return true;
-        saveFile.cancelWriting();
-    }
-    // Single-file portal / FUSE mounts may disallow sibling temp files: fall back to direct truncate write.
-    QFile direct(absPath);
-    if (!direct.open(QIODevice::WriteOnly | QIODevice::Truncate) || direct.write(payload) != payload.size() ||
-        !direct.flush()) {
+    // Never truncate a recoverable backup if writing or renaming its replacement fails.
+    QSaveFile file(fi.absoluteFilePath());
+    if (!file.open(QIODevice::WriteOnly) || file.write(payload) != payload.size() || !file.commit()) {
         if (errorOut)
-            *errorOut = direct.errorString();
+            *errorOut = file.errorString();
         return false;
     }
-    direct.close();
     return true;
+}
+
+// toObject()/toArray() silently turn invalid input into empty collections.
+// Only merge fields we can read without discarding a user's data.
+QString invalidSyncField(const QJsonObject &doc, const QString &fingerprint) {
+    if (doc["schema"].toInt(-1) != kSyncJsonSchemaVersion)
+        return QStringLiteral("schema");
+    if (doc["fingerprint"].toString() != fingerprint)
+        return QStringLiteral("fingerprint");
+    if (!doc["marks"].isArray())
+        return QStringLiteral("marks");
+    QSet<QString> seen;
+    for (const auto &value : doc["marks"].toArray()) {
+        const auto mark = value.toObject();
+        const QString uuid = mark["uuid"].toString().trimmed();
+        const QString kind = mark["kind"].toString();
+        const qint64 start = mark["start"].toInteger(-1);
+        if (uuid.isEmpty() || seen.contains(uuid) ||
+            (kind != QLatin1String("bookmark") && kind != QLatin1String("highlight")) ||
+            mark["chapter"].toInt(-1) < 0 || start < 0 || mark["end"].toInteger(-1) < start ||
+            mark["updatedAt"].toInteger(-1) < 0 || (mark.contains("createdAt") && mark["createdAt"].toInteger(-1) < 0))
+            return QStringLiteral("marks");
+        for (const char *key : {"text", "note", "color", "label", "prefix", "suffix"})
+            if (mark.contains(key) && !mark[key].isString())
+                return QStringLiteral("marks.%1").arg(QLatin1String(key));
+        seen.insert(uuid);
+    }
+    auto validCounters = [](const QJsonValue &value, qint64 minimum) {
+        if (!value.isObject())
+            return false;
+        const auto counters = value.toObject();
+        for (auto it = counters.begin(); it != counters.end(); ++it)
+            if (it.key().trimmed().isEmpty() || it.value().toInteger(-1) < minimum)
+                return false;
+        return true;
+    };
+    if (!validCounters(doc["tombstones"], 1))
+        return QStringLiteral("tombstones");
+    const auto reading = doc["reading"].toObject();
+    const double progress = reading["progress"].toDouble(-1);
+    if (progress < 0 || progress > 1 || !reading["position"].isString() ||
+        !validCounters(reading["secondsByDevice"], 0))
+        return QStringLiteral("reading");
+    for (const char *key : {"positionUpdatedAt", "openedAt", "finishedAt", "finishedUpdatedAt",
+                            "wantAt", "wantUpdatedAt", "secondsRead"})
+        if (reading.contains(key) && reading[key].toInteger(-1) < 0)
+            return QStringLiteral("reading.%1").arg(QLatin1String(key));
+    if (!doc["collections"].isArray())
+        return QStringLiteral("collections");
+    for (const auto &value : doc["collections"].toArray())
+        if (value.toString().trimmed().isEmpty())
+            return QStringLiteral("collections");
+    if (doc.contains("overrides")) {
+        const auto overrides = doc["overrides"].toObject();
+        if (overrides["updatedAt"].toInteger(-1) < 0 ||
+            (overrides.contains("seriesIndex") && !overrides["seriesIndex"].isNull() &&
+             overrides["seriesIndex"].toDouble(-1) < 0))
+            return QStringLiteral("overrides");
+        for (const char *key : {"title", "author", "series"})
+            if (overrides.contains(key) && !overrides[key].isNull() && !overrides[key].isString())
+                return QStringLiteral("overrides.%1").arg(QLatin1String(key));
+    }
+    return {};
 }
 
 QHash<QString, qint64> parseSecondsByDevice(const QString &jsonText) {
@@ -207,20 +261,22 @@ SyncMark syncMarkFromJson(const QJsonObject &obj) {
     return m;
 }
 
-QHash<QString, SyncMark> loadLocalMarksByUuid(QSqlDatabase &db, int bookId, const QString &fingerprint) {
+QHash<QString, SyncMark> loadLocalMarksByUuid(QSqlDatabase &db, int bookId, const QString &fingerprint,
+                                               QString &error) {
     QHash<QString, SyncMark> out;
-    if (!db.isOpen() || bookId <= 0)
-        return out;
     bool hasUuid = false;
-    LibrarySchema::hasColumn(db, QStringLiteral("annotations"), QStringLiteral("uuid"), &hasUuid);
+    if (!LibrarySchema::hasColumn(db, QStringLiteral("annotations"), QStringLiteral("uuid"), &hasUuid, &error))
+        return out;
     QSqlQuery q(db);
     q.prepare(QStringLiteral(
                   "SELECT id, %1, kind, chapter, start, finish, text, note, color, label, prefix, suffix, "
                   "created_at, updated_at FROM annotations WHERE book_id = ? ORDER BY id ASC")
                   .arg(hasUuid ? QStringLiteral("uuid") : QStringLiteral("''")));
     q.addBindValue(bookId);
-    if (!q.exec())
+    if (!q.exec()) {
+        error = q.lastError().text();
         return out;
+    }
     while (q.next()) {
         SyncMark m;
         const int id = q.value(0).toInt();
@@ -246,15 +302,57 @@ QHash<QString, SyncMark> loadLocalMarksByUuid(QSqlDatabase &db, int bookId, cons
                 fix.prepare(QStringLiteral("UPDATE annotations SET uuid = ? WHERE id = ?"));
                 fix.addBindValue(m.uuid);
                 fix.addBindValue(id);
-                fix.exec();
+                if (!fix.exec() || fix.numRowsAffected() != 1) {
+                    error = fix.lastError().isValid() ? fix.lastError().text() : QStringLiteral("Missing annotation");
+                    return {};
+                }
             }
+        }
+        if (out.contains(m.uuid)) {
+            error = QStringLiteral("Duplicate annotation UUID");
+            return {};
         }
         out.insert(m.uuid, std::move(m));
     }
+    if (q.lastError().isValid())
+        error = q.lastError().text();
     return out;
 }
 
 QVariant nonNullText(const QString &s) { return s.isNull() ? QStringLiteral("") : s; }
+
+bool insertSyncMark(Library *library, int bookId, const SyncMark &mark, QString &error) {
+    const int id = library->allocateAnnotationId();
+    if (id <= 0) {
+        error = QStringLiteral("Could not allocate annotation id");
+        return false;
+    }
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    QSqlQuery ins(library->database());
+    ins.prepare(QStringLiteral(
+        "INSERT INTO annotations (id, book_id, kind, chapter, start, finish, text, note, color, label, "
+        "prefix, suffix, created_at, updated_at, uuid) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"));
+    ins.addBindValue(id);
+    ins.addBindValue(bookId);
+    ins.addBindValue(nonNullText(mark.kind));
+    ins.addBindValue(mark.chapter);
+    ins.addBindValue(mark.start);
+    ins.addBindValue(mark.end);
+    ins.addBindValue(nonNullText(mark.text));
+    ins.addBindValue(nonNullText(mark.note));
+    ins.addBindValue(nonNullText(mark.color));
+    ins.addBindValue(nonNullText(mark.label));
+    ins.addBindValue(nonNullText(mark.prefix));
+    ins.addBindValue(nonNullText(mark.suffix));
+    ins.addBindValue(mark.createdAt > 0 ? mark.createdAt : now);
+    ins.addBindValue(mark.updatedAt > 0 ? mark.updatedAt : now);
+    ins.addBindValue(nonNullText(mark.uuid));
+    if (!ins.exec() || ins.numRowsAffected() != 1) {
+        error = ins.lastError().text();
+        return false;
+    }
+    return true;
+}
 
 bool pickRemoteMark(const SyncMark &local, const SyncMark &remote) {
     if (remote.updatedAt != local.updatedAt)
@@ -1072,8 +1170,71 @@ void SyncBridge::flushAutoSync() {
         return;
     const QSet<int> ids = m_pendingAutoSyncIds;
     m_pendingAutoSyncIds.clear();
+    QStringList errors;
     for (int id : ids)
-        syncBook(id);
+        if (!syncBook(id) && !m_lastError.isEmpty())
+            errors.append(m_lastError);
+    if (!errors.isEmpty()) {
+        m_lastError = errors.join(QLatin1Char('\n'));
+        m_lastSummary = m_lastError;
+        emit changed();
+    }
+}
+
+bool SyncBridge::fail(const QString &path, const QString &reason) {
+    if (!m_lastError.isEmpty())
+        m_lastError += QLatin1Char('\n');
+    QString source = path;
+    const QFileInfo info(path);
+    if (m_library && info.suffix() == QLatin1String("json")) {
+        const auto ids = m_library->bookIdsForFingerprint(info.completeBaseName());
+        if (!ids.isEmpty())
+            source = QStringLiteral("%1 (%2)").arg(m_library->record(ids.first()).title, path);
+    }
+    m_lastError += QStringLiteral("%1: %2").arg(source, reason.isEmpty() ? QStringLiteral("Sync failed") : reason);
+    return false;
+}
+
+bool SyncBridge::readBackup(const QString &path, QByteArray &bytes) {
+    if (!QFileInfo(path).isFile())
+        return fail(path, QStringLiteral("Expected a regular sync file"));
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return fail(path, file.errorString());
+    bytes = file.readAll();
+    if (file.error() != QFileDevice::NoError)
+        return fail(path, file.errorString());
+    return true;
+}
+
+bool SyncBridge::readKoreaderTable(const QString &path, QVariantMap &table) {
+    QByteArray bytes;
+    if (!readBackup(path, bytes))
+        return false;
+    QString parseError;
+    if (!parseLuaTableLiteral(QString::fromUtf8(bytes), &table, &parseError))
+        return fail(path, parseError);
+    return true;
+}
+
+bool SyncBridge::readSyncDocument(const QString &path, const QString &fingerprint, QJsonObject &doc, bool allowMissing) {
+    const QFileInfo info(path);
+    if (allowMissing && !info.exists() && !info.isSymLink())
+        return true;
+    QByteArray bytes;
+    if (!readBackup(path, bytes))
+        return false;
+    QJsonParseError error;
+    const QJsonDocument parsed = QJsonDocument::fromJson(bytes, &error);
+    if (error.error != QJsonParseError::NoError)
+        return fail(path, error.errorString());
+    if (!parsed.isObject())
+        return fail(path, QStringLiteral("Expected a JSON object"));
+    doc = parsed.object();
+    const QString field = invalidSyncField(doc, fingerprint);
+    if (!field.isEmpty())
+        return fail(path, QStringLiteral("Invalid or unsupported sync field '%1'").arg(field));
+    return true;
 }
 
 bool SyncBridge::exportBookToFolder(int bookId, const QString &syncFolder, bool *wroteMarkdown, bool *wroteKoreader) {
@@ -1096,11 +1257,8 @@ bool SyncBridge::exportBookToFolder(int bookId, const QString &syncFolder, bool 
 
     const QString jsonPath = QDir(syncFolder).filePath(QStringLiteral("books/%1.json").arg(fp));
     QJsonObject remoteDoc;
-    {
-        QFile existing(jsonPath);
-        if (existing.open(QIODevice::ReadOnly))
-            remoteDoc = QJsonDocument::fromJson(existing.readAll()).object();
-    }
+    if (!readSyncDocument(jsonPath, fp, remoteDoc, true))
+        return false;
 
     QSqlDatabase db = m_library->database();
     const QJsonObject remoteReading = remoteDoc.value(QStringLiteral("reading")).toObject();
@@ -1163,8 +1321,10 @@ bool SyncBridge::exportBookToFolder(int bookId, const QString &syncFolder, bool 
     if (!m_library->isReadOnly() && !localDevSecs.isEmpty()) {
         const QString serializedLocal =
             QString::fromUtf8(QJsonDocument(serializeSecondsByDevice(localDevSecs)).toJson(QJsonDocument::Compact));
-        if (m_library->bookSetting(bookId, QStringLiteral("sync_device_seconds")) != serializedLocal)
-            m_library->setBookSetting(bookId, QStringLiteral("sync_device_seconds"), serializedLocal);
+        QString error;
+        if (m_library->bookSetting(bookId, QStringLiteral("sync_device_seconds")) != serializedLocal &&
+            !LibrarySchema::writeBookSetting(db, bookId, QStringLiteral("sync_device_seconds"), serializedLocal, &error))
+            return fail(jsonPath, error);
     }
 
     // 3. Collections set-union (case-insensitive deduplication).
@@ -1208,8 +1368,11 @@ bool SyncBridge::exportBookToFolder(int bookId, const QString &syncFolder, bool 
     }
 
     // 5. UUID-keyed marks + deletion tombstones merge.
-    const QHash<QString, SyncMark> localMarks = loadLocalMarksByUuid(db, bookId, fp);
-    const QHash<QString, qint64> localTombs = LibrarySchema::loadAnnotationTombstones(db, fp);
+    QString error;
+    const auto localMarks = loadLocalMarksByUuid(db, bookId, fp, error);
+    const auto localTombs = LibrarySchema::loadAnnotationTombstones(db, fp, &error);
+    if (!error.isEmpty())
+        return fail(jsonPath, error);
 
     QHash<QString, SyncMark> remoteMarks;
     for (const QJsonValue &v : remoteDoc.value(QStringLiteral("marks")).toArray()) {
@@ -1302,10 +1465,8 @@ bool SyncBridge::exportBookToFolder(int bookId, const QString &syncFolder, bool 
         doc.insert(QStringLiteral("overrides"), outOvObj);
 
     QString writeErr;
-    if (!atomicWriteBytes(jsonPath, QJsonDocument(doc).toJson(QJsonDocument::Indented), &writeErr)) {
-        m_lastError = writeErr;
-        return false;
-    }
+    if (!atomicWriteBytes(jsonPath, QJsonDocument(doc).toJson(QJsonDocument::Indented), &writeErr))
+        return fail(jsonPath, writeErr);
 
     // 6. Optional Markdown notes mirror under `<syncFolder>/notes/<Title>.md`.
     if (m_mirrorMarkdown && !outMarks.isEmpty()) {
@@ -1351,19 +1512,14 @@ bool SyncBridge::exportBookToFolder(int bookId, const QString &syncFolder, bool 
 bool SyncBridge::importJsonForBook(int bookId, const QString &fingerprint, const QString &jsonPath,
                                    ImportCounts &counts) {
     if (!m_library || m_library->isReadOnly() || bookId <= 0)
+        return fail(jsonPath, tr("Library is not writable."));
+    QJsonObject doc;
+    if (!readSyncDocument(jsonPath, fingerprint, doc, false))
         return false;
-    QFile f(jsonPath);
-    if (!f.open(QIODevice::ReadOnly))
-        return false;
-    QJsonParseError pe{};
-    const QJsonDocument parsed = QJsonDocument::fromJson(f.readAll(), &pe);
-    if (pe.error != QJsonParseError::NoError || !parsed.isObject())
-        return false;
-    const QJsonObject doc = parsed.object();
 
     const BookRecord rec = m_library->record(bookId);
     if (rec.id <= 0)
-        return false;
+        return fail(jsonPath, tr("Library is not available."));
 
     const QJsonObject reading = doc.value(QStringLiteral("reading")).toObject();
 
@@ -1427,19 +1583,20 @@ bool SyncBridge::importJsonForBook(int bookId, const QString &fingerprint, const
     const QHash<QString, qint64> mergedDevSecs = mergeDeviceSeconds(localDevSecs, remoteDevSecs, &mergedTotalSecs);
     mergedTotalSecs = qMax(mergedTotalSecs, rec.secondsRead);
 
-    const bool readingChanged = (nextProgress != rec.progress) || (nextPosition != rec.position) ||
-                                (nextOpenedAt != rec.openedAt) || (nextFinAt != rec.finishedAt) ||
-                                (nextWantAt != rec.wantAt) || (mergedTotalSecs != rec.secondsRead) ||
-                                (nextPosTs != localPosTs);
-    if (readingChanged) {
-        m_library->applySyncedState(bookId, nextProgress, nextPosition, nextOpenedAt, nextFinAt, nextWantAt,
-                                    mergedTotalSecs, nextPosTs, nextFinTs, nextWantTs);
-    }
-    if (!mergedDevSecs.isEmpty()) {
-        m_library->setBookSetting(
-            bookId, QStringLiteral("sync_device_seconds"),
-            QString::fromUtf8(QJsonDocument(serializeSecondsByDevice(mergedDevSecs)).toJson(QJsonDocument::Compact)));
-    }
+    // Commit the device breakdown with its total, or a retry can count it twice.
+    QString deviceSeconds;
+    if (!mergedDevSecs.isEmpty())
+        deviceSeconds = QString::fromUtf8(QJsonDocument(serializeSecondsByDevice(mergedDevSecs)).toJson(QJsonDocument::Compact));
+    const bool readingChanged = nextProgress != rec.progress || nextPosition != rec.position ||
+                                nextOpenedAt != rec.openedAt || nextFinAt != rec.finishedAt ||
+                                nextWantAt != rec.wantAt || mergedTotalSecs != rec.secondsRead ||
+                                nextPosTs != localPosTs || nextFinTs != localFinTs || nextWantTs != localWantTs ||
+                                (!deviceSeconds.isEmpty() &&
+                                 deviceSeconds != m_library->bookSetting(bookId, QStringLiteral("sync_device_seconds")));
+    if (readingChanged &&
+        !m_library->applySyncedState(bookId, nextProgress, nextPosition, nextOpenedAt, nextFinAt, nextWantAt,
+                                     mergedTotalSecs, nextPosTs, nextFinTs, nextWantTs, deviceSeconds))
+        return fail(jsonPath, m_library->errorString());
 
     // 3. Collections set-union.
     for (const QJsonValue &v : doc.value(QStringLiteral("collections")).toArray()) {
@@ -1447,8 +1604,8 @@ bool SyncBridge::importJsonForBook(int bookId, const QString &fingerprint, const
         if (colName.isEmpty())
             continue;
         const int colId = m_library->createCollection(colName);
-        if (colId > 0)
-            m_library->addToCollection(bookId, colId);
+        if (colId <= 0 || !m_library->addToCollection(bookId, colId))
+            return fail(jsonPath, m_library->errorString());
     }
 
     // 4. Metadata overrides LWW by updatedAt.
@@ -1482,122 +1639,99 @@ bool SyncBridge::importJsonForBook(int bookId, const QString &fingerprint, const
                     remoteOv.seriesIndex = idx;
                 }
             }
-            if (!remoteOv.isEmpty())
-                m_library->applySyncedMetadataOverride(bookId, remoteOv);
+            if (!remoteOv.isEmpty() && !m_library->applySyncedMetadataOverride(bookId, remoteOv))
+                return fail(jsonPath, m_library->errorString());
         }
     }
 
     // 5. UUID-keyed marks + deletion tombstones merge into local SQLite.
     QSqlDatabase db = m_library->database();
-    if (db.isOpen()) {
-        const QHash<QString, SyncMark> localMarks = loadLocalMarksByUuid(db, bookId, fingerprint);
-        const QHash<QString, qint64> localTombs = LibrarySchema::loadAnnotationTombstones(db, fingerprint);
+    LibrarySavepoint sp(db, "sync_import_marks");
+    if (!sp.isActive())
+        return fail(jsonPath, db.lastError().text());
+    QString error;
+    const auto localMarks = loadLocalMarksByUuid(db, bookId, fingerprint, error);
+    const auto localTombs = LibrarySchema::loadAnnotationTombstones(db, fingerprint, &error);
+    if (!error.isEmpty())
+        return fail(jsonPath, error);
 
-        QHash<QString, SyncMark> remoteMarks;
-        for (const QJsonValue &v : doc.value(QStringLiteral("marks")).toArray()) {
-            const SyncMark rm = syncMarkFromJson(v.toObject());
-            if (!rm.uuid.isEmpty())
-                remoteMarks.insert(rm.uuid, rm);
-        }
-        QHash<QString, qint64> allTombs = localTombs;
-        const QJsonObject remoteTombsObj = doc.value(QStringLiteral("tombstones")).toObject();
-        for (auto it = remoteTombsObj.constBegin(); it != remoteTombsObj.constEnd(); ++it) {
-            const qint64 ts = it.value().toVariant().toLongLong();
-            if (!it.key().isEmpty() && ts > 0)
-                allTombs.insert(it.key(), qMax(allTombs.value(it.key(), 0), ts));
-        }
+    QHash<QString, SyncMark> remoteMarks;
+    for (const QJsonValue &v : doc.value(QStringLiteral("marks")).toArray()) {
+        const SyncMark rm = syncMarkFromJson(v.toObject());
+        if (!rm.uuid.isEmpty())
+            remoteMarks.insert(rm.uuid, rm);
+    }
+    QHash<QString, qint64> allTombs = localTombs;
+    const QJsonObject remoteTombsObj = doc.value(QStringLiteral("tombstones")).toObject();
+    for (auto it = remoteTombsObj.constBegin(); it != remoteTombsObj.constEnd(); ++it) {
+        const qint64 ts = it.value().toVariant().toLongLong();
+        if (!it.key().isEmpty() && ts > 0)
+            allTombs.insert(it.key(), qMax(allTombs.value(it.key(), 0), ts));
+    }
 
-        LibrarySavepoint sp(db, "sync_import_marks");
-        bool marksTouched = false;
-        if (sp.isActive()) {
-            // Apply deletion tombstones first (dominates any mark with updatedAt <= deletedAt).
-            for (auto it = allTombs.cbegin(); it != allTombs.cend(); ++it) {
-                const QString &uuid = it.key();
-                const qint64 tombTs = it.value();
-                const bool hasL = localMarks.contains(uuid);
-                const bool hasR = remoteMarks.contains(uuid);
-                const qint64 maxLiveTs = qMax(hasL ? localMarks.value(uuid).updatedAt : 0,
-                                              hasR ? remoteMarks.value(uuid).updatedAt : 0);
-                if (tombTs >= maxLiveTs) {
-                    LibrarySchema::recordAnnotationTombstone(db, fingerprint, uuid, tombTs);
-                    if (hasL) {
-                        QSqlQuery del(db);
-                        del.prepare(QStringLiteral("DELETE FROM annotations WHERE book_id = ? AND uuid = ?"));
-                        del.addBindValue(bookId);
-                        del.addBindValue(uuid);
-                        if (del.exec() && del.numRowsAffected() > 0) {
-                            ++counts.marksDeleted;
-                            marksTouched = true;
-                        }
-                    }
-                }
-            }
-
-            // Insert or LWW-update surviving remote marks.
-            for (auto it = remoteMarks.cbegin(); it != remoteMarks.cend(); ++it) {
-                const SyncMark &rm = it.value();
-                const qint64 tombTs = allTombs.value(rm.uuid, 0);
-                if (tombTs > 0 && tombTs >= rm.updatedAt)
-                    continue;
-
-                if (!localMarks.contains(rm.uuid)) {
-                    QSqlQuery ins(db);
-                    ins.prepare(QStringLiteral(
-                        "INSERT INTO annotations (book_id, kind, chapter, start, finish, text, note, color, label, "
-                        "prefix, suffix, created_at, updated_at, uuid) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"));
-                    ins.addBindValue(bookId);
-                    ins.addBindValue(nonNullText(rm.kind));
-                    ins.addBindValue(rm.chapter);
-                    ins.addBindValue(rm.start);
-                    ins.addBindValue(rm.end);
-                    ins.addBindValue(nonNullText(rm.text));
-                    ins.addBindValue(nonNullText(rm.note));
-                    ins.addBindValue(nonNullText(rm.color));
-                    ins.addBindValue(nonNullText(rm.label));
-                    ins.addBindValue(nonNullText(rm.prefix));
-                    ins.addBindValue(nonNullText(rm.suffix));
-                    ins.addBindValue(rm.createdAt > 0 ? rm.createdAt : QDateTime::currentSecsSinceEpoch());
-                    ins.addBindValue(rm.updatedAt > 0 ? rm.updatedAt : QDateTime::currentSecsSinceEpoch());
-                    ins.addBindValue(nonNullText(rm.uuid));
-                    if (ins.exec()) {
-                        LibrarySchema::removeAnnotationTombstone(db, fingerprint, rm.uuid);
-                        ++counts.marksAdded;
-                        marksTouched = true;
-                    }
-                } else if (pickRemoteMark(localMarks.value(rm.uuid), rm)) {
-                    QSqlQuery upd(db);
-                    upd.prepare(QStringLiteral(
-                        "UPDATE annotations SET kind = ?, chapter = ?, start = ?, finish = ?, text = ?, note = ?, "
-                        "color = ?, label = ?, prefix = ?, suffix = ?, updated_at = ? "
-                        "WHERE book_id = ? AND uuid = ?"));
-                    upd.addBindValue(nonNullText(rm.kind));
-                    upd.addBindValue(rm.chapter);
-                    upd.addBindValue(rm.start);
-                    upd.addBindValue(rm.end);
-                    upd.addBindValue(nonNullText(rm.text));
-                    upd.addBindValue(nonNullText(rm.note));
-                    upd.addBindValue(nonNullText(rm.color));
-                    upd.addBindValue(nonNullText(rm.label));
-                    upd.addBindValue(nonNullText(rm.prefix));
-                    upd.addBindValue(nonNullText(rm.suffix));
-                    upd.addBindValue(rm.updatedAt);
-                    upd.addBindValue(bookId);
-                    upd.addBindValue(nonNullText(rm.uuid));
-                    if (upd.exec()) {
-                        LibrarySchema::removeAnnotationTombstone(db, fingerprint, rm.uuid);
-                        ++counts.marksUpdated;
-                        marksTouched = true;
-                    }
-                }
-            }
-            sp.commit();
-        }
-        if (marksTouched) {
-            m_library->refreshHighlightCounts();
-            m_library->invalidatePaletteMarks();
+    // Publish only committed changes. Any failed statement rolls back both
+    // the deletions and their replacements, and leaves the source file intact.
+    int deleted = 0, added = 0, updated = 0;
+    for (auto it = allTombs.cbegin(); it != allTombs.cend(); ++it) {
+        const QString &uuid = it.key();
+        const qint64 tombTs = it.value();
+        if (tombTs < qMax(localMarks.value(uuid).updatedAt, remoteMarks.value(uuid).updatedAt))
+            continue;
+        if (tombTs > localTombs.value(uuid) &&
+            !LibrarySchema::recordAnnotationTombstone(db, fingerprint, uuid, tombTs, &error))
+            return fail(jsonPath, error);
+        if (localMarks.contains(uuid)) {
+            QSqlQuery del(db);
+            del.prepare(QStringLiteral("DELETE FROM annotations WHERE book_id = ? AND uuid = ?"));
+            del.addBindValue(bookId);
+            del.addBindValue(uuid);
+            if (!del.exec() || del.numRowsAffected() != 1)
+                return fail(jsonPath, del.lastError().text());
+            ++deleted;
         }
     }
+
+    for (const SyncMark &rm : std::as_const(remoteMarks)) {
+        const qint64 tombTs = allTombs.value(rm.uuid);
+        if (tombTs > 0 && tombTs >= rm.updatedAt)
+            continue;
+        if (!localMarks.contains(rm.uuid)) {
+            if (!insertSyncMark(m_library, bookId, rm, error))
+                return fail(jsonPath, error);
+            ++added;
+        } else if (pickRemoteMark(localMarks.value(rm.uuid), rm)) {
+            QSqlQuery upd(db);
+            upd.prepare(QStringLiteral(
+                "UPDATE annotations SET kind = ?, chapter = ?, start = ?, finish = ?, text = ?, note = ?, "
+                "color = ?, label = ?, prefix = ?, suffix = ?, updated_at = ? WHERE book_id = ? AND uuid = ?"));
+            upd.addBindValue(nonNullText(rm.kind));
+            upd.addBindValue(rm.chapter);
+            upd.addBindValue(rm.start);
+            upd.addBindValue(rm.end);
+            upd.addBindValue(nonNullText(rm.text));
+            upd.addBindValue(nonNullText(rm.note));
+            upd.addBindValue(nonNullText(rm.color));
+            upd.addBindValue(nonNullText(rm.label));
+            upd.addBindValue(nonNullText(rm.prefix));
+            upd.addBindValue(nonNullText(rm.suffix));
+            upd.addBindValue(rm.updatedAt);
+            upd.addBindValue(bookId);
+            upd.addBindValue(nonNullText(rm.uuid));
+            if (!upd.exec() || upd.numRowsAffected() != 1)
+                return fail(jsonPath, upd.lastError().text());
+            ++updated;
+        }
+        if (localTombs.contains(rm.uuid) &&
+            !LibrarySchema::removeAnnotationTombstone(db, fingerprint, rm.uuid, &error))
+            return fail(jsonPath, error);
+    }
+    if (!sp.commit())
+        return fail(jsonPath, db.lastError().text());
+    counts.marksDeleted += deleted;
+    counts.marksAdded += added;
+    counts.marksUpdated += updated;
+    if (deleted || added || updated)
+        m_library->notifyAnnotationsImported(bookId);
 
     ++counts.imported;
     return true;
@@ -1612,14 +1746,10 @@ bool SyncBridge::importKoreaderForBook(int bookId, const QString &fingerprint, I
 
     const QString sdrPath = koreaderMetadataPathFor(rec.path);
     const QFileInfo sdrInfo(sdrPath);
-    if (!sdrInfo.exists() || !sdrInfo.isFile())
-        return false;
-
-    QFile f(sdrPath);
-    if (!f.open(QIODevice::ReadOnly))
-        return false;
+    if (!sdrInfo.exists() && !sdrInfo.isSymLink())
+        return true;
     QVariantMap table;
-    if (!parseLuaTableLiteral(QString::fromUtf8(f.readAll()), &table))
+    if (!readKoreaderTable(sdrPath, table))
         return false;
 
     const qint64 sdrMtime = sdrInfo.lastModified().toSecsSinceEpoch();
@@ -1678,10 +1808,10 @@ bool SyncBridge::importKoreaderForBook(int bookId, const QString &fingerprint, I
         stateChanged = true;
     }
 
-    if (stateChanged) {
-        m_library->applySyncedState(bookId, nextProgress, nextPosition, nextOpenedAt, nextFinAt, rec.wantAt,
-                                    rec.secondsRead, nextPosTs, nextFinAt > rec.finishedAt ? nextFinAt : 0, 0);
-    }
+    if (stateChanged &&
+        !m_library->applySyncedState(bookId, nextProgress, nextPosition, nextOpenedAt, nextFinAt, rec.wantAt,
+                                     rec.secondsRead, nextPosTs, nextFinAt > rec.finishedAt ? nextFinAt : 0, 0))
+        return fail(sdrPath, m_library->errorString());
 
     // 2. Import KOReader highlights (modern `annotations` array + legacy `highlight` page table),
     //    anchored via Marks::locateQuote() against the book's actual chapter/page text.
@@ -1745,8 +1875,11 @@ bool SyncBridge::importKoreaderForBook(int bookId, const QString &fingerprint, I
 
     if (!krHighlights.isEmpty()) {
         QSqlDatabase db = m_library->database();
-        const QHash<QString, SyncMark> existingByUuid = loadLocalMarksByUuid(db, bookId, fingerprint);
-        const QHash<QString, qint64> tombstones = LibrarySchema::loadAnnotationTombstones(db, fingerprint);
+        QString error;
+        const auto existingByUuid = loadLocalMarksByUuid(db, bookId, fingerprint, error);
+        const auto tombstones = LibrarySchema::loadAnnotationTombstones(db, fingerprint, &error);
+        if (!error.isEmpty())
+            return fail(sdrPath, error);
         QSet<QString> existingQuotes;
         for (auto it = existingByUuid.cbegin(); it != existingByUuid.cend(); ++it)
             existingQuotes.insert(it.value().text.simplified());
@@ -1783,8 +1916,10 @@ bool SyncBridge::importKoreaderForBook(int bookId, const QString &fingerprint, I
         };
 
         LibrarySavepoint sp(db, "sync_koreader_marks");
-        bool addedAny = false;
-        if (sp.isActive()) {
+        if (!sp.isActive())
+            return fail(sdrPath, db.lastError().text());
+        int added = 0;
+        {
             static const QRegularExpression docFragRe(QStringLiteral(R"(DocFragment\[(\d+)\])"));
             for (const KrHighlight &h : std::as_const(krHighlights)) {
                 const QString simplifiedQuote = h.text.simplified();
@@ -1861,43 +1996,27 @@ bool SyncBridge::importKoreaderForBook(int bookId, const QString &fingerprint, I
                         label = LibraryReadStore::epubChapterTitle(*epub, matchedCh);
                 }
 
-                QSqlQuery ins(db);
-                ins.prepare(QStringLiteral(
-                    "INSERT INTO annotations (book_id, kind, chapter, start, finish, text, note, color, label, "
-                    "prefix, suffix, created_at, updated_at, uuid) "
-                    "VALUES (?, 'highlight', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"));
-                ins.addBindValue(bookId);
-                ins.addBindValue(matchedCh);
-                ins.addBindValue(span.first);
-                ins.addBindValue(span.second);
-                ins.addBindValue(nonNullText(simplifiedQuote));
-                ins.addBindValue(nonNullText(h.note));
-                ins.addBindValue(nonNullText(h.color));
-                ins.addBindValue(nonNullText(label));
-                ins.addBindValue(nonNullText(prefix));
-                ins.addBindValue(nonNullText(suffix));
                 const qint64 ts = h.createdAt > 0 ? h.createdAt : QDateTime::currentSecsSinceEpoch();
-                ins.addBindValue(ts);
-                ins.addBindValue(ts);
-                ins.addBindValue(nonNullText(uuid));
-                if (ins.exec()) {
-                    existingQuotes.insert(simplifiedQuote);
-                    ++counts.marksAdded;
-                    addedAny = true;
-                }
+                const SyncMark mark{uuid, QStringLiteral("highlight"), matchedCh, span.first, span.second,
+                                    simplifiedQuote, h.note, h.color, label, prefix, suffix, ts, ts};
+                if (!insertSyncMark(m_library, bookId, mark, error))
+                    return fail(sdrPath, error);
+                existingQuotes.insert(simplifiedQuote);
+                ++added;
             }
-            sp.commit();
         }
-        if (addedAny) {
-            m_library->refreshHighlightCounts();
-            m_library->invalidatePaletteMarks();
+        if (!sp.commit())
+            return fail(sdrPath, db.lastError().text());
+        if (added) {
+            counts.marksAdded += added;
+            m_library->notifyAnnotationsImported(bookId);
+            stateChanged = true;
         }
-        stateChanged = stateChanged || addedAny;
     }
 
     if (stateChanged)
         ++counts.koreaderImported;
-    return stateChanged;
+    return true;
 }
 
 bool SyncBridge::exportKoreaderForBook(int bookId) {
@@ -1912,13 +2031,9 @@ bool SyncBridge::exportKoreaderForBook(int bookId) {
         return false;
 
     QVariantMap table;
-    if (QFileInfo::exists(sdrPath)) {
-        QFile existing(sdrPath);
-        if (!existing.open(QIODevice::ReadOnly))
-            return false;
-        if (!parseLuaTableLiteral(QString::fromUtf8(existing.readAll()), &table))
-            return false;
-    }
+    const QFileInfo info(sdrPath);
+    if ((info.exists() || info.isSymLink()) && !readKoreaderTable(sdrPath, table))
+        return false;
 
     table.insert(QStringLiteral("percent_finished"), std::clamp(rec.progress, 0.0, 1.0));
     if (rec.format.compare(QLatin1String("pdf"), Qt::CaseInsensitive) == 0) {
@@ -1944,12 +2059,16 @@ bool SyncBridge::exportKoreaderForBook(int bookId) {
     }
 
     const QString serialized = serializeLuaTableLiteral(table);
-    return atomicWriteBytes(sdrPath, serialized.toUtf8());
+    QString error;
+    if (!atomicWriteBytes(sdrPath, serialized.toUtf8(), &error))
+        return fail(sdrPath, error);
+    return true;
 }
 
 QVariantMap SyncBridge::exportAll(const QString &folderOverride) {
     Q_ASSERT(QThread::currentThread() == thread());
     m_lastError.clear();
+    m_lastSummary.clear();
     const QString target = resolveFolder(folderOverride);
     if (target.isEmpty()) {
         m_lastError = tr("No sync folder configured.");
@@ -2008,6 +2127,7 @@ QVariantMap SyncBridge::exportAll(const QString &folderOverride) {
 QVariantMap SyncBridge::importAll(const QString &folderOverride) {
     Q_ASSERT(QThread::currentThread() == thread());
     m_lastError.clear();
+    m_lastSummary.clear();
     const QString target = resolveFolder(folderOverride);
     if (!m_library || m_library->isReadOnly()) {
         m_lastError = tr("Library is not writable.");
@@ -2027,8 +2147,12 @@ QVariantMap SyncBridge::importAll(const QString &folderOverride) {
 
     if (!target.isEmpty()) {
         const QDir booksDir(QDir(target).filePath(QStringLiteral("books")));
-        if (booksDir.exists()) {
-            const QFileInfoList files = booksDir.entryInfoList({QStringLiteral("*.json")}, QDir::Files, QDir::Name);
+        const QFileInfo dirInfo(booksDir.absolutePath());
+        if ((dirInfo.exists() || dirInfo.isSymLink()) && (!dirInfo.isDir() || !dirInfo.isReadable())) {
+            fail(booksDir.absolutePath(), QStringLiteral("Cannot read sync directory"));
+        } else if (booksDir.exists()) {
+            const QFileInfoList files = booksDir.entryInfoList({QStringLiteral("*.json")},
+                                                               QDir::AllEntries | QDir::System, QDir::Name);
             for (const QFileInfo &fi : files) {
                 const QString fp = fi.completeBaseName();
                 if (!isSafeFingerprint(fp))
@@ -2053,14 +2177,16 @@ QVariantMap SyncBridge::importAll(const QString &folderOverride) {
     restoreSyncing.dismiss();
     m_syncing = prevSyncing;
 
-    m_lastSummary = tr("Imported %1 book(s), %2 mark(s) added, %3 updated, %4 deleted")
-                        .arg(counts.imported)
-                        .arg(counts.marksAdded)
-                        .arg(counts.marksUpdated)
-                        .arg(counts.marksDeleted);
+    const bool ok = m_lastError.isEmpty();
+    m_lastSummary = ok ? tr("Imported %1 book(s), %2 mark(s) added, %3 updated, %4 deleted")
+                             .arg(counts.imported)
+                             .arg(counts.marksAdded)
+                             .arg(counts.marksUpdated)
+                             .arg(counts.marksDeleted)
+                       : m_lastError;
     emit changed();
     return {
-        {QStringLiteral("ok"), true},
+        {QStringLiteral("ok"), ok},
         {QStringLiteral("folder"), target},
         {QStringLiteral("imported"), counts.imported},
         {QStringLiteral("marksAdded"), counts.marksAdded},
@@ -2076,6 +2202,12 @@ QVariantMap SyncBridge::importAll(const QString &folderOverride) {
 bool SyncBridge::syncBook(int bookId) {
     Q_ASSERT(QThread::currentThread() == thread());
     m_lastError.clear();
+    m_lastSummary.clear();
+    auto notify = qScopeGuard([this] {
+        if (!m_lastError.isEmpty())
+            m_lastSummary = m_lastError;
+        emit changed();
+    });
     if (!m_library || bookId <= 0 || m_folder.isEmpty())
         return false;
     const BookRecord rec = m_library->record(bookId);
@@ -2094,16 +2226,14 @@ bool SyncBridge::syncBook(int bookId) {
     ImportCounts counts;
     if (!m_library->isReadOnly()) {
         const QString jsonPath = QDir(m_folder).filePath(QStringLiteral("books/%1.json").arg(fp));
-        if (QFileInfo::exists(jsonPath))
-            importJsonForBook(bookId, fp, jsonPath, counts);
-        if (m_koreaderEnabled)
-            importKoreaderForBook(bookId, fp, counts);
+        const QFileInfo info(jsonPath);
+        if ((info.exists() || info.isSymLink()) && !importJsonForBook(bookId, fp, jsonPath, counts))
+            return false;
+        if (m_koreaderEnabled && !importKoreaderForBook(bookId, fp, counts))
+            return false;
     }
-    const bool ok = exportBookToFolder(bookId, m_folder);
-    restoreSyncing.dismiss();
-    m_syncing = prevSyncing;
-    if (ok)
-        m_lastSummary = tr("Synced %1").arg(rec.title);
-    emit changed();
-    return ok;
+    if (!exportBookToFolder(bookId, m_folder) || !m_lastError.isEmpty())
+        return false;
+    m_lastSummary = tr("Synced %1").arg(rec.title);
+    return true;
 }

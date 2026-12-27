@@ -514,7 +514,7 @@ void Cast::ask(int chapter, const QList<SpeechBlock> &blocks, QObject *context,
     const int bookId = m_reader ? m_reader->bookId() : 0;
     Ai::Reply *reply = model->generate(question);
     connect(reply, &Ai::Reply::finished, reply, &QObject::deleteLater);
-    m_ai->track(reply);
+    m_ai->track(reply, false, estimatedCastCost);
     auto pending = std::make_shared<PendingRequest>();
     pending->scope = context;
     pending->reply = reply;

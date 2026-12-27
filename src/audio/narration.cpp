@@ -746,7 +746,7 @@ void Narration::pump() {
         }
         if (m_retryTimer.isActive() || working >= maxWorking)
             continue;
-        fetch(i);
+        fetch(i, working > 0);
         ++working;
     }
     if (wait > 0)
@@ -842,7 +842,7 @@ void Narration::handleFetchError(int index, const Ai::Error &err) {
     }
 }
 
-void Narration::fetch(int index) {
+void Narration::fetch(int index, bool anotherClipInFlight) {
     Clip &clip = m_clips[index];
     Ai::SpeechRequest request;
     request.text = Speech::speakable(clip.text);
@@ -884,6 +884,10 @@ void Narration::fetch(int index) {
     const double cost =
         local ? 0.0 : m_ai->listeningCostFor(request.voice, clip.text.size() / charsPerMinute, m_economy, false);
     if (!local && !m_ai->fitsBudget(cost)) {
+        // Recheck a waiting prefetch when the current clip settles. A
+        // temporary reservation should not switch voices or fail the clip.
+        if (anotherClipInFlight)
+            return;
         if (fallbackToLocalMidSession(index, tr("monthly budget reached")))
             return;
         clip.state = Clip::Failed;
@@ -895,7 +899,7 @@ void Narration::fetch(int index) {
 
     Ai::Reply *reply = synth->synthesize(request);
     connect(reply, &Ai::Reply::finished, reply, &QObject::deleteLater);
-    m_ai->track(reply);
+    m_ai->track(reply, false, cost);
     clip.reply = reply;
     clip.state = Clip::Working;
     const quint64 session = m_session;

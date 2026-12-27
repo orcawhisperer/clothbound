@@ -568,6 +568,7 @@ FocusScope {
                     SmoothWheel { stepSize: 115 }
                     CompanionChooser {
                         id: chooserItem; x: 16; y: 20; width: chooserFlick.width - 32; look: panel.look
+                        scopeDescription: panel.effectiveTrustScope === "upto" ? "" : panel.trustScopeTooltip
                         onNotNow: { companionChoice.notNow = true; panel.close() }
                         onToastMessage: (message) => panel.toastMessage(message)
                     }

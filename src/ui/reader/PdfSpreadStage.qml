@@ -43,6 +43,7 @@ Item {
     property var pendingPages: []
     property int pendingDir: 0
     property bool pendingAnimate: false
+    property bool pendingPreservePan: false
     property bool showSlowJump: false
     property real panStartX: 0
     property real panStartY: 0
@@ -184,6 +185,7 @@ Item {
         spreadStage.pendingPages = []
         spreadStage.pendingDir = 0
         spreadStage.pendingAnimate = false
+        spreadStage.pendingPreservePan = false
         spreadStage.activeSlot = 0
         spreadSlotA.pages = []
         spreadSlotA.opacity = 1
@@ -193,7 +195,7 @@ Item {
         spreadSlotB.slideOffset = 0
     }
 
-    function present(pages, dir, animate) {
+    function present(pages, dir, animate, preservePan) {
         spreadStage.finishAnim()
         if (!pages || !pages.length)
             return
@@ -214,6 +216,7 @@ Item {
         spreadStage.pendingPages = pages
         spreadStage.pendingDir = dir
         spreadStage.pendingAnimate = animate
+        spreadStage.pendingPreservePan = preservePan
         back.opacity = 0
         back.slideOffset = 0
         back.pages = pages
@@ -237,8 +240,10 @@ Item {
         const doAnim = spreadStage.pendingAnimate && (!spreadStage.style || spreadStage.style.animate !== false)
         spreadStage.pendingPages = []
         spreadStage.activeSlot = 1 - spreadStage.activeSlot
-        zoomed.contentX = 0
-        zoomed.contentY = 0
+        // Both slots share the Flickable. Its content-size handlers clamp the
+        // current offsets if the incoming page or spread is smaller.
+        if (!spreadStage.pendingPreservePan)
+            spreadStage.resetScroll()
         if (!doAnim) {
             incoming.slideOffset = 0
             incoming.opacity = 1

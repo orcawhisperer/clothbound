@@ -212,8 +212,8 @@ private:
     bool spoilerFilterActive() const;
     bool isAheadOfReader(int chapter, qint64 offset) const;
     bool isTurnVisibleAtCurrentPlace(const Turn &turn) const;
-    void pruneFutureTurnsIfSpoilerFree();
-    QList<Ai::Message> buildHistoryMessages(qint64 budget, bool filterSpoiler) const;
+    void resetAskContext();
+    QList<Ai::Message> buildHistoryMessages(qint64 budget) const;
     bool loadWhosWhoSnapshot(int bookId, int chapter, qint64 pageEnd, qint64 pageStart, bool requireSameChapter);
     bool loadRecapSnapshot(int bookId, int chapter, qint64 pageEnd, qint64 pageStart, bool requireSameChapter);
     void begin(const QString &feature, const QString &subject);
@@ -272,6 +272,8 @@ private:
     QString m_selectionAnswer;
     QString m_selectionWhere;
     bool m_selectionWhereLocal = false;
+    // The complete saved thread, including currently hidden turns. Filter on
+    // display and prompt construction, never when appending or saving.
     QList<Turn> m_conversation;
     QList<Citation> m_currentSources;
     bool m_pendingUserTurn = false;

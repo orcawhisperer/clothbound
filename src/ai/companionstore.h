@@ -134,8 +134,6 @@ public:
     static QList<Citation> citationsFromJson(const QByteArray &json);
 
     static bool isTurnVisible(const Turn &turn, bool filterSpoiler, int readerChapter, qint64 readerPageEnd);
-    static QList<Turn> filterVisibleTurns(const QList<Turn> &turns, bool filterSpoiler, int readerChapter,
-                                          qint64 readerPageEnd);
     static QVariantList conversationToVariant(const QList<Turn> &turns, bool filterSpoiler, int readerChapter,
                                               qint64 readerPageEnd);
     static QList<Ai::Message> buildHistoryMessages(const QList<Turn> &turns, qint64 budget, bool filterSpoiler,

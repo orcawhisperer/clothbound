@@ -7,6 +7,7 @@
 #include <QVariantMap>
 
 class Library;
+class QJsonObject;
 
 // Portable folder-based sync engine (Syncthing / Nextcloud / Dropbox / Git)
 // plus opt-in KOReader `.sdr` sidecar bridge. Strictly clothbound_headless-safe
@@ -70,6 +71,10 @@ private:
     };
 
     QString resolveFolder(const QString &folderOverride) const;
+    bool fail(const QString &path, const QString &reason);
+    bool readBackup(const QString &path, QByteArray &bytes);
+    bool readKoreaderTable(const QString &path, QVariantMap &table);
+    bool readSyncDocument(const QString &path, const QString &fingerprint, QJsonObject &doc, bool allowMissing);
     bool exportBookToFolder(int bookId, const QString &syncFolder, bool *wroteMarkdown = nullptr,
                             bool *wroteKoreader = nullptr);
     bool importJsonForBook(int bookId, const QString &fingerprint, const QString &jsonPath, ImportCounts &counts);

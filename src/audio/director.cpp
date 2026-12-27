@@ -149,7 +149,7 @@ void Director::ask(int chapter, const QList<SpeechBlock> &blocks, const QString 
     const int count = int(blocks.size());
     Ai::Reply *reply = model->generate(question);
     connect(reply, &Ai::Reply::finished, reply, &QObject::deleteLater);
-    m_ai->track(reply);
+    m_ai->track(reply, false, estimatedDirectorCost);
     m_replies.removeAll(nullptr);
     m_replies.append(reply);
     QPointer<QObject> guard(context ? context : this);

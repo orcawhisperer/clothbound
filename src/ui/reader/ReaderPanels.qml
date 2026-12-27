@@ -221,6 +221,8 @@ Item {
 
     Loader {
         id: noteEditor
+        anchors.centerIn: parent
+        z: 14
         property bool wantOpen: false
         property bool animatingOut: false
         active: wantOpen || animatingOut
@@ -259,9 +261,7 @@ Item {
                 noteEditorUnload.restart()
         }
         sourceComponent: NoteEditor {
-            parent: root
-            anchors.centerIn: root
-            z: 14
+            bounds: root
             onClosed: {
                 noteEditorUnload.restart()
                 root.focusPageRequested()

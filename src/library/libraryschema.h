@@ -144,7 +144,8 @@ bool recordAnnotationTombstone(QSqlDatabase &db, const QString &bookFingerprint,
                                QString *errorOut = nullptr);
 bool removeAnnotationTombstone(QSqlDatabase &db, const QString &bookFingerprint, const QString &uuid,
                                QString *errorOut = nullptr);
-QHash<QString, qint64> loadAnnotationTombstones(const QSqlDatabase &db, const QString &bookFingerprint);
+QHash<QString, qint64> loadAnnotationTombstones(const QSqlDatabase &db, const QString &bookFingerprint,
+                                                QString *errorOut = nullptr);
 
 QList<int> readChapterLengths(const QSqlDatabase &db, int bookId);
 bool writeChapterLengths(QSqlDatabase &db, int bookId, const QList<int> &lengths, qint64 *totalOut = nullptr,

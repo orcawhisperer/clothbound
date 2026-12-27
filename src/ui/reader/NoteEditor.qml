@@ -14,8 +14,14 @@ FocusScope {
     id: editor
 
     property bool open: false
+    property Item bounds: parent
     property var look
     property int markId: 0
+    property string markUuid: ""
+    property string originalNote: ""
+    property bool stale: false
+    property bool removed: false
+    property bool saveFailed: false
     property string quote: ""
 
     signal closed()
@@ -28,16 +34,38 @@ FocusScope {
         if (!mark || !mark.id)
             return
         editor.markId = id
+        editor.markUuid = mark.uuid
+        editor.originalNote = String(mark.note || "")
+        editor.stale = false
+        editor.removed = false
+        editor.saveFailed = false
         editor.quote = String(mark.text || "")
-        input.text = String(mark.note || "")
+        input.text = editor.originalNote
         inputScroll.contentY = 0
         editor.open = true
         input.forceActiveFocus()
         input.cursorPosition = input.length
     }
     function save() {
+        if (!editor.open || editor.stale)
+            return
         AppMarks.setNote(editor.markId, input.text)
+        if (AppMarks.mark(editor.markId).note !== input.text.trim()) {
+            editor.saveFailed = true
+            return
+        }
         editor.close()
+    }
+    // Leave a draft available to copy if sync removes the mark or changes
+    // the note underneath it. Ctrl+Enter and Keep share the same guard.
+    Connections {
+        target: AppMarks
+        enabled: editor.open
+        function onChanged() {
+            const mark = AppMarks.mark(editor.markId)
+            editor.removed = !mark.id || mark.uuid !== editor.markUuid
+            editor.stale = editor.removed || mark.note !== editor.originalNote
+        }
     }
     function close() {
         if (!editor.open)
@@ -47,8 +75,8 @@ FocusScope {
     }
 
     visible: editor.open
-    width: Math.min(parent ? parent.width - 48 : 520, 520)
-    height: Math.min(parent ? Math.max(220, parent.height - 48) : 520, column.implicitHeight + 36)
+    width: Math.min(bounds ? bounds.width - 48 : 520, 520)
+    height: Math.min(bounds ? Math.max(220, bounds.height - 48) : 520, column.implicitHeight + 36)
 
     // Soft elevation shadow.
     Rectangle {
@@ -106,7 +134,7 @@ FocusScope {
         }
         Rectangle {
             Layout.fillWidth: true
-            readonly property real maxEditorHeight: Math.max(120, Math.min(320, (editor.parent ? editor.parent.height : 640) - 240))
+            readonly property real maxEditorHeight: Math.max(120, Math.min(320, (editor.bounds ? editor.bounds.height : 640) - 240))
             implicitHeight: Math.min(maxEditorHeight, Math.max(108, input.implicitHeight + 20))
             radius: Ui.radius(7, AppTheme.radius)
             color: Ui.tint(editor.look ? editor.look.fg : AppTheme.ink1, 0.05)
@@ -168,13 +196,15 @@ FocusScope {
                 Layout.fillWidth: true
                 spacing: 6
                 KeyHint {
+                    visible: !editor.stale && !editor.saveFailed
                     anchors.verticalCenter: parent.verticalCenter
                     text: qsTr("Ctrl ↵")
                     keycap: true
                 }
                 Label {
                     anchors.verticalCenter: parent.verticalCenter
-                    text: qsTr("to keep it")
+                    text: editor.removed ? qsTr("Highlight removed")
+                          : editor.stale || editor.saveFailed ? qsTr("Could not save notes") : qsTr("to keep it")
                     color: editor.look ? editor.look.muted : AppTheme.ink3
                     font.pixelSize: 12
                 }
@@ -190,10 +220,15 @@ FocusScope {
             TextButton {
                 primary: true
                 look: editor.look
-                text: qsTr("Keep")
+                text: editor.stale ? qsTr("Copy") : qsTr("Keep")
                 Accessible.role: Accessible.Button
-                Accessible.name: qsTr("Save note")
-                onClicked: editor.save()
+                Accessible.name: editor.stale ? qsTr("Copy") : qsTr("Save note")
+                onClicked: {
+                    if (editor.stale)
+                        AppReader.copyText(input.text)
+                    else
+                        editor.save()
+                }
             }
         }
     }

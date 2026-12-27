@@ -470,7 +470,7 @@ void ResponseSpeech::fetch(int index) {
 
     Ai::Reply *reply = synth->synthesize(request);
     connect(reply, &Ai::Reply::finished, reply, &QObject::deleteLater);
-    m_ai->track(reply);
+    m_ai->track(reply, false, cost);
     chunk.reply = reply;
     chunk.state = Chunk::Working;
     const quint64 session = m_session;

@@ -17,6 +17,7 @@ ColumnLayout {
 
     // Kept for caller compatibility; inherits app-chrome palette from CompanionPanel.
     property var look
+    property string scopeDescription: ""
     property bool userPicked: false
     property string pick: "cloud"
     property string keyError: ""
@@ -175,7 +176,7 @@ ColumnLayout {
         }
         Label {
             Layout.fillWidth: true
-            text: qsTr("It never reads past your page. To answer, it needs a model: choose where it runs. You can change this any time.")
+            text: chooser.scopeDescription || qsTr("It never reads past your page. To answer, it needs a model: choose where it runs. You can change this any time.")
             color: AppTheme.ink3
             font.pixelSize: 13
             wrapMode: Text.Wrap

@@ -1232,6 +1232,412 @@ private slots:
         QThreadPool::globalInstance()->waitForDone(5000);
     }
 
+    void passageSearchTracksDirectImports_data() {
+        QTest::addColumn<bool>("rebuild");
+        QTest::newRow("automatic") << false;
+        QTest::newRow("rebuild") << true;
+    }
+
+    void passageSearchTracksDirectImports() {
+        QFETCH(bool, rebuild);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString first = dir.filePath("first.epub");
+        const QString second = dir.filePath("second.pdf");
+        const QString third = dir.filePath("third.epub");
+        QVERIFY(TestBooks::write(first, makeNamedEpub("Sky", "Ada", "<p>starlight appears</p>")));
+        QVERIFY(TestBooks::write(second, TestBooks::pdf("Sea", "Ada")));
+        QVERIFY(TestBooks::write(third, makeNamedEpub("Night", "Ada", "<p>observatory telescope</p>")));
+        Library library(dir.filePath("data"), dir.filePath("cache"));
+        QVERIFY(library.open());
+        const int initial = library.addBookFile(first);
+        QVERIFY(initial > 0);
+        LibraryIndex index(library, dir.filePath("index.sqlite"));
+        QVERIFY(index.available());
+        index.rebuild(); // before the deferred startup refresh
+        QCOMPARE(index.total(), 1);
+        QTRY_VERIFY_WITH_TIMEOUT(!index.indexing() && !index.search("starlight", 5, initial).isEmpty(), 5000);
+
+        // Add a book after the startup snapshot, via the same synchronous path
+        // used by web/OPDS imports and opening a file in an existing instance.
+        QSignalSpy scans(&library, &Library::scanFinished);
+        const int pdf = library.addBookFile(second);
+        QVERIFY(pdf > 0);
+        if (rebuild) {
+            index.rebuild();
+            QCOMPARE(index.total(), 2);
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(!index.indexing() && !index.search("reader", 5, pdf).isEmpty(), 5000);
+        QCOMPARE(scans.count(), 0);
+        QVERIFY(!index.search("starlight", 5, initial).isEmpty());
+
+        // A change during the asynchronous rebuild must survive the wipe.
+        index.rebuild();
+        const int epub = library.addBookFile(third);
+        QVERIFY(epub > 0);
+        QTRY_VERIFY_WITH_TIMEOUT(!index.indexing() && !index.search("telescope", 5, epub).isEmpty(), 5000);
+        QCOMPARE(index.bookCount(), 3);
+        library.setHidden(pdf, true);
+        QTRY_COMPARE_WITH_TIMEOUT(index.bookCount(), 2, 5000);
+        QVERIFY(index.search("reader", 5, pdf).isEmpty());
+        QCOMPARE(library.addBookFile(second), pdf);
+        QTRY_VERIFY_WITH_TIMEOUT(!index.indexing() && !index.search("reader", 5, pdf).isEmpty(), 5000);
+        QCOMPARE(scans.count(), 0);
+    }
+
+    void syncReplacesHighlightWhileBookStaysOpen() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath("sky.epub");
+        QVERIFY(TestBooks::write(path, makeNamedEpub("Sky", "Ada", "<p>observatory and river</p>")));
+        Library a(dir.filePath("a"), dir.filePath("cache-a"));
+        Library b(dir.filePath("b"), dir.filePath("cache-b"));
+        QVERIFY(a.open() && b.open());
+        const int idA = a.addBookFile(path);
+        const int idB = b.addBookFile(path);
+        QVERIFY(idA > 0 && idB > 0);
+        const QString folder = dir.filePath("sync");
+        SyncBridge first(&a), second(&b);
+        Marks open(&a), remote(&b);
+        open.setBook(idA);
+        const int old = open.addHighlight(0, 0, 11, "observatory", "yellow", "Sky");
+        QVERIFY(old > 0);
+        open.setNote(old, "old note");
+        QVERIFY(first.exportAll(folder)["ok"].toBool());
+        QVERIFY(second.importAll(folder)["ok"].toBool());
+        remote.setBook(idB);
+        remote.remove(remote.highlightAt(0, 1));
+        const int fresh = remote.addHighlight(0, 16, 21, "river", "blue", "Sky");
+        QVERIFY(fresh > 0);
+        remote.setNote(fresh, "new note");
+        const QString uuid = remote.find(fresh).uuid;
+        QVERIFY(second.exportAll(folder)["ok"].toBool());
+
+        QSignalSpy changed(&open, &Marks::changed);
+        const QVariantMap result = first.importAll(folder);
+        QVERIFY(result["ok"].toBool());
+        QCOMPARE(result["marksAdded"].toInt(), 1);
+        QCOMPARE(result["marksDeleted"].toInt(), 1);
+        // Simulate a delayed save and delete from controls holding the previous integer id.
+        open.setNote(old, "stale edit");
+        open.setColor(old, "pink");
+        open.remove(old);
+        Marks stored(&a);
+        stored.setBook(idA);
+        const int current = stored.highlightAt(0, 18);
+        QVERIFY(current > 0 && current != old);
+        QCOMPARE(stored.find(current).uuid, uuid);
+        QCOMPARE(stored.find(current).note, QStringLiteral("new note"));
+        QCOMPARE(stored.find(current).color, QStringLiteral("blue"));
+        QCOMPARE(open.highlightAt(0, 18), current);
+        QCOMPARE(open.find(current).uuid, uuid);
+        QVERIFY(open.mark(old).isEmpty());
+        QCOMPARE(changed.count(), 1);
+        QVERIFY(!open.canUndo() && !open.canRedo());
+
+        // No-op imports leave valid undo entries alone.
+        open.setNote(current, "new note edited locally");
+        QVERIFY(first.importAll(folder)["ok"].toBool());
+        QVERIFY(open.canUndo());
+        open.undo();
+        QCOMPARE(open.find(current).note, QStringLiteral("new note"));
+    }
+
+    void staleMarkCannotWriteReusedDatabaseId() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath("sky.epub");
+        QVERIFY(TestBooks::write(path, makeNamedEpub("Sky", "Ada", "<p>observatory and river</p>")));
+        Library library(dir.filePath("data"), dir.filePath("cache"));
+        QVERIFY(library.open());
+        const int book = library.addBookFile(path);
+        QVERIFY(book > 0);
+        Marks marks(&library);
+        marks.setBook(book);
+        const int id = marks.addHighlight(0, 0, 11, "observatory", "yellow", "Sky");
+        QVERIFY(id > 0);
+        const Mark previous = marks.find(id);
+        // A second database writer need not go through this process's notification path.
+        QSqlQuery q(library.database());
+        QVERIFY(q.exec("UPDATE annotations SET uuid='other', text='river', note='keep', start=16, finish=21"));
+        marks.setNote(id, "stale edit");
+        QVERIFY(!marks.update(previous));
+        QCOMPARE(marks.healChapter(0, "The observatory"), 0);
+        QVERIFY(!marks.erase(id));
+        QVERIFY(q.exec("SELECT note, start, finish FROM annotations WHERE uuid='other'") && q.next());
+        QCOMPARE(q.value(0).toString(), QStringLiteral("keep"));
+        QCOMPARE(q.value(1).toInt(), 16);
+        QCOMPARE(q.value(2).toInt(), 21);
+        QVERIFY(LibrarySchema::loadAnnotationTombstones(library.database(), library.fingerprintFor(book)).isEmpty());
+    }
+
+    void syncPreservesUnsafeInput_data() {
+        QTest::addColumn<QString>("damage");
+        for (const char *type : {"truncated", "empty", "array", "missing-schema", "future-schema", "wrong-book",
+                                 "invalid-marks", "missing-uuid", "duplicate-uuid", "invalid-note",
+                                 "invalid-tombstones", "invalid-reading", "invalid-counter", "invalid-collections",
+                                 "invalid-overrides"})
+            QTest::newRow(type) << QString::fromLatin1(type);
+    }
+
+    void syncPreservesUnsafeInput() {
+        QFETCH(QString, damage);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath("sky.epub");
+        QVERIFY(TestBooks::write(path, makeNamedEpub("Sky", "Ada", "<p>observatory</p>")));
+        Library library(dir.filePath("data"), dir.filePath("cache"));
+        QVERIFY(library.open());
+        const int book = library.addBookFile(path);
+        QVERIFY(book > 0);
+        SyncBridge bridge(&library);
+        bridge.setFolder(dir.filePath("sync"));
+        bridge.setAutoSync(false);
+        QVERIFY(bridge.syncBook(book)); // missing file is a valid first sync
+        QFile file(bridge.folder() + "/books/" + library.fingerprintFor(book) + ".json");
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QByteArray valid = file.readAll();
+        file.close();
+        QJsonObject doc = QJsonDocument::fromJson(valid).object();
+        QJsonObject mark{{"uuid", "remote-id"}, {"kind", "highlight"}, {"chapter", 0}, {"start", 0},
+                         {"end", 11}, {"text", "observatory"}, {"note", "only remote copy"}, {"updatedAt", 51}};
+        if (damage == "missing-uuid")
+            mark.remove("uuid");
+        if (damage == "invalid-note")
+            mark["note"] = QJsonArray{"only remote copy"};
+        doc["marks"] = QJsonArray{mark};
+        if (damage == "duplicate-uuid") {
+            QJsonObject other = mark;
+            other["note"] = "conflicting copy";
+            doc["marks"] = QJsonArray{mark, other};
+        }
+        if (damage == "missing-schema")
+            doc.remove("schema");
+        if (damage == "future-schema")
+            doc["schema"] = 999;
+        if (damage == "wrong-book")
+            doc["fingerprint"] = "different-book";
+        if (damage == "invalid-marks")
+            doc["marks"] = mark;
+        if (damage == "invalid-tombstones")
+            doc["tombstones"] = QJsonObject{{"remote-id", "yesterday"}};
+        if (damage == "invalid-reading")
+            doc["reading"] = QJsonArray{};
+        if (damage == "invalid-counter") {
+            QJsonObject reading = doc["reading"].toObject();
+            reading["secondsByDevice"] = QJsonObject{{"remote", "unknown"}};
+            doc["reading"] = reading;
+        }
+        if (damage == "invalid-collections")
+            doc["collections"] = QJsonArray{42};
+        if (damage == "invalid-overrides")
+            doc["overrides"] = QJsonObject{{"title", 123}, {"updatedAt", 88}};
+        QByteArray damaged = QJsonDocument(doc).toJson(QJsonDocument::Compact);
+        if (damage == "truncated")
+            damaged.chop(1);
+        if (damage == "empty")
+            damaged.clear();
+        if (damage == "array")
+            damaged = QJsonDocument(QJsonArray{doc}).toJson();
+        QVERIFY(TestBooks::write(file.fileName(), damaged));
+        const auto imported = bridge.importAll();
+        const bool synced = bridge.syncBook(book);
+        const QString syncError = bridge.lastError();
+        const auto exported = bridge.exportAll();
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll(), damaged);
+        file.close();
+        QVERIFY(!imported["ok"].toBool() && !synced && !exported["ok"].toBool());
+        QCOMPARE(imported["imported"].toInt(), 0);
+        QCOMPARE(exported["exported"].toInt(), 0);
+        for (const QString &error : {imported["error"].toString(), syncError, exported["error"].toString()}) {
+            QVERIFY2(error.contains(file.fileName()), qPrintable(error));
+            QVERIFY2(error.contains(library.record(book).title), qPrintable(error));
+        }
+        Marks marks(&library);
+        marks.setBook(book);
+        QCOMPARE(marks.count(), 0);
+        QVERIFY(TestBooks::write(file.fileName(), valid));
+        QVERIFY(bridge.syncBook(book));
+        QVERIFY(bridge.lastError().isEmpty());
+    }
+
+    void syncReportsUnreadableBookAndKeepsGoodBatchResults() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        Library library(dir.filePath("data"), dir.filePath("cache"));
+        QVERIFY(library.open());
+        const QString badPath = dir.filePath("sky.epub");
+        const QString goodPath = dir.filePath("sea.epub");
+        QVERIFY(TestBooks::write(badPath, makeNamedEpub("Sky", "Ada", "<p>sky</p>")));
+        QVERIFY(TestBooks::write(goodPath, makeNamedEpub("Sea", "Ada", "<p>sea</p>")));
+        const int bad = library.addBookFile(badPath);
+        const int good = library.addBookFile(goodPath);
+        QVERIFY(bad > 0 && good > 0 && good != bad);
+        SyncBridge bridge(&library);
+        bridge.setFolder(dir.filePath("sync"));
+        QVERIFY(bridge.syncBook(good));
+        // An existing non-file is different from a missing file, even as root.
+        const QString blocked = bridge.folder() + "/books/" + library.fingerprintFor(bad) + ".json";
+        QVERIFY(QDir().mkpath(blocked));
+        QVERIFY(TestBooks::write(blocked + "/recovery", "only copy"));
+        QVERIFY(!bridge.syncBook(bad));
+        QVERIFY(bridge.lastError().contains(blocked));
+        const auto imported = bridge.importAll();
+        QVERIFY(!imported["ok"].toBool());
+        QCOMPARE(imported["imported"].toInt(), 1);
+        QVERIFY(imported["error"].toString().contains(blocked));
+        const auto exported = bridge.exportAll();
+        QVERIFY(!exported["ok"].toBool());
+        QCOMPARE(exported["exported"].toInt(), 1);
+        QCOMPARE(exported["skipped"].toInt(), 1);
+        QVERIFY(exported["error"].toString().contains(blocked));
+        QVERIFY(QFileInfo::exists(blocked + "/recovery"));
+    }
+
+    void syncCannotFallBackToTruncatingExistingBackup() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath("sky.epub");
+        QVERIFY(TestBooks::write(path, makeNamedEpub("Sky", "Ada", "<p>observatory</p>")));
+        Library library(dir.filePath("data"), dir.filePath("cache"));
+        QVERIFY(library.open());
+        const int id = library.addBookFile(path);
+        QVERIFY(id > 0);
+        SyncBridge bridge(&library);
+        bridge.setFolder(dir.filePath("sync"));
+        QVERIFY(bridge.syncBook(id));
+        const QString books = bridge.folder() + "/books";
+        QFile file(books + "/" + library.fingerprintFor(id) + ".json");
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QByteArray original = file.readAll();
+        file.close();
+        Marks marks(&library);
+        marks.setBook(id);
+        QVERIFY(marks.addBookmark(0, 0, "observatory", "Sky") > 0);
+
+        // The file can be truncated in place but a safe sibling cannot be created.
+        const auto permissions = QFile::permissions(books);
+        auto restore = qScopeGuard([&] { QFile::setPermissions(books, permissions); });
+        QVERIFY(QFile::setPermissions(books, QFile::ReadOwner | QFile::ExeOwner));
+        if (QFileInfo(books).isWritable())
+            QSKIP("The current user bypasses directory permissions");
+        QVERIFY(QFileInfo(file).isWritable());
+        QVERIFY(!bridge.syncBook(id));
+        QVERIFY(bridge.lastError().contains(file.fileName()));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll(), original);
+    }
+
+    void syncRetriesFailedDeviceCounterWithoutDoubleCounting() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath("sky.epub");
+        QVERIFY(TestBooks::write(path, makeNamedEpub("Sky", "Ada", "<p>observatory</p>")));
+        Library a(dir.filePath("a"), dir.filePath("cache-a"));
+        Library b(dir.filePath("b"), dir.filePath("cache-b"));
+        QVERIFY(a.open() && b.open());
+        const int idA = a.addBookFile(path);
+        const int idB = b.addBookFile(path);
+        QVERIFY(idA > 0 && idB > 0);
+        a.addReadingTime(idA, 50, 500);
+        b.addReadingTime(idB, 150, 1500);
+        SyncBridge first(&a), second(&b);
+        first.setFolder(dir.filePath("sync"));
+        first.setDeviceId("first");
+        second.setDeviceId("second");
+        QVERIFY(second.exportAll(first.folder())["ok"].toBool());
+        QFile file(first.folder() + "/books/" + a.fingerprintFor(idA) + ".json");
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QByteArray source = file.readAll();
+        file.close();
+        QSqlQuery q(a.database());
+        QVERIFY(q.exec("CREATE TRIGGER reject_counter BEFORE INSERT ON book_settings "
+                       "WHEN NEW.key = 'sync_device_seconds' BEGIN SELECT RAISE(ABORT, 'counter failure'); END"));
+        QVERIFY(!first.syncBook(idA));
+        QVERIFY(first.lastError().contains(file.fileName()));
+        QCOMPARE(a.record(idA).secondsRead, 50);
+        QVERIFY(q.exec("SELECT seconds_read FROM books") && q.next());
+        QCOMPARE(q.value(0).toInt(), 50);
+        q.finish();
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll(), source);
+        file.close();
+        QVERIFY(q.exec("DROP TRIGGER reject_counter"));
+        QVERIFY(first.syncBook(idA));
+        QVERIFY(first.syncBook(idA));
+        QCOMPARE(a.record(idA).secondsRead, 200);
+    }
+
+    void syncRollsBackFailedMarkMergeAndKeepsSource_data() {
+        QTest::addColumn<bool>("deferred");
+        QTest::newRow("statement") << false;
+        QTest::newRow("commit") << true;
+    }
+
+    void syncRollsBackFailedMarkMergeAndKeepsSource() {
+        QFETCH(bool, deferred);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath("sky.epub");
+        QVERIFY(TestBooks::write(path, makeNamedEpub("Sky", "Ada", "<p>observatory and river</p>")));
+        Library library(dir.filePath("data"), dir.filePath("cache"));
+        QVERIFY(library.open());
+        const int book = library.addBookFile(path);
+        QVERIFY(book > 0);
+        Marks marks(&library);
+        marks.setBook(book);
+        const int old = marks.addHighlight(0, 0, 11, "observatory", "yellow", "Sky");
+        QVERIFY(old > 0);
+        const QString uuid = marks.find(old).uuid;
+        SyncBridge bridge(&library);
+        bridge.setFolder(dir.filePath("sync"));
+        QVERIFY(bridge.syncBook(book));
+        QFile file(bridge.folder() + "/books/" + library.fingerprintFor(book) + ".json");
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QJsonObject doc = QJsonDocument::fromJson(file.readAll()).object();
+        file.close();
+        QJsonObject replacement = doc["marks"].toArray().first().toObject();
+        replacement["uuid"] = "another-mark";
+        replacement["note"] = "remote only";
+        doc["marks"] = QJsonArray{replacement};
+        doc["tombstones"] = QJsonObject{{uuid, replacement["updatedAt"].toInteger() + 1}};
+        const QByteArray remote = QJsonDocument(doc).toJson(QJsonDocument::Compact);
+        QVERIFY(TestBooks::write(file.fileName(), remote));
+
+        QSqlQuery q(library.database());
+        if (deferred) {
+            // The insert succeeds, but RELEASE of the outer savepoint must fail.
+            QVERIFY(q.exec("CREATE TABLE fail_at_commit (book_id INTEGER REFERENCES books(id) "
+                           "DEFERRABLE INITIALLY DEFERRED)"));
+            QVERIFY(q.exec("CREATE TRIGGER reject_sync AFTER INSERT ON annotations "
+                           "BEGIN INSERT INTO fail_at_commit VALUES (-1); END"));
+        } else {
+            QVERIFY(q.exec("CREATE TRIGGER reject_sync BEFORE INSERT ON annotations "
+                           "BEGIN SELECT RAISE(ABORT, 'injected insertion failure'); END"));
+        }
+        QSignalSpy changed(&marks, &Marks::changed);
+        QVERIFY(!bridge.syncBook(book));
+        QVERIFY(!bridge.lastError().isEmpty());
+        const auto failed = bridge.importAll();
+        QVERIFY(!failed["ok"].toBool());
+        QCOMPARE(failed["marksDeleted"].toInt(), 0);
+        QCOMPARE(failed["marksAdded"].toInt(), 0);
+        QCOMPARE(changed.count(), 0);
+        QVERIFY(marks.canUndo());
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll(), remote);
+        file.close();
+        QVERIFY(q.exec("SELECT uuid FROM annotations") && q.next());
+        QCOMPARE(q.value(0).toString(), uuid);
+        q.finish();
+        QVERIFY(LibrarySchema::loadAnnotationTombstones(library.database(), library.fingerprintFor(book)).isEmpty());
+        QVERIFY(q.exec("DROP TRIGGER reject_sync"));
+        QVERIFY(bridge.syncBook(book));
+        QCOMPARE(marks.count(), 1);
+        QCOMPARE(marks.find(marks.highlightAt(0, 1)).note, QStringLiteral("remote only"));
+    }
+
     // 10. SyncBridge multi-device round-trip: LWW reading progress, per-device
     //     reading time G-Counter (no double counting), collections set-union,
     //     metadata override sync, UUID marks + deletion tombstones, Markdown mirror,
@@ -1329,8 +1735,6 @@ private slots:
         QCOMPARE(libB.record(idB).secondsRead, qint64(500));
 
         // Device B deletes H1, updates H2's note, reads 50 more seconds, advances progress to 0.72, exports.
-        marksB.setBook(0);
-        marksB.setBook(idB);
         QCOMPARE(marksB.count(), 3);
         int h1IdOnB = 0, h2IdOnB = 0;
         for (int row = 0; row < marksB.count(); ++row) {
@@ -1359,8 +1763,6 @@ private slots:
         QCOMPARE(libA.record(idA).progress, 0.72);
         QCOMPARE(libA.collectionsForBook(idA).size(), 2);
 
-        marksA.setBook(0);
-        marksA.setBook(idA);
         QCOMPARE(marksA.count(), 2);
         bool sawH1 = false, sawEditedH2 = false;
         for (int row = 0; row < marksA.count(); ++row) {
@@ -1378,8 +1780,6 @@ private slots:
         // Re-exporting from A + re-importing on B keeps H1 tombstoned (never resurrects).
         QVERIFY(bridgeA.exportAll(syncDir).value(QStringLiteral("ok")).toBool());
         QVERIFY(bridgeB.importAll(syncDir).value(QStringLiteral("ok")).toBool());
-        marksB.setBook(0);
-        marksB.setBook(idB);
         QCOMPARE(marksB.count(), 2);
         QCOMPARE(libB.record(idB).secondsRead, qint64(550));
     }
@@ -1530,6 +1930,10 @@ private slots:
         QCOMPARE(lib.record(pdfId).finishedAt, qint64(0));
 
         // Enabling koreaderEnabled imports progress, PDF last_page, status="complete", and anchored highlights.
+        Marks epubMarks(&lib);
+        epubMarks.setBook(epubId);
+        Marks pdfMarks(&lib);
+        pdfMarks.setBook(pdfId);
         bridge.setKoreaderEnabled(true);
         const QVariantMap krImp = bridge.importAll(syncDir);
         QVERIFY(krImp.value(QStringLiteral("ok")).toBool());
@@ -1540,8 +1944,6 @@ private slots:
         const QJsonObject pdfPos = QJsonDocument::fromJson(lib.record(pdfId).position.toUtf8()).object();
         QCOMPARE(pdfPos.value(QStringLiteral("chapter")).toInt(), 1);  // 0-based for last_page=2
 
-        Marks epubMarks(&lib);
-        epubMarks.setBook(epubId);
         QCOMPARE(epubMarks.count(), 1);
         const QVariantMap em = epubMarks.mark(epubMarks.data(epubMarks.index(0), Marks::IdRole).toInt());
         QCOMPARE(em.value(QStringLiteral("color")).toString(), QStringLiteral("blue"));
@@ -1549,8 +1951,6 @@ private slots:
         QVERIFY(em.value(QStringLiteral("start")).toLongLong() > 0);  // Anchored inside chapter text via locateQuote!
         QVERIFY(em.value(QStringLiteral("end")).toLongLong() > em.value(QStringLiteral("start")).toLongLong());
 
-        Marks pdfMarks(&lib);
-        pdfMarks.setBook(pdfId);
         QCOMPARE(pdfMarks.count(), 1);
         const QVariantMap pm = pdfMarks.mark(pdfMarks.data(pdfMarks.index(0), Marks::IdRole).toInt());
         QCOMPARE(pm.value(QStringLiteral("chapter")).toInt(), 1);
@@ -1576,6 +1976,17 @@ private slots:
         QCOMPARE(exportedLua.value(QStringLiteral("percent_finished")).toDouble(), 0.5);
         QCOMPARE(exportedLua.value(QStringLiteral("summary")).toMap().value(QStringLiteral("status")).toString(),
                  QStringLiteral("complete"));
+        pfRead.close();
+        const QByteArray damaged("return { [\"note\"] = \"recover this\"");
+        QVERIFY(TestBooks::write(pdfSdr, damaged));
+        bridge.setFolder(syncDir);
+        QVERIFY(!bridge.importAll()["ok"].toBool());
+        QVERIFY(!bridge.syncBook(pdfId));
+        QVERIFY(bridge.lastError().contains(pdfSdr));
+        QVERIFY(!bridge.exportAll()["ok"].toBool());
+        QVERIFY(pfRead.open(QIODevice::ReadOnly));
+        QCOMPARE(pfRead.readAll(), damaged);
+        bridge.setKoreaderEnabled(false);
     }
 };
 

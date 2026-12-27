@@ -300,36 +300,23 @@ Item {
     function pageStep(dir) {
         if (!surface.scrolling && spreadStage.tryPageScroll(dir))
             return
-        if (dir > 0)
-            surface.next()
-        else
-            surface.prev()
+        // Page Down at the bottom must start the next page at the top.
+        surface.turnPage(dir, false)
     }
 
-    function next() {
-        if (surface.scrolling) { scrollStage.scrollPageStep(1); return }
+    function next() { surface.turnPage(1, true) }
+    function prev() { surface.turnPage(-1, true) }
+    function turnPage(dir, preservePan) {
+        if (surface.scrolling) { scrollStage.scrollPageStep(dir); return }
         if (surface.count <= 0)
             return
         const from = surface.firstOfSpread(surface.current)
         const advance = (surface.spread && from === 0) ? 1 : surface.step
-        const target = surface.firstOfSpread(Math.min(surface.count - 1, from + advance))
+        const target = surface.firstOfSpread(Math.max(0, Math.min(surface.count - 1, from + dir * advance)))
         if (target === from)
             return
-        AppReader.notifyPageTurn(1)
-        surface.show(target, false, 1, true)
-        AppReader.tapped("turn")
-    }
-
-    function prev() {
-        if (surface.scrolling) { scrollStage.scrollPageStep(-1); return }
-        if (surface.count <= 0)
-            return
-        const from = surface.firstOfSpread(surface.current)
-        const target = surface.firstOfSpread(Math.max(0, from - surface.step))
-        if (target === from)
-            return
-        AppReader.notifyPageTurn(-1)
-        surface.show(target, false, -1, true)
+        AppReader.notifyPageTurn(dir)
+        surface.show(target, false, dir, true, preservePan)
         AppReader.tapped("turn")
     }
 
@@ -477,7 +464,7 @@ Item {
         return surface.spread && first > 0 && first + 1 < surface.count ? [first, first + 1] : [first]
     }
 
-    function show(page, automated, dir, animate) {
+    function show(page, automated, dir, animate, preservePan) {
         surface.closePeek()
         if (surface.snipMode)
             surface.cancelSnip()
@@ -485,7 +472,7 @@ Item {
         if (surface.scrolling)
             scrollStage.scrollToPage(surface.current)
         else
-            spreadStage.present(surface.visiblePages(), dir || 0, animate !== false)
+            spreadStage.present(surface.visiblePages(), dir || 0, animate !== false, !!preservePan)
         surface.applySelection(null)
         surface.report(!!automated)
     }

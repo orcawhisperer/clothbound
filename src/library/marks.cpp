@@ -370,6 +370,10 @@ Marks::Marks(Library *library, QObject *parent)
     connect(m_undo, &QUndoStack::canUndoChanged, this, &Marks::undoChanged);
     connect(m_undo, &QUndoStack::canRedoChanged, this, &Marks::undoChanged);
     connect(m_undo, &QUndoStack::undoTextChanged, this, &Marks::undoChanged);
+    connect(m_library, &Library::annotationsImported, this, [this](int bookId) {
+        if (bookId == m_bookId)
+            load();
+    });
 }
 
 Marks::~Marks() = default;
@@ -417,23 +421,19 @@ void Marks::setBook(int bookId) {
     if (bookId == m_bookId)
         return;
     m_bookId = bookId;
-    // Undo belongs to the book it was done in.
-    m_undo->clear();
-    m_idTokens.clear();
     load();
 }
 
 void Marks::load() {
     Q_ASSERT(QThread::currentThread() == thread());
+    // Undo commands refer to the previous book or the pre-import snapshot.
+    m_undo->clear();
+    m_idTokens.clear();
+    m_searchCache.clear();
     beginResetModel();
     m_marks.clear();
     if (m_bookId > 0) {
         QSqlDatabase db = m_library->database();
-        {
-            QSqlQuery maxQ(db);
-            if (maxQ.exec(QStringLiteral("SELECT COALESCE(MAX(id), 0) + 1 FROM annotations")) && maxQ.next())
-                m_minNextId = qMax(m_minNextId, maxQ.value(0).toInt());
-        }
         bool hasUuid = false;
         LibrarySchema::hasColumn(db, QStringLiteral("annotations"), QStringLiteral("uuid"), &hasUuid);
         QSqlQuery query(db);
@@ -445,6 +445,7 @@ void Marks::load() {
             while (query.next()) {
                 Mark mark;
                 mark.id = query.value(0).toInt();
+                m_library->observeAnnotationId(mark.id);
                 mark.kind = query.value(1).toString();
                 mark.chapter = query.value(2).toInt();
                 mark.start = query.value(3).toLongLong();
@@ -519,78 +520,29 @@ int Marks::insert(Mark mark) {
     if (!sp.isActive())
         return 0;
 
-    int dbNextId = 1;
-    {
-        QSqlQuery maxQ(db);
-        if (maxQ.exec(QStringLiteral("SELECT COALESCE(MAX(id), 0) + 1 FROM annotations")) && maxQ.next())
-            dbNextId = qMax(1, maxQ.value(0).toInt());
-    }
-    const int minCandidate = qMax(m_minNextId, dbNextId);
-
-    // Guard undo-of-delete against SQLite rowid reuse: if an external writer
-    // claimed `mark.id` while this mark was deleted, allocate a fresh id rather
-    // than colliding with or losing the mark. Likewise, for brand-new marks
-    // (`mark.id <= 0`), avoid reusing a recently deleted id from this session.
-    bool useExplicitId = false;
-    if (mark.id > 0) {
-        QSqlQuery exists(db);
-        exists.prepare(QStringLiteral("SELECT 1 FROM annotations WHERE id = ?"));
-        exists.addBindValue(mark.id);
-        if (exists.exec() && exists.next()) {
-            mark.id = minCandidate;
-            useExplicitId = true;
-        } else {
-            useExplicitId = true;
-        }
-    } else if (minCandidate > dbNextId) {
-        mark.id = minCandidate;
-        useExplicitId = true;
-    }
-
-    bool hasUuid = false;
-    LibrarySchema::hasColumn(db, QStringLiteral("annotations"), QStringLiteral("uuid"), &hasUuid);
-
+    mark.id = m_library->allocateAnnotationId(mark.id);
+    if (mark.id <= 0)
+        return 0;
     QSqlQuery query(db);
-    if (hasUuid) {
-        query.prepare(useExplicitId
-                          ? QStringLiteral("INSERT INTO annotations (id, book_id, kind, chapter, start, finish, text, note, color,"
-                                           " label, prefix, suffix, created_at, updated_at, uuid)"
-                                           " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-                          : QStringLiteral("INSERT INTO annotations (book_id, kind, chapter, start, finish, text, note, color,"
-                                           " label, prefix, suffix, created_at, updated_at, uuid)"
-                                           " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"));
-    } else {
-        query.prepare(useExplicitId
-                          ? QStringLiteral("INSERT INTO annotations (id, book_id, kind, chapter, start, finish, text, note, color,"
-                                           " label, prefix, suffix, created_at, updated_at)"
-                                           " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-                          : QStringLiteral("INSERT INTO annotations (book_id, kind, chapter, start, finish, text, note, color,"
-                                           " label, prefix, suffix, created_at, updated_at)"
-                                           " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"));
-    }
-    if (useExplicitId)
-        query.addBindValue(mark.id);
+    query.prepare(QStringLiteral("INSERT INTO annotations (id, book_id, kind, chapter, start, finish, text, note, color,"
+                                 " label, prefix, suffix, created_at, updated_at, uuid)"
+                                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"));
+    query.addBindValue(mark.id);
     for (const QVariant &value : {QVariant(m_bookId), text(mark.kind), QVariant(mark.chapter), QVariant(mark.start),
                                   QVariant(mark.end), text(mark.text), text(mark.note), text(mark.color),
                                   text(mark.label), text(mark.prefix), text(mark.suffix),
                                   QVariant(mark.created.toSecsSinceEpoch()), QVariant(mark.updated.toSecsSinceEpoch())})
         query.addBindValue(value);
-    if (hasUuid)
-        query.addBindValue(text(mark.uuid));
-    if (!query.exec()) {
+    query.addBindValue(text(mark.uuid));
+    if (!query.exec() || query.numRowsAffected() != 1) {
         qWarning("marks: %s", qPrintable(query.lastError().text()));
         return 0;
     }
-    const int insertedId = query.lastInsertId().toInt();
-    if (insertedId <= 0)
-        return 0;
     const QString fp = m_library->fingerprintFor(m_bookId);
-    if (!fp.isEmpty() && !mark.uuid.isEmpty())
-        LibrarySchema::removeAnnotationTombstone(db, fp, mark.uuid);
+    if (!fp.isEmpty() && !LibrarySchema::removeAnnotationTombstone(db, fp, mark.uuid))
+        return 0;
     if (!sp.commit())
         return 0;
-    mark.id = insertedId;
-    m_minNextId = qMax(minCandidate, mark.id + 1);
     const auto at = std::lower_bound(m_marks.begin(), m_marks.end(), mark, before);
     const int row = int(at - m_marks.begin());
     Q_ASSERT(row >= 0 && row <= m_marks.size());
@@ -620,13 +572,16 @@ bool Marks::erase(int id) {
     if (!sp.isActive())
         return false;
     QSqlQuery query(db);
-    query.prepare(QStringLiteral("DELETE FROM annotations WHERE id = ? AND book_id = ?"));
+    query.prepare(QStringLiteral("DELETE FROM annotations WHERE id = ? AND book_id = ? AND uuid = ?"));
     query.addBindValue(id);
     query.addBindValue(m_bookId);
+    query.addBindValue(deletedUuid);
     if (!query.exec()) {
         qWarning("marks: %s", qPrintable(query.lastError().text()));
         return false;
     }
+    if (query.numRowsAffected() != 1)
+        return false;
     const QString fp = m_library->fingerprintFor(m_bookId);
     if (!fp.isEmpty() && !deletedUuid.isEmpty()) {
         if (!LibrarySchema::recordAnnotationTombstone(db, fp, deletedUuid, QDateTime::currentSecsSinceEpoch()))
@@ -634,7 +589,6 @@ bool Marks::erase(int id) {
     }
     if (!sp.commit())
         return false;
-    m_minNextId = qMax(m_minNextId, id + 1);
     m_searchCache.remove(id);
     beginRemoveRows({}, row, row);
     m_marks.removeAt(row);
@@ -651,14 +605,14 @@ bool Marks::update(const Mark &mark) {
     if (!m_library || m_library->isReadOnly() || !m_library->database().isOpen())
         return false;
     const int row = rowOf(mark.id);
-    if (row < 0)
+    if (row < 0 || mark.uuid != m_marks.at(row).uuid)
         return false;
     Q_ASSERT(row >= 0 && row < m_marks.size());
     Mark changed = mark;
     changed.updated = QDateTime::currentDateTime();
     QSqlQuery query(m_library->database());
     query.prepare(QStringLiteral("UPDATE annotations SET start = ?, finish = ?, note = ?, color = ?, prefix = ?, "
-                                 "suffix = ?, updated_at = ? WHERE id = ? AND book_id = ?"));
+                                 "suffix = ?, updated_at = ? WHERE id = ? AND book_id = ? AND uuid = ?"));
     query.addBindValue(changed.start);
     query.addBindValue(changed.end);
     query.addBindValue(text(changed.note));
@@ -668,10 +622,13 @@ bool Marks::update(const Mark &mark) {
     query.addBindValue(changed.updated.toSecsSinceEpoch());
     query.addBindValue(changed.id);
     query.addBindValue(m_bookId);
+    query.addBindValue(changed.uuid);
     if (!query.exec()) {
         qWarning("marks: %s", qPrintable(query.lastError().text()));
         return false;
     }
+    if (query.numRowsAffected() != 1)
+        return false;
     const bool reordered = m_marks[row].start != changed.start || m_marks[row].chapter != changed.chapter;
     m_marks[row] = changed;
     if (reordered) {
@@ -1026,17 +983,20 @@ int Marks::healChapter(int chapter, const QString &chapterText) {
     const QDateTime now = QDateTime::currentDateTime();
     const qint64 nowEpoch = now.toSecsSinceEpoch();
     QSqlQuery query(db);
-    query.prepare(QStringLiteral("UPDATE annotations SET start = ?, finish = ?, updated_at = ? WHERE id = ? AND book_id = ?"));
+    query.prepare(QStringLiteral("UPDATE annotations SET start = ?, finish = ?, updated_at = ? WHERE id = ? AND book_id = ? AND uuid = ?"));
     for (const PendingHeal &h : std::as_const(pending)) {
         query.bindValue(0, h.start);
         query.bindValue(1, h.end);
         query.bindValue(2, nowEpoch);
         query.bindValue(3, h.id);
         query.bindValue(4, m_bookId);
+        query.bindValue(5, m_marks.at(h.row).uuid);
         if (!query.exec()) {
             qWarning("marks: healChapter failed: %s", qPrintable(query.lastError().text()));
             return 0;
         }
+        if (query.numRowsAffected() != 1)
+            return 0;
     }
     if (!sp.commit())
         return 0;

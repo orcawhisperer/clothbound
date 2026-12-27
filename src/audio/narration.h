@@ -188,7 +188,7 @@ private:
     };
 
     void pump();
-    void fetch(int index);
+    void fetch(int index, bool anotherClipInFlight);
     void handleFetchError(int index, const Ai::Error &err);
     void decode(int index, const QString &file);
     void queue();

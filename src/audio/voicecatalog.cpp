@@ -696,7 +696,8 @@ void VoiceCatalog::synthesizePreview(int track, const QString &voiceId, const QS
         return;
     }
     const bool local = AiServices::isOnThisComputer(voiceId);
-    if (!local && !m_ai->fitsBudget(m_ai->listeningCostFor(voiceId, qMax(0.1, words.size() / 900.0), false, false))) {
+    const double cost = local ? 0.0 : m_ai->listeningCostFor(voiceId, qMax(0.1, words.size() / 900.0), false, false);
+    if (!local && !m_ai->fitsBudget(cost)) {
         stopPreview();
         setProblem(m_ai->describe(int(Ai::Error::Budget)));
         return;
@@ -708,7 +709,7 @@ void VoiceCatalog::synthesizePreview(int track, const QString &voiceId, const QS
     request.stream = true;
     Ai::Reply *reply = speaker->synthesize(request);
     connect(reply, &Ai::Reply::finished, reply, &QObject::deleteLater);
-    m_ai->track(reply);
+    m_ai->track(reply, false, cost);
     m_previewReply = reply;
     auto pcm = std::make_shared<QByteArray>();
     auto resampler = std::make_shared<StreamResampler>();
@@ -885,7 +886,7 @@ void VoiceCatalog::cast(const QString &passage) {
     setCasting(QStringLiteral("thinking"));
     Ai::Reply *reply = model->generate(request);
     connect(reply, &Ai::Reply::finished, reply, &QObject::deleteLater);
-    m_ai->track(reply);
+    m_ai->track(reply, false, estimatedCastCost);
     m_castingReply = reply;
     connect(reply, &Ai::Reply::finished, this, [this, reply] {
         if (reply != m_castingReply)
@@ -955,7 +956,7 @@ void VoiceCatalog::design(const QVariantMap &proposal) {
     setCasting(QStringLiteral("designing"));
     Ai::Reply *reply = designer->design(design);
     connect(reply, &Ai::Reply::finished, reply, &QObject::deleteLater);
-    m_ai->track(reply);
+    m_ai->track(reply, false, estimatedDesignCost);
     m_castingReply = reply;
     const bool supportsPreview = designer->supportsPreviewSelection();
     connect(reply, &Ai::Reply::finished, this, [this, reply, design, voiceProv, supportsPreview] {
