@@ -2,6 +2,8 @@
 
 Contributions — bug fixes, packaging improvements, translations, and thoughtful feature PRs — are warmly welcome.
 
+Please read our [Code of Conduct](CODE_OF_CONDUCT.md) before participating. It explains how we can make Clothbound welcoming for everyone and how to report a concern privately.
+
 ## License
 
 Clothbound is a Linux desktop application licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [LICENSE](LICENSE). Contributions follow standard **GPL-3.0-or-later inbound = outbound** (no CLA required): by submitting a pull request, you confirm that your contribution is your original work (or that you have permission to submit it) and license it under `GPL-3.0-or-later`.
