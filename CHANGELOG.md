@@ -2,6 +2,22 @@
 
 All notable changes to Clothbound are documented in this file.
 
+## [0.7.1] — 2026-12-27
+
+This update protects notes during sync, keeps your place in PDFs and lets you revisit earlier pages without losing later conversations.
+
+### Fixed
+- **PDF reading.** Next and Previous keep the same part of the page in view when you zoom or pan, including in two-page spreads. Page Down still starts the next spread at the top when you reach the bottom.
+- **Open highlights.** When another device replaces a highlight, the reader updates immediately. An old edit can no longer change the replacement. You can copy an unsaved draft before closing it.
+- **Sync and recovery.** If a backup is unreadable, damaged or for a different book, Clothbound reports the book and path and leaves the file intact. Other valid books in the batch can still sync.
+- **Companion.** “Up to here” hides whole-book and later answers from the chat and the next model request. Reading forward or switching to “Whole book” restores the relevant conversation. Older chats without a known reading position remain available in “Whole book.”
+- **Narration.** Each pending cloud request reserves its estimated cost. When it finishes, reported usage replaces the reservation. Failed or cancelled requests release their reservations.
+- **Passage search.** Opening a new book adds it to full-text search without a rescan. Rebuild also picks up imports made while the index is being rebuilt.
+
+### Also new
+- Choose OpenAI or Gemini for illustrations independently of the text provider. OpenAI image generation now supports GPT-Image-2.6.
+- Voice settings flag potential pronunciation issues for the book’s language. Provider connection errors give more detail when an API key lacks access.
+
 ## [0.7.0] — 2026-12-06
 
 Multi-provider Cloud Voices & Illustration continuity release introducing ElevenLabs streaming TTS with a native 3-preview Voice Designer, an upgraded 13-voice OpenAI PCM streaming engine, decoupled Cloud Text AI vs. Cloud Voice AI routing with 4-family Full-Cast narration, and an invisible per-book Visual Bible with reference image continuity for Illustrations.

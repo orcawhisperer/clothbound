@@ -33,11 +33,11 @@
   <screenshots>
     <screenshot type="default">
       <caption>Reading an EPUB with calm typography and zero-flash spreads</caption>
-      <image width="1440" height="900">https://raw.githubusercontent.com/orcawhisperer/clothbound/v0.7.0/screenshot.png</image>
+      <image width="1440" height="900">https://raw.githubusercontent.com/orcawhisperer/clothbound/v0.7.1/screenshot.png</image>
     </screenshot>
     <screenshot>
       <caption>Local-first library with shelves, collections, and Continue reading</caption>
-      <image width="1280" height="840">https://raw.githubusercontent.com/orcawhisperer/clothbound/v0.7.0/screenshot-library.png</image>
+      <image width="1280" height="840">https://raw.githubusercontent.com/orcawhisperer/clothbound/v0.7.1/screenshot-library.png</image>
     </screenshot>
   </screenshots>
   <categories>
@@ -72,6 +72,13 @@
   </provides>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.7.1" date="2026-12-27">
+      <url type="details">https://github.com/orcawhisperer/clothbound/releases/tag/v0.7.1</url>
+      <description>
+        <p>Direct PDF page turns keep your viewing position. Sync protects drafts and preserves damaged backups. You can return to an earlier page without losing later conversations or seeing spoilers in the chat history.</p>
+        <p>New imports become searchable automatically. Narration counts pending requests against your budget. You can also choose OpenAI or Gemini for illustrations independently of your text provider.</p>
+      </description>
+    </release>
     <release version="0.7.0" date="2026-12-06">
       <url type="details">https://github.com/orcawhisperer/clothbound/releases/tag/v0.7.0</url>
       <description>

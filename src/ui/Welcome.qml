@@ -64,6 +64,12 @@ FocusScope {
     ]
 
     readonly property var releaseHighlights: ({
+        "0.7.1": [
+            qsTr("PDF page turns keep your view in place."),
+            qsTr("Sync protects drafts and leaves damaged backups intact."),
+            qsTr("Go back without losing later conversations."),
+            qsTr("Choose OpenAI or Gemini for illustrations.")
+        ],
         "0.7.0": [
             qsTr("ElevenLabs cloud voices: low-latency PCM streaming, Multilingual v2, Eleven v3, and Flash v2.5, plus multi-preview Voice Designer."),
             qsTr("OpenAI cloud voices: 13 expressive voices including Marin and Cedar, real-time PCM streaming, and custom persona Voice Designer."),
