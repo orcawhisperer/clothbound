@@ -48,7 +48,7 @@ Clothbound builds with **CMake 3.24+** (C++20, Ninja or Unix Makefiles, Qt 6). O
 ./build/clothbound-mcp notes [book] [--json] # export marks as Markdown or JSON
 ```
 
-The [Clothbound website](https://clothbound.app/) and its [Linux installer](https://clothbound.app/install.sh) are maintained separately. For a website or installation issue, include the URL and affected Linux release. Do not include credentials or private library paths.
+The [Linux product page](https://clothbound.app/linux/) and its [Linux installer](https://clothbound.app/install.sh) are maintained separately. For a website or installation issue, include the URL and affected Linux release. Do not include credentials or private library paths.
 
 ## Pull requests
 

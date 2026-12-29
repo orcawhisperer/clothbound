@@ -1,6 +1,6 @@
 # Clothbound
 
-A calm, local-first EPUB and PDF reader for Linux and [Omarchy](https://omarchy.org) ([clothbound.app](https://clothbound.app)): your books, academic papers, and saved web articles in one library, a quiet page to read them on, natural offline and cloud voices to read aloud, an adaptive Story & Study Companion, and a standalone WebEngine-free local MCP server.
+A calm, local-first EPUB and PDF reader for Linux and [Omarchy](https://omarchy.org) ([clothbound.app](https://clothbound.app/linux/)): your books, academic papers, and saved web articles in one library, a quiet page to read them on, natural offline and cloud voices to read aloud, an adaptive Story & Study Companion, and a standalone WebEngine-free local MCP server.
 
 Clothbound follows your Omarchy theme, language, and window corner rounding (with **Match desktop / Rounded / Sharp** and **Light / Dark** overrides in Settings), is driven from the keyboard (and works just as well with a mouse or touchpad), and never modifies your book files.
 

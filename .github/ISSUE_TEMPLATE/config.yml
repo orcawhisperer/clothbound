@@ -1,7 +1,7 @@
 blank_issues_enabled: true
 contact_links:
-  - name: Clothbound Website
-    url: https://clothbound.app
+  - name: Clothbound for Linux
+    url: https://clothbound.app/linux/
     about: Overview, keyboard shortcuts, and install guide
   - name: Interactive Design Prototype
     url: https://clothbound.app/prototype
