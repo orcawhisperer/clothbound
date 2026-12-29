@@ -12,7 +12,7 @@ Bundled typefaces (**Literata** and **Inter**) remain under the **SIL Open Font 
 
 ## Trademark & Brand Notice
 
-The name **"Clothbound"** and the Clothbound app icon (`pkgbuild/clothbound.svg`, `site/favicon.svg`) identify official releases from this project. Forks and modified builds are always welcome under `GPL-3.0-or-later`, provided they use a distinct name and app icon so users are not confused about which release is official.
+The name **"Clothbound"** and the Clothbound app icon (`pkgbuild/clothbound.svg`) identify official releases from this project. Forks and modified builds are always welcome under `GPL-3.0-or-later`, provided they use a distinct name and app icon so users are not confused about which release is official.
 
 ## Design principles
 
@@ -48,14 +48,10 @@ Clothbound builds with **CMake 3.24+** (C++20, Ninja or Unix Makefiles, Qt 6). O
 ./build/clothbound-mcp notes [book] [--json] # export marks as Markdown or JSON
 ```
 
-If you edit `site/` or `docs/clothbound-prototype.html`:
-
-```sh
-node site/build.mjs
-```
+The [Clothbound website](https://clothbound.app/) and its [Linux installer](https://clothbound.app/install.sh) are maintained separately. For a website or installation issue, include the URL and affected Linux release. Do not include credentials or private library paths.
 
 ## Pull requests
 
 - Keep PRs focused and include regression tests in `tests/` for bug fixes or new behavior.
 - For UI changes, attach a screenshot (and test both dark/light or rounded/sharp modes when relevant).
-- Check that `./bin/build`, `./bin/test`, `./bin/translate check --strict`, and `qmllint` (0 warnings on edited QML files) pass cleanly, and that CI (`build-and-test` and `Validate clothbound.app`) is green.
+- Check that `./bin/build`, `./bin/test`, `./bin/translate check --strict`, and `qmllint` (0 warnings on edited QML files) pass cleanly, and that the application CI passes.

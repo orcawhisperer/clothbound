@@ -94,7 +94,7 @@ On `aarch64` (or to build a local Arch package), run `makepkg -si` inside [`pkgb
 
 ### Quick installer script
 
-Prefer one command that auto-detects Arch / Omarchy (`pacman` / `makepkg`) or Flatpak and verifies `SHA256SUMS` checksums and signatures? [Read the script](site/install.sh) first, then run:
+Prefer one command that auto-detects Arch / Omarchy (`pacman` / `makepkg`) or Flatpak and verifies `SHA256SUMS` checksums and signatures? [Read the installer script](https://clothbound.app/install.sh) first, then run:
 
 ```sh
 curl -fsSL https://clothbound.app/install | bash

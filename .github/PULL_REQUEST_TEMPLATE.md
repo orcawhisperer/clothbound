@@ -11,7 +11,6 @@ Closes #
 - [ ] `./bin/translate check` reports all 50 catalogs valid
 - [ ] `qmllint` passes on modified QML files (if touching `src/ui/`)
 - [ ] Zero `@Qt_6_PRIVATE_API` symbols in `build/clothbound`
-- [ ] `node site/build.mjs` succeeds (if touching `site/` or `docs/clothbound-prototype.html`)
 
 ## Screenshots / Notes
 
